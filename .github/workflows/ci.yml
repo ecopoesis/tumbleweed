@@ -168,7 +168,12 @@ jobs:
             echo "Nix still has access tokens configured" >&2
             exit 1
           fi
-          if sudo grep -rIlF -- "$GITHUB_TOKEN" /etc/nix "$HOME/.config/nix" 2> /dev/null; then
+          # Only the paths that exist: GNU grep exits 2 on a missing one even after a match.
+          places=()
+          for place in /etc/nix "$HOME/.config/nix"; do
+            if sudo test -e "$place"; then places+=("$place"); fi
+          done
+          if sudo grep -rIlF -- "$GITHUB_TOKEN" "${places[@]}"; then
             echo "the job's token is still in a Nix configuration file" >&2
             exit 1
           fi

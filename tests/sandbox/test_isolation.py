@@ -394,9 +394,9 @@ class TestHome:
     ) -> None:
         seen = report_namespaces_only(workspace, payloads.SELF)
 
-        # The links the system runtime mirrors are the ones the host's / has: a host without
-        # /lib32 or /libx32 gets no allowance for them.
-        optional_links = {name for name in ("lib32", "libx32") if Path(f"/{name}").is_symlink()}
+        # What the system runtime mirrors is what the host's / has (links, or real directories it
+        # mounts): a host without /lib32 or /libx32 gets no allowance for them.
+        optional_links = {name for name in ("lib32", "libx32") if Path(f"/{name}").exists()}
         assert set(map(str, seen.items("root"))) <= optional_links | {
             "bin",
             "dev",

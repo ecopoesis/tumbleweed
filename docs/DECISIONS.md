@@ -2412,7 +2412,7 @@ over a module every program imports and shows it does not run. What a wrapper ca
 native routes into a process: `LD_PRELOAD`, `GIO_EXTRA_MODULES`, `GST_PLUGIN_PATH`, `GTK_MODULES` and the
 like are the loader's and the libraries', not the interpreter's; they are the caller's own environment
 and outside what this package defends.
-**Known limit, for S27:** the shell's wrapper still puts on its `PATH` the Python of the package and
+**Known limit, for S27 (#174):** the shell's wrapper still puts on its `PATH` the Python of the package and
 the `bin` of its dependencies (python3, pydoc, f2py and the like, the `bin` of idna, httpx2, cffi,
 httpx, charset-normalizer, numpy and onnxruntime, gobject-introspection's and glib's tools and gettext),
 and on its `XDG_DATA_DIRS` the schemas of gsettings-desktop-schemas, gtk4 and pipewire; the terminal
@@ -2502,8 +2502,9 @@ archives), so the next step deletes the line, restarts `nix-daemon` and fails th
 and dev shell), every program of the built package started with `--version`, the installed broker started under
 temporary XDG directories and answering `tumbleweed-tools list` over its socket (the wrapper's `PATH`,
 `LD_LIBRARY_PATH` and manifest, with `--allow-unenforced-limits`: a runner has no systemd user scope;
-a sandbox run *through* the installed broker is not in this job (it needs the runner's systemd user
-scope and Landlock to line up) and is S27's VM test; the sandbox over the same closure is
+a sandbox run *through* the installed broker is not in this job because no command-line program
+drives a run (`tumbleweed-tools` lists, shows, exports and imports; runs come from the agent), and
+`--allow-unenforced-limits` already covers the missing systemd scope; it is S27's VM test (#174); the sandbox over the same closure is
 `tests/sandbox/test_nix_runtime.py`, which also runs the handler
 shim under the closure's interpreter), and `lint-imports` and
 the whole suite inside `nix develop` under `scripts/linux-session`, with `TUMBLEWEED_CI=1` (the
