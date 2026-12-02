@@ -8,10 +8,15 @@ manifest into a `RuntimeSpec` and the `PATH` of a sandbox, and refuses anything 
 the build produced.
 
 Where a manifest comes from decides what it is trusted for, so the rules are about location and
-shape, not content:
+shape, not content. The trust anchor is the wrapper's `--set` of the variable, made when the
+package was built: a location in the store proves a file is immutable, not who made it (any Nix
+user can add store paths), so the check below keeps a mistake or a stray variable out and does
+not authenticate a manifest. What the broker's environment names is what the broker runs:
 
 - the manifest is a file inside `/nix/store` (after symlinks too), which is immutable: no path a
   user or a sandbox can write to is ever read as a runtime;
+- every mount is a directory or a regular file of the store itself, never a symbolic link (a
+  link is checked with `lstat`, so one that leads out of the store is refused too);
 - every mount is exactly one store path (`/nix/store/<hash>-<name>`), never the store as a whole
   and never a path below one, and `RuntimeSpec` still refuses anything under a home directory;
 - the interpreter and every `PATH` entry lie inside one of the mounts, so the runtime cannot name
@@ -61,9 +66,25 @@ class NixRuntime:
     sandbox_path: str
 
 
-def load_nix_runtime(manifest: str) -> NixRuntime:
-    """Read and check the manifest at `manifest`. Raises `RuntimeManifestError`, with fixed text."""
-    return parse_nix_runtime(_read(manifest))
+def load_nix_runtime(manifest: str, *, store: str = _STORE) -> NixRuntime:
+    """Read and check the manifest at `manifest`. Raises `RuntimeManifestError`, with fixed text.
+
+    `store` is where the Nix store is: a parameter only so that the tests can hold one in a
+    temporary directory; the broker always uses `/nix/store`.
+    """
+    runtime = parse_nix_runtime(_read(manifest, store))
+    for mount in runtime.spec.mounts:
+        _check_mount(store + mount.removeprefix(_STORE))
+    return runtime
+
+
+def _check_mount(path: str) -> None:
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        raise RuntimeManifestError("a runtime mount cannot be examined") from None
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise RuntimeManifestError("a runtime mount is not a directory or a regular file")
 
 
 def parse_nix_runtime(text: str) -> NixRuntime:
@@ -92,9 +113,9 @@ def parse_nix_runtime(text: str) -> NixRuntime:
     return NixRuntime(spec=spec, sandbox_path=":".join(entries))
 
 
-def _read(manifest: str) -> str:
+def _read(manifest: str, store: str) -> str:
     if (
-        not manifest.startswith(f"{_STORE}/")
+        not manifest.startswith(f"{store}/")
         or "\0" in manifest
         or os.path.normpath(manifest) != manifest
     ):
@@ -102,7 +123,7 @@ def _read(manifest: str) -> str:
     try:
         resolved = Path(manifest).resolve(strict=True)
         # Both the name and where it leads: a store path that is a link out of the store is not.
-        if not str(resolved).startswith(f"{_STORE}/"):
+        if not str(resolved).startswith(f"{store}/"):
             raise RuntimeManifestError("the runtime manifest is not a file in the Nix store")
         descriptor = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:

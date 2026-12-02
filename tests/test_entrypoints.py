@@ -6,6 +6,8 @@ script added there without a `--version` fails here, not in someone's package bu
 """
 
 import importlib
+import subprocess
+import sys
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -40,3 +42,19 @@ def test_a_console_script_prints_its_name_and_version_and_exits_0(
     output = capsys.readouterr()
     assert output.out.strip() == f"{name} {installed_version()}"
     assert output.err == ""
+
+
+def test_the_sandbox_launcher_answers_only_the_bare_version_flag() -> None:
+    # `--version` is for the console script alone: with anything else beside it, the launcher
+    # refuses like it does any unknown argument. A subprocess, since a refusal is `os._exit`.
+    run = subprocess.run(
+        [sys.executable, "-I", "-m", "tumbleweed.sandbox.sandbox_exec", "--version", "x"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert run.returncode != 0
+    assert run.stdout == ""
+    assert "tumbleweed-sandbox-exec:" in run.stderr

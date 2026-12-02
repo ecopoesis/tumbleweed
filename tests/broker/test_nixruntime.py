@@ -7,6 +7,7 @@ real sandbox over it, is `tests/sandbox/test_nix_runtime.py`.
 """
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -53,19 +54,48 @@ def test_the_path_may_name_several_directories_each_inside_a_mount() -> None:
 
 
 @pytest.mark.parametrize(
+    "mount",
+    [
+        "/nix/store",
+        f"{PYTHON}/bin",
+        f"{PYTHON}/",
+        "/usr",
+        "/home/me/.nix-profile",
+        f"/nix/store/short-{HASH}",
+        f"/nix/store/{'A' * 32}-upper",
+        f"/nix/store/{HASH}-",
+        f"/nix/store/{HASH}-{'x' * 201}",
+    ],
+    ids=[
+        "the whole store",
+        "a path below a store path",
+        "a trailing slash",
+        "the system's /usr",
+        "a home directory",
+        "a hash of the wrong length",
+        "a hash of the wrong alphabet",
+        "no name",
+        "a name that is too long",
+    ],
+)
+def test_a_mount_that_is_not_exactly_one_store_path_is_refused_by_that_rule(mount: str) -> None:
+    # The interpreter and the PATH are inside the bad mount, so that only the shape of the mount
+    # itself can refuse the manifest.
+    text = manifest(
+        mounts=[mount], interpreter=f"{mount}/bin/python3".replace("//", "/"), path=f"{mount}/bin"
+    )
+
+    with pytest.raises(RuntimeManifestError, match="not exactly one store path"):
+        parse_nix_runtime(text)
+
+
+@pytest.mark.parametrize(
     ("changes", "why"),
     [
         ({"kind": "tumbleweed.nix-runtime/2"}, "another kind"),
         ({"extra": 1}, "an unknown field"),
         ({"mounts": []}, "no mounts"),
         ({"mounts": [PYTHON, PYTHON]}, "a store path twice"),
-        ({"mounts": ["/nix/store"]}, "the whole store"),
-        ({"mounts": [f"{PYTHON}/bin"]}, "a path below a store path"),
-        ({"mounts": [f"{PYTHON}/"]}, "a trailing slash"),
-        ({"mounts": ["/usr"]}, "the system's /usr"),
-        ({"mounts": ["/home/me/.nix-profile"]}, "a home directory"),
-        ({"mounts": [f"/nix/store/short-{HASH}"]}, "a hash of the wrong length"),
-        ({"mounts": [f"/nix/store/{'A' * 32}-upper"]}, "a hash of the wrong alphabet"),
         ({"mounts": [PYTHON, 7]}, "a mount that is not text"),
         ({"interpreter": "/usr/bin/python3"}, "an interpreter outside the mounts"),
         ({"interpreter": f"/nix/store/{'c' * 32}-other/bin/python3"}, "an unmounted interpreter"),
@@ -135,6 +165,97 @@ def test_the_size_limit_leaves_room_for_the_most_mounts_a_runtime_may_have() -> 
     longest_mount = f"/nix/store/{HASH}-{'x' * 200}"
 
     assert MAX_RUNTIME_MOUNTS * (len(longest_mount) + 4) < MAX_MANIFEST_BYTES
+
+
+class TestAStoreOnDisk:
+    """`load_nix_runtime` over a store held in a temporary directory (`store=`)."""
+
+    def store(self, tmp_path: Path) -> Path:
+        store = tmp_path.resolve() / "store"
+        store.mkdir()
+        (store / f"{HASH}-python3-3.12.16-env").mkdir()
+        (store / f"{'b' * 32}-glibc-2.42").mkdir()
+        return store
+
+    def write(self, store: Path, data: bytes | None = None) -> str:
+        location = store / f"{'c' * 32}-runtime.json"
+        location.write_bytes(manifest().encode() if data is None else data)
+        return str(location)
+
+    def test_a_manifest_and_mounts_that_are_in_the_store_load(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+
+        runtime = load_nix_runtime(self.write(store), store=str(store))
+
+        assert runtime.spec.mounts == (PYTHON, LIBC)
+
+    def test_a_manifest_that_is_a_link_out_of_the_store_is_refused(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        outside = tmp_path / "outside.json"
+        outside.write_text(manifest())
+        link = store / f"{'d' * 32}-link.json"
+        link.symlink_to(outside)
+
+        with pytest.raises(RuntimeManifestError, match="not a file in the Nix store"):
+            load_nix_runtime(str(link), store=str(store))
+
+    def test_a_manifest_that_is_a_directory_is_refused(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        directory = store / f"{'d' * 32}-dir.json"
+        directory.mkdir()
+
+        with pytest.raises(RuntimeManifestError, match="not a regular file"):
+            load_nix_runtime(str(directory), store=str(store))
+
+    def test_a_manifest_that_is_a_fifo_is_refused_without_blocking(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        fifo = store / f"{'d' * 32}-fifo.json"
+        os.mkfifo(fifo)
+
+        with pytest.raises(RuntimeManifestError, match="not a regular file"):
+            load_nix_runtime(str(fifo), store=str(store))
+
+    def test_the_size_limit_is_exact(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        padding = " " * (MAX_MANIFEST_BYTES - len(manifest()))
+
+        at_the_limit = load_nix_runtime(
+            self.write(store, (manifest() + padding).encode()), store=str(store)
+        )
+        assert at_the_limit.sandbox_path == f"{PYTHON}/bin"
+        with pytest.raises(RuntimeManifestError, match="too large"):
+            load_nix_runtime(
+                self.write(store, (manifest() + padding + " ").encode()), store=str(store)
+            )
+
+    def test_a_manifest_that_is_not_utf8_is_refused(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+
+        with pytest.raises(RuntimeManifestError, match="not valid UTF-8"):
+            load_nix_runtime(self.write(store, b'{"kind": "\xff"}'), store=str(store))
+
+    def test_a_mount_that_is_a_link_is_refused_even_into_the_store(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        (store / f"{'b' * 32}-glibc-2.42").rmdir()
+        (store / f"{'b' * 32}-glibc-2.42").symlink_to(store / f"{HASH}-python3-3.12.16-env")
+
+        with pytest.raises(RuntimeManifestError, match="not a directory or a regular file"):
+            load_nix_runtime(self.write(store), store=str(store))
+
+    def test_a_mount_that_is_not_there_is_refused(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        (store / f"{'b' * 32}-glibc-2.42").rmdir()
+
+        with pytest.raises(RuntimeManifestError, match="cannot be examined"):
+            load_nix_runtime(self.write(store), store=str(store))
+
+    def test_a_mount_that_is_a_fifo_is_refused(self, tmp_path: Path) -> None:
+        store = self.store(tmp_path)
+        (store / f"{'b' * 32}-glibc-2.42").rmdir()
+        os.mkfifo(store / f"{'b' * 32}-glibc-2.42")
+
+        with pytest.raises(RuntimeManifestError, match="not a directory or a regular file"):
+            load_nix_runtime(self.write(store), store=str(store))
 
 
 class TestTheDaemonsConfiguration:
