@@ -5,15 +5,9 @@
 { pkgs }:
 let
   lib = pkgs.lib;
-  text = builtins.readFile ../.gitignore;
-  patternsOf = block: builtins.filter (l: l != "" && !(lib.hasPrefix "#" l)) (lib.splitString "\n" block);
-  # The "Secrets (never commit)" section: from its comment to the next blank line. A .gitignore
-  # without it fails evaluation (elemAt past the end), which is the right outcome.
-  secretsSection = builtins.head (
-    lib.splitString "\n\n" (builtins.elemAt (lib.splitString "# Secrets (never commit)\n" text) 1)
-  );
-  patterns = patternsOf text;
-  secrets = patternsOf secretsSection;
+  lists = import ./gitignore.nix { inherit lib; };
+  patterns = lists.all;
+  secrets = lists.secrets;
   names = ps: map (p: pkgs.lib.removeSuffix "/" p) ps;
   patternFile = name: ps: pkgs.writeText name (pkgs.lib.concatStringsSep "\n" (names ps) + "\n");
 in

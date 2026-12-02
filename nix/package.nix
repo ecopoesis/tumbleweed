@@ -5,6 +5,7 @@
 # nothing else of the working tree (a key, a venv, a workspace) can reach the world-readable store.
 {
   lib,
+  callPackage,
   python,
   src,
   runtimeManifest,
@@ -16,6 +17,7 @@
   gdk-pixbuf,
   webp-pixbuf-loader,
   gst_all_1,
+  pipewire,
   bubblewrap,
   slirp4netns,
   util-linux,
@@ -33,6 +35,7 @@ let
     util-linux
     btrfs-progs
   ];
+  pixbufLoaders = callPackage ./pixbuf-loaders.nix { };
 in
 ps.buildPythonPackage {
   pname = "tumbleweed";
@@ -69,25 +72,41 @@ ps.buildPythonPackage {
     webp-pixbuf-loader
     gst_all_1.gstreamer
     gst_all_1.gst-plugins-base
+    # The microphone: voice/gstreamer.py tries pipewiresrc, pulsesrc and autoaudiosrc in turn.
+    gst_all_1.gst-plugins-good
+    pipewire
   ];
 
   # wrapGAppsHook4 would wrap each program itself; the Python wrapper does it once, with its
   # arguments (GI_TYPELIB_PATH, XDG_DATA_DIRS, GDK_PIXBUF_MODULE_FILE, ...).
   dontWrapGApps = true;
+  # The broker's own environment goes on the broker alone, after the Python wrapper (a hook
+  # added later runs later): the shell passes its `PATH` on to the user's terminals, and on NixOS
+  # the store's non-setuid `mount` would shadow /run/wrappers/bin there.
   preFixup = ''
     makeWrapperArgs+=("''${gappsWrapperArgs[@]}")
+    # One loader cache with WebP in it (D21), after (so over) the hook's, from gdk-pixbuf alone.
+    makeWrapperArgs+=(--set GDK_PIXBUF_MODULE_FILE ${pixbufLoaders}/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache)
+    wrapTheBroker() {
+      wrapProgram "$out/bin/tumbleweed-broker" \
+        --prefix PATH : ${runtimePath} \
+        --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libseccomp ]} \
+        --set TUMBLEWEED_RUNTIME_MANIFEST ${runtimeManifest}
+    }
+    postFixupHooks+=(wrapTheBroker)
   '';
   makeWrapperArgs = [
-    "--prefix"
-    "PATH"
-    ":"
-    runtimePath
-    # libseccomp.so.2 is loaded by name (`tumbleweed.sandbox.seccomp`); a store path has no
-    # system search path to find it on.
-    "--prefix"
-    "LD_LIBRARY_PATH"
-    ":"
-    (lib.makeLibraryPath [ libseccomp ])
+    # Nothing of the caller's Python environment: a PYTHONPATH holding a `sitecustomize.py` would
+    # shadow the one that adds this package's dependencies, and then run as the program.
+    "--unset"
+    "PYTHONPATH"
+    "--unset"
+    "PYTHONHOME"
+    "--unset"
+    "PYTHONSTARTUP"
+    "--set"
+    "PYTHONSAFEPATH"
+    "1"
     # The shell does not start a broker of its own (`tumbleweed.agent.broker_link`): it would run
     # `sys.executable -I -m tumbleweed.broker.daemon`, and the interpreter has none of the packages;
     # each program here adds them to its own sys.path. The broker is `tumbleweed-broker`, started by
@@ -95,20 +114,25 @@ ps.buildPythonPackage {
     "--set-default"
     "TUMBLEWEED_BROKER_SPAWN"
     "0"
-    # The sandbox runtime closure, a store path fixed at build time (`tumbleweed.broker.nixruntime`).
-    "--set"
-    "TUMBLEWEED_RUNTIME_MANIFEST"
-    "${runtimeManifest}"
   ];
 
   # Every program answers --version without a display, a broker or a key.
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
-    for program in tumbleweed-shell tumbleweed-sandbox-exec tumbleweed-render \
-        tumbleweed-broker tumbleweed-tools; do
-      "$out/bin/$program" --version
+    for program in "$out"/bin/*; do
+      "$program" --version
     done
+    # A PYTHONPATH of the caller's is not honoured: its sitecustomize.py does not run.
+    mkdir "$TMPDIR/hostile"
+    echo 'raise SystemExit("a PYTHONPATH sitecustomize ran")' > "$TMPDIR/hostile/sitecustomize.py"
+    PYTHONPATH="$TMPDIR/hostile" "$out/bin/tumbleweed-tools" --version
+    # The broker's tools are the broker's alone: the shell's PATH has none of them.
+    if grep -q bubblewrap "$out/bin/tumbleweed-shell"; then
+      echo "the shell's wrapper carries the broker's environment" >&2
+      exit 1
+    fi
+    grep -q bubblewrap "$out/bin/tumbleweed-broker"
     runHook postInstallCheck
   '';
 

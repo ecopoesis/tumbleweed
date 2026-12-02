@@ -48,6 +48,32 @@ jobs:
           uv sync --locked --no-install-project --no-install-package pygobject --no-install-package pycairo
           uv run --no-sync python -m pytest --no-cov tests/test_docker_context.py -rs
 
+      # The installed broker, not just its `--version`: the wrapper's PATH (bubblewrap, ...), the
+      # runtime manifest it sets, and the socket answer a real client. `--allow-unenforced-limits`
+      # because a runner has no systemd user scope; the sandbox itself is run over the same
+      # closure by tests/sandbox/test_nix_runtime.py below.
+      - name: The installed broker starts and answers
+        run: |
+          work="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
+          mkdir -m 0700 "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME"
+          package/bin/tumbleweed-broker --allow-unenforced-limits > "$work/broker.log" 2>&1 &
+          broker=$!
+          answered=0
+          for _ in $(seq 60); do
+            if package/bin/tumbleweed-tools list > /dev/null 2>&1; then answered=1; break; fi
+            kill -0 "$broker" 2> /dev/null || break
+            sleep 1
+          done
+          if [ "$answered" = 1 ]; then package/bin/tumbleweed-tools list; fi
+          kill "$broker" 2> /dev/null || true
+          wait "$broker" || true
+          if [ "$answered" != 1 ]; then
+            cat "$work/broker.log" >&2
+            echo "the installed broker did not answer" >&2
+            exit 1
+          fi
+
       # Ubuntu 24.04 runners block unprivileged user namespaces with AppArmor, and bubblewrap
       # needs them (ARCHITECTURE section 11).
       - name: Allow unprivileged user namespaces
@@ -150,6 +176,25 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = false
+
+      # The action writes `access-tokens = github.com=<the job's token>` into the system nix.conf
+      # whatever its inputs say, and the suite (this PR's code) runs as the user that can read it.
+      # Nothing here needs it (the inputs are fetched from public archives), so it is removed, the
+      # daemon restarted, and the job fails if any token is still configured.
+      - name: Remove the job's token from the Nix configuration
+        run: |
+          sudo sed -i '/^[[:space:]]*access-tokens[[:space:]]*=/d' /etc/nix/nix.conf
+          sudo systemctl restart nix-daemon.service
+          if [ -n "$(nix config show access-tokens)" ]; then
+            echo "Nix still has access tokens configured" >&2
+            exit 1
+          fi
+          if sudo grep -rIl "$GITHUB_TOKEN" /etc/nix "$HOME/.config/nix" 2>/dev/null; then
+            echo "the job's token is still in a Nix configuration file" >&2
+            exit 1
+          fi
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
       # Builds on x86_64: the package (whose install check starts every program with --version),
       # the sandbox runtime, and the secret scans. See nix/checks.nix.

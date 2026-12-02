@@ -8,6 +8,7 @@
   tumbleweed,
 }:
 let
+  pixbufLoaders = pkgs.callPackage ./pixbuf-loaders.nix { };
   pythonEnv = python.withPackages (
     ps: with ps; [
       # The installed package, and with it every dependency: what `python -I` and the tests'
@@ -57,6 +58,8 @@ pkgs.mkShell {
     pkgs.webp-pixbuf-loader
     pkgs.gst_all_1.gstreamer
     pkgs.gst_all_1.gst-plugins-base
+    pkgs.gst_all_1.gst-plugins-good
+    pkgs.pipewire
     pkgs.gobject-introspection
     pkgs.dbus
     pkgs.dejavu_fonts
@@ -78,6 +81,8 @@ pkgs.mkShell {
     export XDG_DATA_DIRS="''${GSETTINGS_SCHEMAS_PATH:-}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
     # Pango needs a font configuration, and the test host has none of its own.
     export FONTCONFIG_FILE="${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}"
+    # One loader cache with WebP in it (D21), not the one built from gdk-pixbuf alone.
+    export GDK_PIXBUF_MODULE_FILE="${pixbufLoaders}/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
     # The sandbox runtime closure, as the installed program has it (`tumbleweed.broker.nixruntime`).
     export TUMBLEWEED_TEST_RUNTIME_MANIFEST="${runtime.manifest}"
   '';

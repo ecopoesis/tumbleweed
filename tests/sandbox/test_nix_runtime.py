@@ -9,8 +9,10 @@ CI job that runs this sets `TUMBLEWEED_REQUIRE_NIX_RUNTIME=1`, so there it canno
 """
 
 import ast
+import json
 import os
 import shutil
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from tumbleweed.broker.nixruntime import (
     NixRuntime,
     load_nix_runtime,
 )
+from tumbleweed.sandbox.handler_protocol import handler_command, handler_payload
 from tumbleweed.sandbox.policy import SandboxPolicy
 from tumbleweed.sandbox.result import SandboxResult
 
@@ -138,3 +141,32 @@ def test_the_daemon_builds_its_configuration_from_the_manifest(
 
     assert config.runtime == runtime.spec
     assert config.sandbox_path == runtime.sandbox_path
+
+
+def test_the_handler_shim_runs_a_handler_on_the_closures_python(
+    runtime: NixRuntime, tmp_path: Path
+) -> None:
+    # The shim and a handler that uses what handlers use, under the interpreter the sandbox
+    # will run it with (the sandbox itself is the test above): an interpreter or a library the
+    # closure lacks fails here, not in S27's VM.
+    source = (
+        "def f(inputs):\n"
+        "    import numpy, PIL.Image\n"
+        "    image = PIL.Image.new('L', (inputs['w'], 2), 7)\n"
+        "    return {'total': int(numpy.asarray(image).sum())}\n"
+    )
+    payload = handler_payload("main", "f", {"w": 3}, {"main": source})
+    assert payload is not None
+    file = tmp_path / "payload"
+    file.write_text(payload, encoding="utf-8")
+
+    done = subprocess.run(  # noqa: S603  (the closure's interpreter, a fixed argv, no shell)
+        [runtime.spec.interpreter, *handler_command()[1:-1], str(file)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert json.loads(done.stdout) == {"ok": True, "outputs": {"total": 42}}
+    assert done.returncode == 0, done.stderr

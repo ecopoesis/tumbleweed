@@ -9,6 +9,7 @@
 }:
 let
   scan = import ./secret-scan.nix { inherit pkgs; };
+  names = import ./secret-names.nix { inherit (pkgs) lib; };
 in
 {
   # Builds the package, including its install check: every program answers --version.
@@ -38,15 +39,35 @@ in
       { }
       ''
         mkdir -p fixture/src
-        touch fixture/.anthropic-key fixture/src/SERVER.PEM fixture/src/ok.py
+        touch fixture/.env.local fixture/src/SERVER.PEM fixture/src/ok.py
         if ${scan} fixture secrets 2> out; then
           echo "the scan passed a tree with a key in it" >&2
           exit 1
         fi
-        grep -q anthropic-key out
+        grep -q '\.env\.local' out
         grep -qi server.pem out
         touch $out
       '';
+
+  # The source filter and the scan read the same .gitignore: the names it drops are the ones the
+  # scan looks for. Evaluated, not built: the assertion fails the evaluation of the check.
+  secret-names-follow-gitignore =
+    assert builtins.all names [
+      ".anthropic-key"
+      ".ANTHROPIC-KEY"
+      "server.key"
+      "SERVER.PEM"
+      ".env"
+      ".env.local"
+      "x.pyc"
+    ];
+    assert !(builtins.any names [
+      "main.py"
+      "key.py"
+      "environment.py"
+      "README.md"
+    ]);
+    pkgs.runCommand "secret-names-follow-gitignore" { } "touch $out";
 
   # The sandbox runtime: Python with Pillow and numpy starts as the sandbox starts it (`-I`:
   # no environment, no current directory), and its closure is only that.
