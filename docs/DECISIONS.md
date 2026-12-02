@@ -2389,10 +2389,22 @@ test.
 (5)) over the nixpkgs Python set with the overrides above, built with `uv_build` from nixpkgs (the build backend named in `pyproject.toml`;
 nixpkgs' is 0.13 and the project asks for `<0.13`, so the build runs with `--skip-dependency-check`:
 the backend only reads `pyproject.toml` and packs `src/`), `wrapGAppsHook4` for the typelibs, schemas, GStreamer plugin path and gdk-pixbuf
-loaders (applied once, through the Python wrapper), and a wrapper that puts on the `PATH`
-bubblewrap, slirp4netns, `prlimit` (util-linux) and `btrfs` (the snapshot backend, D28), and
-`libseccomp` on `LD_LIBRARY_PATH` (`tumbleweed.sandbox.seccomp` loads `libseccomp.so.2` by name, and
-a store path has no system search path), and `TUMBLEWEED_BROKER_SPAWN=0` by default: the shell would
+loaders (applied once, through the Python wrapper). The programs the code runs go on **the broker's
+wrapper alone** (`tumbleweed-broker`, wrapped again after the Python wrapper): bubblewrap,
+slirp4netns, `prlimit` (util-linux) and `btrfs` (the snapshot backend, D28) on its `PATH`,
+`libseccomp` on its `LD_LIBRARY_PATH` (`tumbleweed.sandbox.seccomp` loads `libseccomp.so.2` by name,
+and a store path has no system search path) and the runtime manifest (4). The shell passes its
+`PATH` on to the user's terminals, and on NixOS the store's non-setuid `mount` and `umount` would
+shadow `/run/wrappers/bin` there, so it gets none of this. Every program drops `PYTHONPATH`,
+`PYTHONHOME` and `PYTHONSTARTUP` from its environment and sets `PYTHONSAFEPATH=1`: nixpkgs' Python
+finds the package's dependencies through its own `sitecustomize`, which a `sitecustomize.py` on a
+caller's `PYTHONPATH` would replace and then run as the program (the install check proves it does not).
+The shell and the render preview show images through one gdk-pixbuf loader cache over gdk-pixbuf,
+librsvg and the WebP loader (`nix/pixbuf-loaders.nix`; the hook's own holds no WebP, and D21's
+`PixbufDecoder` refuses every WebP without it); the test that shows a WebP fails, not skips, under
+`TUMBLEWEED_REQUIRE_NIX_RUNTIME`. The microphone's plugins (`gst-plugins-good` for `pulsesrc` and
+`autoaudiosrc`, `pipewire` for `pipewiresrc`, the three `voice/gstreamer.py` tries) are in the package
+and the dev shell. The wrapper also sets `TUMBLEWEED_BROKER_SPAWN=0` by default: the shell would
 start a broker as `sys.executable -I -m tumbleweed.broker.daemon`, and an installed program's
 interpreter has none of the packages (each wrapped program adds them to its own `sys.path`), so the
 broker is `tumbleweed-broker`, started by the user or, from S27, by its systemd user service. `systemd-run` (the limits scope) is the host's. whisper.cpp and
@@ -2406,12 +2418,16 @@ JSON. The wrapper sets `TUMBLEWEED_RUNTIME_MANIFEST` to the manifest's store pat
 time. `tumbleweed.broker.nixruntime` reads it when the daemon starts and builds the `RuntimeSpec`
 (mounts, interpreter) and `BrokerConfig.sandbox_path` from it. It accepts only: a file inside
 `/nix/store` (the name and where it resolves to), at most 256 KiB, a strict model, mounts that are each
-exactly `/nix/store/<32 characters>-<name>`, no duplicates, and an interpreter and `PATH` entries
-inside a mount. Anything else stops the broker from starting; there is never a fall back to `/usr`
+exactly `/nix/store/<32 characters>-<name>` and, by `lstat`, a directory or a regular file (never a
+link, so none leads out of the store), no duplicates, and an interpreter and `PATH` entries
+inside a mount. **The trust anchor is the wrapper's `--set`**, made at build time: a location in the
+store proves that a file is immutable, not who made it (any Nix user can add store paths), so these
+checks keep a mistake or a stray variable out and do not authenticate a manifest. What the broker's
+environment names is what the broker runs. Anything else stops the broker from starting; there is never a fall back to `/usr`
 (a Nix system has none, and a broker over a runtime it was not given must not run sandboxes). With
 the variable unset the broker uses the system runtime, as in the image, so nothing there changes.
-`RuntimeSpec` still refuses a mount under a home directory, and a store path cannot be one a user or a
-sandbox can write to. The Dockerfile's runtime and the Nix one agree on what D27 needs: a Python with
+`RuntimeSpec` still refuses a mount under a home directory, and a store path is immutable once made,
+so no sandbox and no user can change a mounted closure. The Dockerfile's runtime and the Nix one agree on what D27 needs: a Python with
 Pillow and numpy found as `python3` on the sandbox's own `PATH`, no `/usr/lib/python3`, no
 alternatives links (Nix has none). One difference is deliberate: the runtime's `python3` is a small
 wrapper that sets `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1`, because numpy's OpenBLAS starts one
@@ -2423,31 +2439,50 @@ home and no `/usr`.
 
 (5) *The dev shell* has Python 3.12 with the project's dependencies and dev tools (`pytest`, `mypy`,
 `hypothesis`, `import-linter`, `pygobject-stubs`, ...), `uv` and `ruff`, GTK 4, libadwaita, VTE,
-gdk-pixbuf with the WebP loader (D21), GStreamer and its base plugins, bubblewrap, slirp4netns,
+gdk-pixbuf with the one loader cache that holds WebP (D21; `GDK_PIXBUF_MODULE_FILE` is set to it, as in
+the package), GStreamer with its base and good plugins and pipewire's, bubblewrap, slirp4netns,
 libseccomp, `prlimit`, `btrfs`, whisper.cpp, Piper, weston (`scripts/linux-session` starts it) and
 `dbus-daemon`. The Python holds the installed `tumbleweed` (what `python -I` and the tests' minimal-environment
 subprocesses import, which `PYTHONPATH` cannot give them) and `PYTHONPATH` is `src/`, so the process
 under edit imports the tree; the subprocesses see the source as of when the shell was entered. The
-manifest of the real closure is in `TUMBLEWEED_TEST_RUNTIME_MANIFEST` for the test above.
+manifest of the real closure is in `TUMBLEWEED_TEST_RUNTIME_MANIFEST` for the test above. The dev
+shell sets no `TUMBLEWEED_RUNTIME_MANIFEST`: a broker the shell starts on demand (the installed copy as
+of entering the shell) therefore uses `/usr`, which a NixOS host lacks, and its sandbox runs fail;
+work on sandbox runs from the dev shell starts the packaged broker and the shell with
+`TUMBLEWEED_BROKER_SPAWN=0` (README).
 
 (6) *Secrets.* The Nix store is world-readable, and a flake's source is copied into it, so the
 package's source is an allowlist (`lib.fileset`: `pyproject.toml`, `README.md` and `src/`, without
-any file the `.gitignore` secret patterns or byte-code would match) and the flake's own source is
-checked. `nix flake check` has three checks: the flake's source (what `nix` copied: with a git checkout
+any file whose **name** the `.gitignore` secret patterns or byte-code match: a key under another name
+is not found) and the flake's own source is checked. `.gitignore` is the one list: `nix/gitignore.nix`
+reads it, `nix/secret-names.nix` turns its secret globs into the source filter, and
+`nix/secret-scan.nix` scans for the same patterns (a check asserts that the filter drops each kind of
+name and keeps ordinary ones). `nix flake check` has three checks: the flake's source (what `nix` copied: with a git checkout
 the tracked files, with `path:` the whole directory) holds nothing the "Secrets" section of `.gitignore`
 names; the package's source holds nothing the whole `.gitignore` names and has exactly the three
-top-level entries; and the scan itself fails on a fixture with `.anthropic-key` and `SERVER.PEM` (a
+top-level entries; and the scan itself fails on a fixture with `.env.local` and `SERVER.PEM` (no test plants a file named
+as the real key) (a
 scan that matched nothing would pass forever). The patterns are read from `.gitignore`, so a pattern
 added there is scanned for with no second list. What no check can undo: with `nix build path:.` an
-ignored key in the directory is already in the store when the check runs, which is why the README says
-never to keep one there; the flake is used from a git checkout.
+ignored key in the directory is already in the store when the check runs (as with `builtins.getFlake` on
+a path, or any `path:` source), which is why the README says never to keep one there; the flake is used
+from a git checkout, and the macOS recipe builds from `git archive HEAD`, which holds the tracked files
+only.
 
 (7) *CI.* A job `nix` (Linux x86_64, parallel to `linux` and `macos`, its own `timeout-minutes: 60`,
 `contents: read` like the rest): the install action `cachix/install-nix-action` pinned by commit SHA
-(v31.11.3), no binary cache but `cache.nixos.org` (public, no secret, no token), then `nix flake check`
+(v31.11.3), no binary cache but `cache.nixos.org` (public, no secret). The action writes `access-tokens =
+github.com=<the job's token>` into `/etc/nix/nix.conf` whatever its inputs say, and the suite, which is
+this PR's code, can read that file; nothing here needs the token (the inputs are fetched from public
+archives), so the next step deletes the line, restarts `nix-daemon` and fails the job if
+`nix config show access-tokens` is not empty or the token is in a Nix configuration file. Then `nix flake check`
 (builds the package, the runtime and the checks on x86_64), the aarch64 outputs evaluated
 (`nix flake check --all-systems --no-build`, and the derivation paths of the aarch64 package, runtime
-and dev shell), every program of the built package started with `--version`, and `lint-imports` and
+and dev shell), every program of the built package started with `--version`, the installed broker started under
+temporary XDG directories and answering `tumbleweed-tools list` over its socket (the wrapper's `PATH`,
+`LD_LIBRARY_PATH` and manifest, with `--allow-unenforced-limits`: a runner has no systemd user scope;
+the sandbox over the same closure is `tests/sandbox/test_nix_runtime.py`, which also runs the handler
+shim under the closure's interpreter), and `lint-imports` and
 the whole suite inside `nix develop` under `scripts/linux-session`, with `TUMBLEWEED_CI=1` (the
 guard) and `TUMBLEWEED_REQUIRE_NIX_RUNTIME=1` (the real-closure test cannot skip). The runner is not
 the image, so the job prepares it: unprivileged user namespaces on (as the Linux job does),
@@ -2470,6 +2505,16 @@ does too; and Nix's Python wrapper sets `PYTHONNOUSERSITE` in the interpreter it
 that list a child's environment now allow by name. Two tests that list a package's modules needed
 the new ones (`broker.nixruntime`, `core.version`). The Linux job's results are unchanged.
 
+The first CI run, on a GitHub runner, failed 5 tests and errored 1, which the Ubuntu container used
+locally had not shown: the runner keeps `/lib32` and `/libx32` links in `/` (the system runtime
+mirrors them; one test used `/lib32` as the mount that does not exist, another listed the root), a Nix
+shell's `TMPDIR` is a long directory that is not under `/tmp` (two session-bus tests built a D-Bus
+socket path over the 107-byte limit, and a test of grants inside `/tmp` used pytest's directory), and
+the second error was the first one's daemons left running. The tests now name a path no host has,
+accept the optional links, make the bus's socket directory short and a grant's directory under `/tmp`
+itself, and clean up a bus that did not start. Local runs of the suite use the same layout (the links, a
+long `TMPDIR`).
+
 (9) *Entry points.* Every `[project.scripts]` program answers `--version` (`name version`, from the
 package metadata, `tumbleweed.core.version`), before any display, broker or key: the shell had it,
 the render preview, the broker and `tumbleweed-tools` get it, and `tumbleweed-sandbox-exec` answers
@@ -2477,8 +2522,11 @@ it as its own single-file source does (stdlib only, imported lazily so that sand
 it with `-S`, do not pay for the metadata machinery). `tests/test_entrypoints.py` starts each one
 listed in `pyproject.toml`, so a new script without `--version` fails there.
 
-(10) *Local builds* use the `nixos/nix:2.35.6` image, pinned by digest, with one named volume for the
-store; the tests do not use it.
+(10) *Local builds* use the `nixos/nix:2.35.6` image, pinned by digest (the README gives it), with one
+named volume for the store; the tests do not use it. **Nix itself is not pinned by the flake**:
+locally it is the image's (by digest), in CI the version the pinned install action installs, so a
+different Nix can evaluate the same lock; nothing here depends on a version-specific behaviour beyond
+flakes and `nix config show`.
 
 **Consequences.** `flake.lock` joins `uv.lock` as a file to review on update, and the two are
 independent: a lock change that moves a locked wheel moves the Nix build with it, since `locked-wheel.nix`

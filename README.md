@@ -541,7 +541,7 @@ nix build                        # the `tumbleweed` package: result/bin/tumblewe
 nix build .#sandbox-runtime      # the sandbox's runtime: Python with Pillow and numpy
 nix flake check                  # builds the package (every program answers --version), checks
                                  # that no secret can reach the store, and that the runtime starts
-nix run                          # tumbleweed-shell
+nix run                          # tumbleweed-shell (start tumbleweed-broker first, below)
 ```
 
 The installed programs find their runtime in the Nix store, never in a home directory: the
@@ -551,27 +551,38 @@ lists (a JSON file in the store, whose path the program's wrapper sets in
 else). Without that variable the broker uses the system's `/usr`, as in the container.
 
 The Nix store is world-readable, so the flake copies only an allowlist of the source (`pyproject.toml`,
-`README.md`, `src/`) into the package, and `nix flake check` fails if a key-like file is in it or in the
-flake's own source: **never put a key in the repository directory, even ignored by git**, because a
-`path:` flake (`nix build path:.`) copies the whole directory into the store.
+`README.md`, `src/`) into the package, without any file whose name `.gitignore`'s "Secrets" section
+matches (by name: a key under another name is not found), and `nix flake check` fails if such a file
+is in it or in the flake's own source. **Never put a key in the repository directory, even ignored by
+git**: a `path:` flake (`nix build path:.`, or `builtins.getFlake` on a path) copies the whole
+directory into the store before any check can run, and a store path cannot be taken back.
 
 **The broker is not started by the installed shell.** A development checkout starts one on demand
 (`python -I -m tumbleweed.broker.daemon`), which an installed program cannot do: its interpreter has
 none of the packages. The package sets `TUMBLEWEED_BROKER_SPAWN=0`, so run `tumbleweed-broker` first
-(S27 makes it a systemd user service).
+(S27 makes it a systemd user service); `nix run` alone shows a shell with no broker.
+
+In `nix develop` the shell still starts its own broker from the installed copy that was current when
+the shell was entered, and that broker gets no runtime manifest, so it uses `/usr`, which a NixOS
+host does not have: sandbox runs fail there. To work on sandbox runs from the dev shell, start the packaged broker
+(`nix build`, then `result/bin/tumbleweed-broker`) and the shell with `TUMBLEWEED_BROKER_SPAWN=0`.
 
 **On a Mac** there is no Nix build of the Linux sandbox. Use Nix in a Linux container, with a volume
-for the store so that a build is not repeated:
+for the store so that a build is not repeated. The image is pinned by digest (it is `nixos/nix:2.35.6`),
+and the source is `git archive HEAD`: the tracked files and nothing else, so that no ignored file (a
+key) is in the container, and a read-only mount of the working directory is not needed:
 
 ```sh
 docker volume create tumbleweed-nix
-docker run --rm -v tumbleweed-nix:/nix -v "$PWD":/src:ro \
+git archive HEAD | docker run --rm -i -v tumbleweed-nix:/nix \
     -e NIX_CONFIG=$'experimental-features = nix-command flakes\nsandbox = false' \
-    nixos/nix:2.35.6 sh -c 'git config --global --add safe.directory "*" && cd /src && nix flake check'
+    nixos/nix@sha256:b49cb33f3a7e5cf3933ad8774529de0e3807ec5cf54987aa7ccdfb49f2fc55ed \
+    sh -c 'mkdir /work && tar -x -C /work && nix flake check path:/work'
 ```
 
 (`sandbox = false` because the container has no user namespaces for Nix's own build sandbox; every
-input is hashed all the same.) The development shell needs a Linux machine or a NixOS VM (S27); on a
+input is hashed all the same. The image's own Nix is the one used: it is pinned by the digest, not by
+the flake.) The development shell needs a Linux machine or a NixOS VM (S27); on a
 Mac, `scripts/test-linux` runs the suite as before. Nix's `linux-builder`
 (`nix run nixpkgs#darwin.linux-builder`) is the other way: a Linux VM that a Mac's Nix sends Linux
 builds to, for `nix build .#packages.aarch64-linux.tumbleweed`.
