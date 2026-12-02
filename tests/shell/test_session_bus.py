@@ -23,6 +23,7 @@ import selectors
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -110,6 +111,12 @@ class Bus:
     """A private session bus and a client connection to it, for the length of a test."""
 
     def __init__(self, directory: Path) -> None:
+        # The bus's socket is `<directory>/dbus-XXXXXXXX`, and a socket path is at most 107 bytes:
+        # a pytest directory under a long TMPDIR (a CI runner's, with a Nix shell's own directory
+        # in it) is too long, so the bus gets a short directory of its own.
+        directory = Path(tempfile.mkdtemp(prefix="tw-bus-"))
+        assert len(str(directory)) + len("/dbus-XXXXXXXX") <= 107, f"{directory} is too long"
+        self.directory = directory
         config = directory / "bus.conf"
         config.write_text(BUS_CONFIG.format(directory=directory))
         daemon = shutil.which("dbus-daemon")
@@ -121,7 +128,15 @@ class Bus:
             stdin=subprocess.DEVNULL,
         )
         assert self.daemon.stdout is not None
-        line = read_until(self.daemon, "stdout", b"\n")
+        try:
+            line = read_until(self.daemon, "stdout", b"\n")
+        except BaseException:
+            # No bus for the test to close: do not leave the daemon or its directory behind.
+            self.daemon.kill()
+            self.daemon.wait(timeout=10)
+            self.daemon.stdout.close()
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
         self.address = line.decode().splitlines()[0]
         from tumbleweed.shell._gi import Gio
 
@@ -234,6 +249,7 @@ class Bus:
             self.daemon.wait(timeout=10)
         assert self.daemon.stdout is not None
         self.daemon.stdout.close()
+        shutil.rmtree(self.directory, ignore_errors=True)
 
 
 def test_the_shell_exports_exactly_the_reviewed_objects_and_actions_on_the_session_bus(

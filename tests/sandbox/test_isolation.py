@@ -129,12 +129,13 @@ class TestRunning:
             run_sandbox(policy(workspace, "/no/such/program"))
 
     def test_a_runtime_mount_that_vanished_is_a_launch_error(self, workspace: Opened) -> None:
-        if Path("/lib32").exists():
-            pytest.skip("this host has /lib32")
-        runtime = RuntimeSpec(mounts=(MountPath("/usr"), MountPath("/lib32")))
+        # A name under /usr that no host has, so that the test does not depend on which of the
+        # optional /lib32 and /libx32 links the host keeps.
+        gone = "/usr/tumbleweed-no-such-directory"
+        runtime = RuntimeSpec(mounts=(MountPath("/usr"), MountPath(gone)))
         broken = SandboxPolicy(command=("/bin/true",), workspace=workspace, runtime=runtime)
 
-        with pytest.raises(SandboxLaunchError, match="Can't find source path /lib32"):
+        with pytest.raises(SandboxLaunchError, match=f"Can't find source path {gone}"):
             run_sandbox(broken)
 
     def test_a_program_that_fails_is_a_result_not_an_error(self, workspace: Opened) -> None:
@@ -398,7 +399,9 @@ class TestHome:
             "dev",
             "etc",
             "lib",
+            "lib32",  # the optional links of a host's /, mirrored when it has them
             "lib64",
+            "libx32",
             "proc",
             "sbin",
             "tmp",
@@ -639,21 +642,25 @@ class TestGrants:
         assert helper.stdout == "/dev/null ''\n"
 
     def test_a_grant_inside_tmp_is_refused_and_the_hosts_tmp_is_not_visible(
-        self, workspace: Opened, tmp_path: Path
+        self, workspace: Opened
     ) -> None:
         # The sandbox's /tmp is its own tmpfs, which Landlock lets a program write to, so a grant
         # inside it would be writable by Landlock's rules whatever its mount says: none may be.
-        granted = tmp_path / "granted"
-        granted.mkdir()
-        (tmp_path / "sibling.txt").write_text("also in tmp")
-        with opened(granted) as handle:
-            with pytest.raises(InvalidPolicyError, match="builds itself"):
-                grant(granted, GrantAccess.READ, handle)
-            seen = report(
-                workspace, payloads.ACCESS, json.dumps({"read": [f"{tmp_path}/sibling.txt"]})
-            )
+        # The directory is under /tmp itself: pytest's tmp_path follows TMPDIR, which a Nix shell
+        # points elsewhere.
+        with tempfile.TemporaryDirectory(dir="/tmp") as made:
+            tmp_dir = Path(made)
+            granted = tmp_dir / "granted"
+            granted.mkdir()
+            (tmp_dir / "sibling.txt").write_text("also in tmp")
+            with opened(granted) as handle:
+                with pytest.raises(InvalidPolicyError, match="builds itself"):
+                    grant(granted, GrantAccess.READ, handle)
+                seen = report(
+                    workspace, payloads.ACCESS, json.dumps({"read": [f"{tmp_dir}/sibling.txt"]})
+                )
 
-        assert seen["read"] == {f"{tmp_path}/sibling.txt": "ENOENT"}
+            assert seen["read"] == {f"{tmp_dir}/sibling.txt": "ENOENT"}
 
     def test_the_grants_descriptors_are_not_open_in_the_program(
         self, workspace: Opened, home_scratch: Path
