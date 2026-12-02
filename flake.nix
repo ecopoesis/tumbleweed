@@ -81,6 +81,7 @@
               pkgs
               runtime
               src
+              testsSource
               self
               ;
             package = tumbleweed;

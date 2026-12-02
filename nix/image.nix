@@ -82,7 +82,7 @@
           Label = "root";
           # Room for the user's files and snapshots; the image is sparse, and the disk can be
           # grown afterwards (README).
-          SizeMinBytes = "12G";
+          SizeMinBytes = "20G";
         };
       };
     };

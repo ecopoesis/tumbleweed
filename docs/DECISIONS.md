@@ -2648,7 +2648,7 @@ there is no network service to log in over (no sshd). The kiosk's own login uses
 
 (6) *Images.* `packages.<system>.kiosk-image` (`nix/image.nix`) for `x86_64-linux` and
 `aarch64-linux`: a raw GPT disk made by `image.repart` (an appliance image, not rebuilt in place):
-an EFI system partition with systemd-boot and a UKI, and a btrfs root of 12 GiB (sparse; zstd,
+an EFI system partition with systemd-boot and a UKI, and a btrfs root of 20 GiB (sparse; zstd,
 `noatime`, `user_subvol_rm_allowed`) holding the store and, once the first boot has made it, the
 home subvolume (`btrfs.filesystem = "/"`). It does not grow at first boot (the README says how to
 grow the disk by hand). x86_64 is built in CI by the `nixos-vm` job (repart needs no KVM, but a user
@@ -2706,7 +2706,7 @@ rather than running the test without it (a VM test under emulation is too slow t
 it builds `.#kiosk-vm-test` and `.#kiosk-image`, after the user-namespace sysctl the repart build needs. Cost:
 locally, with the store warm, the test is about 155 s of VM time (boot 60 s, the rest the test)
 and the build around five minutes; cold, the job downloads the VM's closure (a few GB, much of it
-the `nix` job's) and builds the image (a few GB of store paths copied into a 12 GiB sparse disk):
+the `nix` job's) and builds the image (a few GB of store paths copied into a 20 GiB sparse disk):
 **not measured on a runner**, budgeted at 40 minutes, and to be checked on the first run. The
 `nix` job's evaluation step also evaluates both images and the test. If the hosted runner cannot
 offer KVM, the job becomes `schedule:` (nightly) and PLAN's fallback applies; README says so.

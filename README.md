@@ -608,7 +608,7 @@ nix build .#kiosk-vm-test -L                     # the VM test: needs KVM and th
 Docker Desktop on a Mac is; an x86_64 image there needs emulation and is slow) or Nix's
 `linux-builder` (`nix run nixpkgs#darwin.linux-builder`, then `nix build` with it as a remote
 builder). The image is a raw disk: copy it out of the store (`cp --no-preserve=mode result/*.raw
-tumbleweed.raw`; it is sparse, 12 GiB of disk), `qemu-img convert -f raw -O qcow2 tumbleweed.raw
+tumbleweed.raw`; it is sparse, 20 GiB of disk), `qemu-img convert -f raw -O qcow2 tumbleweed.raw
 tumbleweed.qcow2` if the VM manager wants qcow2.
 
 **Booting it.** UTM: *Create a new VM, Virtualize, Other*, skip the ISO, boot with *UEFI*, delete

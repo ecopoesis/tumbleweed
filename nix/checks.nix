@@ -4,6 +4,7 @@
   pkgs,
   runtime,
   src,
+  testsSource,
   self,
   package,
 }:
@@ -29,6 +30,12 @@ in
     pyproject.toml
     src"
     [ "$(ls -A ${src})" = "$expected" ] || { echo "unexpected top-level entries:"; ls -A ${src}; exit 1; }
+    touch $out
+  '';
+
+  # What the VM test copies to the store (pyproject.toml and tests/) holds nothing the scan names.
+  tests-source-is-clean = pkgs.runCommand "tests-source-is-clean" { } ''
+    ${scan} ${testsSource} all
     touch $out
   '';
 
