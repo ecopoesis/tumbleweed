@@ -17,8 +17,8 @@ as a request of its own (`AnswerPrompt`), so no handler waits on a person and th
 prompt down with `ClosePrompt` (`shellprompts`).
 
 In development the shell starts the daemon on demand and reconnects with backoff
-(`tumbleweed.broker.client.BrokerConnector`); on the target a systemd user service starts it, with the btrfs snapshot subvolume the
-home layout gives it (S27, D33).
+(`tumbleweed.broker.client.BrokerConnector`); on the target a systemd user service starts it, with
+the btrfs snapshot subvolume the home layout gives it (S27, D33).
 """
 
 import argparse
