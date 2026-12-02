@@ -13,8 +13,9 @@ package was built: a location in the store proves a file is immutable, not who m
 user can add store paths), so the check below keeps a mistake or a stray variable out and does
 not authenticate a manifest. What the broker's environment names is what the broker runs:
 
-- the manifest is a file inside `/nix/store` (after symlinks too), which is immutable: no path a
-  user or a sandbox can write to is ever read as a runtime;
+- the manifest is a file inside `/nix/store` (after symlinks too), which is immutable once made:
+  nothing a user or a sandbox can write to is ever read as a runtime, and no one can change one
+  that was built;
 - every mount is a directory or a regular file of the store itself, never a symbolic link (a
   link is checked with `lstat`, so one that leads out of the store is refused too);
 - every mount is exactly one store path (`/nix/store/<hash>-<name>`), never the store as a whole

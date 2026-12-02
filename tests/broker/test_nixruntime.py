@@ -18,6 +18,7 @@ from tumbleweed.broker.nixruntime import (
     MANIFEST_KIND,
     MAX_MANIFEST_BYTES,
     RUNTIME_MANIFEST_ENV,
+    NixRuntime,
     load_nix_runtime,
     parse_nix_runtime,
 )
@@ -101,6 +102,7 @@ def test_a_mount_that_is_not_exactly_one_store_path_is_refused_by_that_rule(moun
         ({"interpreter": f"/nix/store/{'c' * 32}-other/bin/python3"}, "an unmounted interpreter"),
         ({"interpreter": f"{PYTHON}/bin/../bin/python3"}, "an unnormalised interpreter"),
         ({"interpreter": PYTHON}, "an interpreter that is a mount, not a file in one"),
+        ({"interpreter": f"{PYTHON}/bin/py:thon"}, "an interpreter that holds a PATH separator"),
         ({"path": ""}, "an empty path"),
         ({"path": ":"}, "a path of separators only"),
         ({"path": f"{PYTHON}/bin:/usr/bin"}, "a path entry outside the mounts"),
@@ -234,6 +236,16 @@ class TestAStoreOnDisk:
         with pytest.raises(RuntimeManifestError, match="not valid UTF-8"):
             load_nix_runtime(self.write(store, b'{"kind": "\xff"}'), store=str(store))
 
+    def test_a_mount_may_be_a_regular_file(self, tmp_path: Path) -> None:
+        # A store path is a file as often as a directory (a script, a data file).
+        store = self.store(tmp_path)
+        (store / f"{'b' * 32}-glibc-2.42").rmdir()
+        (store / f"{'b' * 32}-glibc-2.42").write_text("not a directory")
+
+        runtime = load_nix_runtime(self.write(store), store=str(store))
+
+        assert runtime.spec.mounts == (PYTHON, LIBC)
+
     def test_a_mount_that_is_a_link_is_refused_even_into_the_store(self, tmp_path: Path) -> None:
         store = self.store(tmp_path)
         (store / f"{'b' * 32}-glibc-2.42").rmdir()
@@ -269,6 +281,26 @@ class TestTheDaemonsConfiguration:
 
         assert config.runtime == RuntimeSpec.merged_usr()
         assert config.sandbox_path == "/usr/bin:/bin"
+
+    def test_the_runtimes_path_and_mounts_reach_the_configuration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Only the Nix job has a store to load from; this is what the daemon does with its result.
+        runtime = parse_nix_runtime(manifest(path=f"{PYTHON}/bin:{LIBC}/bin"))
+        loaded: list[str] = []
+
+        def load(location: str) -> NixRuntime:
+            loaded.append(location)
+            return runtime
+
+        monkeypatch.setattr("tumbleweed.broker.daemon.load_nix_runtime", load)
+        environment = self.environment(tmp_path, **{RUNTIME_MANIFEST_ENV: f"/nix/store/{HASH}-m"})
+
+        config = build_config(_parser().parse_args([]), environment, tmp_path / "sockets")
+
+        assert loaded == [f"/nix/store/{HASH}-m"]
+        assert config.runtime == runtime.spec
+        assert config.sandbox_path == f"{PYTHON}/bin:{LIBC}/bin"
 
     @pytest.mark.parametrize("location", ["", "relative.json", "/tmp/runtime.json"])
     def test_a_manifest_that_is_not_in_the_store_stops_the_broker_from_starting(

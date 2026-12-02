@@ -143,8 +143,9 @@ jobs:
       - name: Free disk space for the Nix store
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
-      # No binary cache but cache.nixos.org (public, no secret), and no token for Nix: flake.lock pins
-      # every input. Flakes are on for this job only, as in the README.
+      # No binary cache but cache.nixos.org (public, no secret): flake.lock pins
+      # every input. The action configures a token for Nix all the same: the next step removes it.
+      # Flakes are on for this job only, as in the README.
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         with:
           extra_nix_config: |
@@ -157,13 +158,17 @@ jobs:
       # daemon restarted, and the job fails if any token is still configured.
       - name: Remove the job's token from the Nix configuration
         run: |
+          set -euo pipefail
+          test -n "$GITHUB_TOKEN"
           sudo sed -i '/^[[:space:]]*access-tokens[[:space:]]*=/d' /etc/nix/nix.conf
           sudo systemctl restart nix-daemon.service
-          if [ -n "$(nix config show access-tokens)" ]; then
+          # Assigned on its own line, so that a failing `nix config show` fails the step.
+          tokens="$(nix config show access-tokens)"
+          if [ -n "$tokens" ]; then
             echo "Nix still has access tokens configured" >&2
             exit 1
           fi
-          if sudo grep -rIl "$GITHUB_TOKEN" /etc/nix "$HOME/.config/nix" 2>/dev/null; then
+          if sudo grep -rIlF -- "$GITHUB_TOKEN" /etc/nix "$HOME/.config/nix" 2> /dev/null; then
             echo "the job's token is still in a Nix configuration file" >&2
             exit 1
           fi
@@ -191,6 +196,11 @@ jobs:
           nix build --print-build-logs --out-link package .#tumbleweed
           for program in package/bin/*; do "$program" --version; done
 
+      # Ubuntu 24.04 runners block unprivileged user namespaces with AppArmor, and bubblewrap
+      # needs them (ARCHITECTURE section 11).
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       # The installed broker, not just its `--version`: the wrapper's PATH (bubblewrap, ...), the
       # runtime manifest it sets, and the socket answer a real client. `--allow-unenforced-limits`
       # because a runner has no systemd user scope; the sandbox itself is run over the same
@@ -216,11 +226,6 @@ jobs:
             echo "the installed broker did not answer" >&2
             exit 1
           fi
-
-      # Ubuntu 24.04 runners block unprivileged user namespaces with AppArmor, and bubblewrap
-      # needs them (ARCHITECTURE section 11).
-      - name: Allow unprivileged user namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # What the image has and the runner does not: the system Python's Pillow and numpy (the tests
       # that use the system runtime, as in the Linux job), dbus-daemon, and the second user the IPC

@@ -2398,7 +2398,19 @@ and a store path has no system search path) and the runtime manifest (4). The sh
 shadow `/run/wrappers/bin` there, so it gets none of this. Every program drops `PYTHONPATH`,
 `PYTHONHOME` and `PYTHONSTARTUP` from its environment and sets `PYTHONSAFEPATH=1`: nixpkgs' Python
 finds the package's dependencies through its own `sitecustomize`, which a `sitecustomize.py` on a
-caller's `PYTHONPATH` would replace and then run as the program (the install check proves it does not).
+caller's `PYTHONPATH` would replace and then run as the program, and the same sitecustomize runs the
+import lines of a `.pth` file in a `NIX_PYTHONPATH` (and takes `NIX_PYTHONPREFIX` and
+`NIX_PYTHONEXECUTABLE`), so those three are dropped too (the wrapper sets none of them: each
+program's script adds its own paths). The install check proves that neither a `sitecustomize.py` on
+`PYTHONPATH` nor a `.pth` in `NIX_PYTHONPATH` runs, in every program.
+**Known limit, for S27:** the shell's wrapper still puts on its `PATH` the Python of the package and
+the `bin` of its dependencies (python3, pydoc, f2py and the like, the `bin` of idna, httpx2, cffi,
+httpx, charset-normalizer, numpy and onnxruntime, gobject-introspection's and glib's tools and gettext),
+and on its `XDG_DATA_DIRS` the schemas of gsettings-desktop-schemas, gtk4 and pipewire; the terminal
+builder copies `PATH` and `XDG_DATA_DIRS` from the shell's environment (`INHERITED_VARIABLES`), so a
+terminal of the installed shell sees them (`PYTHONPATH` and `PYTHONSAFEPATH` it does not: they are not
+listed). Giving terminals the pre-wrapper environment means the outer wrapper keeping it in a variable
+that `child_environment` restores, with its tests (I5), which is not a small change to take here.
 The shell and the render preview show images through one gdk-pixbuf loader cache over gdk-pixbuf,
 librsvg and the WebP loader (`nix/pixbuf-loaders.nix`; the hook's own holds no WebP, and D21's
 `PixbufDecoder` refuses every WebP without it); the test that shows a WebP fails, not skips, under
@@ -2481,7 +2493,9 @@ archives), so the next step deletes the line, restarts `nix-daemon` and fails th
 and dev shell), every program of the built package started with `--version`, the installed broker started under
 temporary XDG directories and answering `tumbleweed-tools list` over its socket (the wrapper's `PATH`,
 `LD_LIBRARY_PATH` and manifest, with `--allow-unenforced-limits`: a runner has no systemd user scope;
-the sandbox over the same closure is `tests/sandbox/test_nix_runtime.py`, which also runs the handler
+a sandbox run *through* the installed broker is not in this job (it needs the runner's systemd user
+scope and Landlock to line up) and is S27's VM test; the sandbox over the same closure is
+`tests/sandbox/test_nix_runtime.py`, which also runs the handler
 shim under the closure's interpreter), and `lint-imports` and
 the whole suite inside `nix develop` under `scripts/linux-session`, with `TUMBLEWEED_CI=1` (the
 guard) and `TUMBLEWEED_REQUIRE_NIX_RUNTIME=1` (the real-closure test cannot skip). The runner is not

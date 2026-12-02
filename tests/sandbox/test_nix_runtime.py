@@ -166,6 +166,7 @@ def test_the_handler_shim_runs_a_handler_on_the_closures_python(
         text=True,
         timeout=60,
         check=False,
+        env={},
     )
 
     assert json.loads(done.stdout) == {"ok": True, "outputs": {"total": 42}}

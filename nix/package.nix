@@ -104,6 +104,15 @@ ps.buildPythonPackage {
     "PYTHONHOME"
     "--unset"
     "PYTHONSTARTUP"
+    # nixpkgs' sitecustomize reads these three from the environment (addsitedir runs the import
+    # lines of a .pth file); the programs add their own paths in their scripts, so nothing here
+    # is lost by dropping the caller's.
+    "--unset"
+    "NIX_PYTHONPATH"
+    "--unset"
+    "NIX_PYTHONPREFIX"
+    "--unset"
+    "NIX_PYTHONEXECUTABLE"
     "--set"
     "PYTHONSAFEPATH"
     "1"
@@ -126,7 +135,19 @@ ps.buildPythonPackage {
     # A PYTHONPATH of the caller's is not honoured: its sitecustomize.py does not run.
     mkdir "$TMPDIR/hostile"
     echo 'raise SystemExit("a PYTHONPATH sitecustomize ran")' > "$TMPDIR/hostile/sitecustomize.py"
-    PYTHONPATH="$TMPDIR/hostile" "$out/bin/tumbleweed-tools" --version
+    # Nor a NIX_PYTHONPATH's: nixpkgs' sitecustomize runs the import lines of a .pth file in it.
+    mkdir "$TMPDIR/hostile-pth"
+    echo 'import sys; sys.exit("a NIX_PYTHONPATH .pth ran")' > "$TMPDIR/hostile-pth/x.pth"
+    for program in "$out"/bin/*; do
+      PYTHONPATH="$TMPDIR/hostile" NIX_PYTHONPATH="$TMPDIR/hostile-pth" "$program" --version
+    done
+    # The combined loader cache (WebP) is the last GDK_PIXBUF_MODULE_FILE in every wrapper.
+    for program in "$out"/bin/*; do
+      if tr -c '[:print:]' '\n' < "$program" | grep -q "GDK_PIXBUF_MODULE_FILE"; then
+        tr -c '[:print:]' '\n' < "$program" | grep "GDK_PIXBUF_MODULE_FILE" | tail -n 1 \
+          | grep -q "gdk-pixbuf-loaders"
+      fi
+    done
     # The broker's tools are the broker's alone: the shell's PATH has none of them.
     if grep -q bubblewrap "$out/bin/tumbleweed-shell"; then
       echo "the shell's wrapper carries the broker's environment" >&2
