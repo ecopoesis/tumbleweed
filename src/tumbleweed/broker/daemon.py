@@ -17,7 +17,8 @@ as a request of its own (`AnswerPrompt`), so no handler waits on a person and th
 prompt down with `ClosePrompt` (`shellprompts`).
 
 In development the shell starts the daemon on demand and reconnects with backoff
-(`tumbleweed.broker.client.BrokerConnector`); on the target a systemd user service starts it (S27).
+(`tumbleweed.broker.client.BrokerConnector`); on the target a systemd user service starts it, with the btrfs snapshot subvolume the
+home layout gives it (S27, D33).
 """
 
 import argparse
@@ -40,6 +41,7 @@ from tumbleweed.broker.config import (
     RUN_SETUP_WAIT,
     UNDO_WAIT,
     BrokerConfig,
+    SnapshotSettings,
 )
 from tumbleweed.broker.deny import DenyContext
 from tumbleweed.broker.errors import BrokerError
@@ -265,8 +267,22 @@ def _parser() -> argparse.ArgumentParser:
         help="DEVELOPMENT ONLY: run sandboxes on a host with no systemd scope, which cannot "
         "enforce the process and total-memory limits (the target needs them)",
     )
+    parser.add_argument(
+        "--btrfs-snapshots",
+        type=_absolute_directory,
+        metavar="DIRECTORY",
+        help="a btrfs subvolume, owned by you with mode 0700, for the read-only subvolume "
+        "snapshots of write runs (default: copies only; the target gives it, D33)",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
     return parser
+
+
+def _absolute_directory(text: str) -> Path:
+    path = Path(text)
+    if not path.is_absolute() or "\0" in text:
+        raise argparse.ArgumentTypeError("must be an absolute path")
+    return path
 
 
 def build_config(
@@ -275,6 +291,7 @@ def build_config(
     """The daemon's configuration from its command line and the user's environment."""
     deny = DenyContext.for_current_user(environ)
     data_home: Path = args.data_home if args.data_home is not None else Path(deny.data_home)
+    snapshots = SnapshotSettings(btrfs_directory=args.btrfs_snapshots)
     manifest = environ.get(RUNTIME_MANIFEST_ENV)
     if manifest is None:
         # The system's runtime: `/usr` (Debian, Ubuntu, the Linux image).
@@ -284,6 +301,7 @@ def build_config(
             deny=deny,
             require_landlock=not args.no_landlock,
             require_scope_limits=not args.allow_unenforced_limits,
+            snapshots=snapshots,
         )
     # A Nix install: the closure its package was built with. Not finding it is an error, never a
     # fall back to `/usr`, which a Nix system does not have (S26, D32).
@@ -296,6 +314,7 @@ def build_config(
         sandbox_path=nix.sandbox_path,
         require_landlock=not args.no_landlock,
         require_scope_limits=not args.allow_unenforced_limits,
+        snapshots=snapshots,
     )
 
 

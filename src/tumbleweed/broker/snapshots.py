@@ -37,6 +37,7 @@ import ctypes
 import functools
 import logging
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -398,7 +399,10 @@ class BtrfsCli:
     (`/proc/self/fd/N`), so that no path is looked up twice."""
 
     def __init__(self, program: str) -> None:
-        self._program = program
+        # The tool runs with a `PATH` of its own (below), which a Nix system's tools are not on, so
+        # a bare name is looked up here, on the broker's `PATH` (the package's wrapper puts
+        # btrfs-progs there, D32), and the child is given the absolute path (S27, D33).
+        self._program = shutil.which(program) or program
 
     def is_btrfs(self, fd: int) -> bool:
         if not Path("/proc/self/fd").is_dir():

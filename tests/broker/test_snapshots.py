@@ -479,3 +479,27 @@ def test_the_subvolume_root_is_found_by_its_inode_number(
     os.close(fd)
     assert depth == 1
     assert elsewhere is None
+
+
+def test_the_btrfs_program_is_looked_up_on_the_brokers_path_and_run_by_its_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool is run with a fixed `PATH` that a Nix system's tools are not on (S27, D33): a bare
+    name found on the broker's own `PATH` is what the child is started with."""
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    bin_directory = tmp_path / "bin"
+    bin_directory.mkdir()
+    marker = tmp_path / "ran"
+    program = bin_directory / "btrfs"
+    program.write_text(f'#!/bin/sh\necho "$@" > {marker}\n')
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_directory))
+    (tmp_path / "snapshots").mkdir()
+    directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        BtrfsCli("btrfs").delete(directory, "gone")
+    finally:
+        os.close(directory)
+
+    assert marker.read_text().startswith("subvolume delete /proc/self/fd/")
