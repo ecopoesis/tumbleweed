@@ -2402,7 +2402,16 @@ caller's `PYTHONPATH` would replace and then run as the program, and the same si
 import lines of a `.pth` file in a `NIX_PYTHONPATH` (and takes `NIX_PYTHONPREFIX` and
 `NIX_PYTHONEXECUTABLE`), so those three are dropped too (the wrapper sets none of them: each
 program's script adds its own paths). The install check proves that neither a `sitecustomize.py` on
-`PYTHONPATH` nor a `.pth` in `NIX_PYTHONPATH` runs, in every program.
+`PYTHONPATH` nor a `.pth` in `NIX_PYTHONPATH` runs, in every program. Unsetting names one variable at a
+time (`PYTHONPYCACHEPREFIX` would make a program run a `.pyc` of the caller's), so each program's
+script also runs in isolated mode: the postFixup hook appends ` -I` to the shebang of every
+`.*-wrapped` script, which makes the interpreter ignore every `PYTHON*` variable and the user site (the
+`NIX_PYTHON*` unsets stay: nixpkgs' sitecustomize reads those from `os.environ`; the scripts add their
+own paths, so `-I` takes none away), and the install check plants a `.pyc` under `PYTHONPYCACHEPREFIX`
+over a module every program imports and shows it does not run. What a wrapper cannot close are the
+native routes into a process: `LD_PRELOAD`, `GIO_EXTRA_MODULES`, `GST_PLUGIN_PATH`, `GTK_MODULES` and the
+like are the loader's and the libraries', not the interpreter's; they are the caller's own environment
+and outside what this package defends.
 **Known limit, for S27:** the shell's wrapper still puts on its `PATH` the Python of the package and
 the `bin` of its dependencies (python3, pydoc, f2py and the like, the `bin` of idna, httpx2, cffi,
 httpx, charset-normalizer, numpy and onnxruntime, gobject-introspection's and glib's tools and gettext),

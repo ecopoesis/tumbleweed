@@ -87,6 +87,18 @@ ps.buildPythonPackage {
     makeWrapperArgs+=("''${gappsWrapperArgs[@]}")
     # One loader cache with WebP in it (D21), after (so over) the hook's, from gdk-pixbuf alone.
     makeWrapperArgs+=(--set GDK_PIXBUF_MODULE_FILE ${pixbufLoaders}/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache)
+    # Isolated mode for every program's script: the interpreter then ignores every PYTHON*
+    # variable (PYTHONPYCACHEPREFIX would make it run a .pyc of the caller's) and the user site,
+    # not just the ones the wrapper unsets. The NIX_PYTHON* unsets stay: nixpkgs' sitecustomize
+    # reads those from os.environ, which -I does not touch. The scripts add their own paths.
+    isolatePython() {
+      for script in "$out"/bin/.*-wrapped*; do
+        if [ -f "$script" ] && head -n 1 "$script" | grep -q '^#!.*python'; then
+          sed -i '1 s/$/ -I/' "$script"
+        fi
+      done
+    }
+    postFixupHooks+=(isolatePython)
     wrapTheBroker() {
       wrapProgram "$out/bin/tumbleweed-broker" \
         --prefix PATH : ${runtimePath} \
@@ -135,6 +147,26 @@ ps.buildPythonPackage {
     # A PYTHONPATH of the caller's is not honoured: its sitecustomize.py does not run.
     mkdir "$TMPDIR/hostile"
     echo 'raise SystemExit("a PYTHONPATH sitecustomize ran")' > "$TMPDIR/hostile/sitecustomize.py"
+    # Nor a .pyc of the caller's under PYTHONPYCACHEPREFIX: planted over a module every program
+    # imports, as a hash-unchecked pyc, so that only the interpreter's isolation can stop it.
+    mkdir "$TMPDIR/evil"
+    echo 'import sys; sys.exit("a PYTHONPYCACHEPREFIX pyc ran")' > "$TMPDIR/evil/version.py"
+    target="$(echo "$out"/lib/python*/site-packages/tumbleweed/core/version.py)"
+    ${python.interpreter} - "$target" "$TMPDIR/evil/version.py" "$TMPDIR/pc" <<'PY'
+    import importlib.util, py_compile, sys
+    target, evil, prefix = sys.argv[1:]
+    sys.pycache_prefix = prefix
+    py_compile.compile(
+        evil,
+        cfile=importlib.util.cache_from_source(target),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    )
+    PY
+    test -n "$(find "$TMPDIR/pc" -name 'version.*.pyc')"
+    for program in "$out"/bin/*; do
+      PYTHONPYCACHEPREFIX="$TMPDIR/pc" "$program" --version
+    done
     # Nor a NIX_PYTHONPATH's: nixpkgs' sitecustomize runs the import lines of a .pth file in it.
     mkdir "$TMPDIR/hostile-pth"
     echo 'import sys; sys.exit("a NIX_PYTHONPATH .pth ran")' > "$TMPDIR/hostile-pth/x.pth"
