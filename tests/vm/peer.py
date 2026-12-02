@@ -44,8 +44,8 @@ from tumbleweed.ipc.prompt_messages import (
 )
 from tumbleweed.ipc.sockdir import SocketDirectory
 from tumbleweed.shell.viewmodel.terminal import (
-    Account,
     child_environment,
+    current_account,
     login_argv,
     resolve_target,
 )
@@ -195,15 +195,17 @@ async def write_undo(directory: str, denied: str) -> dict[str, JsonValue]:
     shell = ScriptedShell(allow_write=directory)
     async with await connect(shell) as client:
         task = (await client.start_task()).task
+        # The place the user refuses first: the run that tries to write there anyway has no
+        # write grant at all, so it takes no snapshot the undo below could pick.
+        refused = await client.request_write(task, RunId.new(), denied, "edit the other project")
+        tried = await client.run_in_sandbox(
+            task, RunId.new(), ("python3", "-I", "-c", write_code(denied))
+        )
         granted = await client.request_write(task, RunId.new(), directory, "edit the project")
         written = await client.run_in_sandbox(
             task, RunId.new(), ("python3", "-I", "-c", edit_code(directory))
         )
         listed = (await client.list_snapshots()).snapshots
-        refused = await client.request_write(task, RunId.new(), denied, "edit the other project")
-        tried = await client.run_in_sandbox(
-            task, RunId.new(), ("python3", "-I", "-c", write_code(denied))
-        )
         undone = await client.undo_last_change(task)
         await client.end_task(task)
     return {
@@ -224,9 +226,7 @@ def terminal(pid: int) -> dict[str, JsonValue]:
     from the shell's own, and the `PATH` and `python3` a login shell of it finds."""
     raw = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     source = dict(item.decode().split("=", 1) for item in raw if item and b"=" in item)
-    target = resolve_target(
-        Account(name=os.environ["USER"], home=os.environ["HOME"], login_shell=os.environ["SHELL"])
-    )
+    target = resolve_target(current_account())
     environment = child_environment(source, target)
     argv = (*login_argv(target, environment), "-c", 'printf "%s\\n" "$PATH"; command -v python3')
     done = subprocess.run(  # noqa: S603  (the shell's own argv for a terminal, plus -c)

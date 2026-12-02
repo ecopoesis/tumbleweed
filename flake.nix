@@ -30,6 +30,16 @@
         ];
       };
 
+      # What the VM test runs: the test-only peer and the repo's `btrfs`-marked tests, with the
+      # pytest configuration they need. Not part of the package, the module or the image.
+      testsSource = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./pyproject.toml
+          (lib.fileset.fileFilter (file: !(import ./nix/secret-names.nix { inherit lib; } file.name)) ./tests)
+        ];
+      };
+
       perSystem =
         system:
         let
@@ -47,6 +57,16 @@
             default = tumbleweed;
             sandbox-runtime = runtime.env;
             sandbox-runtime-manifest = runtime.manifest;
+            # Needs KVM and the `nixos-test` feature, so it is not in `checks` (D33 (7), (9)).
+            kiosk-vm-test = import ./nix/tests/kiosk.nix {
+              inherit
+                pkgs
+                self
+                python
+                testsSource
+                ;
+              package = tumbleweed;
+            };
           };
           devShells.default = import ./nix/dev-shell.nix {
             inherit
@@ -69,6 +89,7 @@
       outputs = forSystems perSystem;
     in
     {
+      nixosModules.default = import ./nix/module.nix { inherit self; };
       packages = lib.mapAttrs (_: o: o.packages) outputs;
       devShells = lib.mapAttrs (_: o: o.devShells) outputs;
       checks = lib.mapAttrs (_: o: o.checks) outputs;
