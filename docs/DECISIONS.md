@@ -2654,7 +2654,7 @@ home subvolume (`btrfs.filesystem = "/"`). It does not grow at first boot (the R
 grow the disk by hand). x86_64 is built in CI by the `nixos-vm` job (repart needs no KVM, but a user
 namespace) and **aarch64 is evaluated, not built**, in the `nix` job, like the package (D32 (7)):
 no aarch64 runner and no emulated build are worth their cost for an image whose module the VM test
-ran. The image's own boot is therefore checked by hand (it was booted in S27, README) and not by CI:
+ran. The image's own boot is therefore checked by hand and not by CI (it was booted under KVM in S27: autologin, the shell on screen):
 the module the test boots is the one the image has, on a different disk layout (the home is a
 directory of the root's btrfs there and a file system of its own in the test; `tumbleweed-home`
 handles both). aarch64 and Parallels are untested: UTM is the target the README names.
@@ -2704,8 +2704,8 @@ same pinned install action and token removal as the `nix` job, `system-features`
 reloaded and triggered) and the job **fails, naming the cause**, if `/dev/kvm` is still not there,
 rather than running the test without it (a VM test under emulation is too slow to be a test). Then
 it builds `.#kiosk-vm-test` and `.#kiosk-image`, after the user-namespace sysctl the repart build needs. Cost:
-locally, with the store warm, the test is about 155 s of VM time (boot 60 s, the rest the test)
-and the build around five minutes; cold, the job downloads the VM's closure (a few GB, much of it
+locally, with the store warm, the test is 155 s of VM time (boot 60 s, the rest the twelve
+subtests) and under three minutes from `nix build` to the end; cold, the job downloads the VM's closure (a few GB, much of it
 the `nix` job's) and builds the image (a few GB of store paths copied into a 20 GiB sparse disk):
 **not measured on a runner**, budgeted at 40 minutes, and to be checked on the first run. The
 `nix` job's evaluation step also evaluates both images and the test. If the hosted runner cannot
