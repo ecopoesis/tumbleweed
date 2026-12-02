@@ -7,6 +7,7 @@ ends as a fixed line of ours in the image's place, never as a decode.
 
 import functools
 import logging
+import os
 import threading
 from typing import TYPE_CHECKING
 from unittest import mock
@@ -139,6 +140,9 @@ class TestShowingAnImage:
             assert size(view.texture) == (3, 2)
             assert view.notice == ""
         else:  # (the loader is a package of its own: a system without it says so)
+            # The Nix package and dev shell build their loader cache with it (D21, D32): there it
+            # is a failure, not a host that happens to lack the package.
+            assert os.environ.get("TUMBLEWEED_REQUIRE_NIX_RUNTIME") != "1", "no WebP loader"
             assert view.texture is None
             assert view.notice == "Only PNG, JPEG and WebP images can be shown."
 

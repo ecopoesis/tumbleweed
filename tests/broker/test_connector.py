@@ -333,7 +333,12 @@ class TestTheDaemonAsAProcess:
                 finally:
                     await terminate(process, wait=timedelta(seconds=10))
 
-                assert names <= {"HOME", "PATH", "XDG_RUNTIME_DIR"}
+                # PYTHONNOUSERSITE: set by the interpreter's own wrapper on a Nix host, not passed.
+                # Allowed only where the interpreter is Nix's, so that nothing else may add it.
+                nix_added = (
+                    {"PYTHONNOUSERSITE"} if sys.executable.startswith("/nix/store/") else set()
+                )
+                assert names <= {"HOME", "PATH", "XDG_RUNTIME_DIR"} | nix_added
                 assert "ANTHROPIC_API_KEY" not in names
 
         run(scenario, deadline=60)
