@@ -2557,3 +2557,133 @@ independent: a lock change that moves a locked wheel moves the Nix build with it
 reads the lock. A dependency added to `pyproject.toml` must exist in nixpkgs at a version that satisfies
 it, or be a `lockedWheel`; the build fails otherwise (`pythonRuntimeDepsCheck`), which is the point.
 macOS has no outputs: no Nix build of a Linux sandbox runs there (README: the container).
+
+## D33 — NixOS kiosk VM: the broker as the user's systemd service, a btrfs home the user owns, an autologin kiosk with escape hatches, and a VM test that proves the mechanism with a test-only peer (2026-12-02, accepted)
+
+**Context.** S27 is the last step of v1: the target OS (ARCHITECTURE section 11) that boots into the
+shell. Everything it needs exists: the package and the sandbox runtime closure (D32), the btrfs
+snapshot backend (D28), the trusted prompt (S18) and the limits scope that D28 and #73 left to "the
+real target". What was never run for real is the whole: a broker under a user manager with a systemd
+scope, Landlock and seccomp on a kernel that has them, and a btrfs home the user owns. This step runs
+it, and its acceptance is a test.
+
+**Decision.** (1) *The module.* `nixosModules.default` (`nix/module.nix`) defines `services.tumbleweed`:
+`enable`, `user` (the one user the kiosk is for), `package` (the flake's own, with the runtime
+manifest in its wrapper), `settings` (a TOML attribute set), `btrfs` (the layout of (4)) and `kiosk`
+(the session of (5)). Nothing in it is a setting that weakens a sandbox: there is no option, flag,
+unit, provider or environment variable that makes the broker grant without the user's prompt, run
+without Landlock, or run without enforced limits (a reviewer can grep the module, the package and the
+image for `allow-unenforced-limits`, `no-landlock` and for a way to grant; the VM test asserts that the
+running broker has none of them, (7)).
+
+(2) *The broker is a systemd user service,* `tumbleweed-broker.service`, `wantedBy default.target`, for
+the configured user only (`ConditionUser`). It starts with the user's manager, so it exists before the
+shell does and outlives a shell that crashes. The shell does not start one (#156): the package's wrapper
+sets `TUMBLEWEED_BROKER_SPAWN=0` with `--set-default`; the kiosk session never overrides it, and the
+VM test shows one broker process whose parent is the user manager and the shell's environment holding
+`0`. Its hardening is what a process that makes namespaces for a living can take: `NoNewPrivileges`
+(bubblewrap is not setuid here; the seccomp filter needs it anyway), `UMask=0077`, `LockPersonality`,
+`RestrictSUIDSGID`, `RestrictRealtime`. **Not set, and why:** `ProtectSystem`, `ProtectHome`,
+`PrivateTmp`, `PrivateDevices`, `Protect*`, `RestrictNamespaces`, `CapabilityBoundingSet`,
+`SystemCallFilter` and `MemoryDenyWriteExecute`. A user manager can apply the first group only inside
+a user and mount namespace of its own, which the broker would then be in when it makes the sandbox's
+(nested namespaces and the mounts of `/nix/store` paths are what bubblewrap does, and the broker
+needs the user's real home to decide grants); `RestrictNamespaces` and a syscall filter would stop
+bubblewrap, slirp4netns and `systemd-run`; MDWE breaks libffi closures (ctypes loads libseccomp).
+The kernel and the launcher enforce the sandbox (Landlock, seccomp, namespaces, the scope's cgroup);
+the unit adds no second, weaker copy of them that could fail differently. `systemd-run` is on the
+unit's `PATH` (the package's wrapper has the rest). The unit passes no secret: the key is read by the
+shell from the user's `0600` file (I6), the unit has no `Environment` that holds one, and the broker
+never sees it. `PYTHONUNBUFFERED`/`PYTHONUTF8` are not set (they are ignored under `-I`, #175): the
+broker logs through `logging` to stderr, which is line-buffered, and the journal is UTF-8.
+
+(3) *Config.* `settings` is rendered to TOML and **copied** to `~/.config/tumbleweed/config.toml` if it
+is not there (never over the user's own edits): the config reader refuses a symlink and a file that
+is not the user's (D-config), so a store path cannot be the file. It holds the STT and TTS endpoints
+(`[voice] stt_url`, `[voice.tts]`), the model and the base URL, and **no secret**: a key in the file is
+refused by the reader, and the module offers no option that would put one in the store. The API key
+goes in `~/.config/tumbleweed/api-key` (mode 0600), which the user creates at first use. The Nix
+store, the image, the units and the environment of the shell and the broker never hold it.
+
+(4) *The home is btrfs and the user owns it.* The file system that holds `/home` is btrfs (the module
+asserts it), mounted with `user_subvol_rm_allowed` (the module adds it to that mount's options), so
+that the broker, which is the user, can delete the read-only snapshot subvolumes it made (btrfs lets
+an unprivileged user create a subvolume where they can write, and delete one only with this option,
+which applies to the whole file system: any subvolume the user can write to). `tumbleweed-home.service`
+(a root oneshot before `systemd-user-sessions`) makes `/home/<user>` a **subvolume owned by the user**
+(converting a plain directory by `cp -a --reflink` into a new subvolume, once), `.snapshots` in it for
+snapper (root's, as snapper requires), and, as the user, `~/.local/share/tumbleweed/btrfs-snapshots`, a
+subvolume with mode 0700 that the broker is started with (`--btrfs-snapshots`, new in this step:
+`SnapshotSettings.btrfs_directory`, which no command line could set before, so the backend had never
+run in a daemon). Layout: the user's home is one subvolume, so a broker snapshot is of the whole home
+(D28's accepted risk), and the snapshot subvolume is **inside** it: a snapshot leaves a nested
+subvolume out, so it does not snapshot itself, and `~/.local/share/tumbleweed/` is on the deny list
+as before. A snapper timeline config for `/home/<user>` (hourly, kept by snapper's own limits) is the
+user's whole-home history, apart from the broker's per-run snapshots. This step's `BtrfsCli` looks the
+`btrfs` program up on the broker's own `PATH` (it ran the tool with a fixed `PATH` of `/usr/...`, which
+a Nix system has none of, so the backend silently fell back to copies there: the VM test checks the
+backend that took the snapshot, not only that the files came back).
+
+(5) *The session.* greetd with an **initial session** that logs the user straight into the kiosk
+(Cage, `-s` so that VT switching works, running `tumbleweed-kiosk-session`: it starts the broker
+service if it is not up, runs `tumbleweed-shell`, and `exec`s `foot` if the shell exits non-zero, so
+a crash leaves a terminal and the user's own shell; a zero exit ends the session). When a session
+ends greetd shows a text greeter (tuigreet) that offers the Tumbleweed kiosk and the fallback **Sway**
+session (both `wayland-sessions` entries; `programs.sway`). VT2 has a getty login (`getty@tty2` is
+started at boot, and logind starts the other VTs on demand). PipeWire (with PulseAudio and ALSA
+compatibility, rtkit) for the microphone and speech. **No sshd** is in the image, and the firewall
+stays at the NixOS default. The user's password is a **documented default** (`tumbleweed`, README),
+not a secret, set as a hash in the module and **expired** at the first boot (`chage -d 0`, once, by
+a marker), so that the first password login (VT2 or the greeter) is forced to run `passwd`. The kiosk
+logs in without a password and needs none.
+
+(6) *Images.* `packages.<system>.kiosk-image` for `x86_64-linux` and `aarch64-linux`: a GPT disk image
+(systemd-boot, an EFI system partition and a btrfs root made by `image.repart`, grown to the disk at
+first boot), `qcow2` for UTM/Parallels/QEMU. x86_64 is built where KVM is not needed (repart does not
+boot a VM) and aarch64 is **evaluated** in CI, not built, like the package (D32 (7)); the README says
+how to build it from macOS (the container of D32 (10) with a remote or Linux builder for aarch64).
+
+(7) *The VM test* (`checks`-style, exposed as `packages.x86_64-linux.kiosk-vm-test`, built with
+`nix build .#kiosk-vm-test`; it is not in `checks` because `nix flake check` of the `nix` job has no
+`kvm`/`nixos-test` features). It proves, in the PLAN's order: the kiosk session starts the shell
+(Cage and the shell run as the user); a shell crash (`SIGKILL`) yields `foot`; the fallback Sway
+session and the kiosk are offered (the `.desktop` files greetd's greeter reads) and VT2 has a login
+prompt, whose default password is refused until changed; the broker service runs as the user, as the
+only broker, started by the user manager, the shell holding `TUMBLEWEED_BROKER_SPAWN=0`; a sandboxed
+run succeeds through the installed broker; a write run followed by an undo restores the files; home
+is btrfs, a subvolume, with snapper's timeline on and a snapshot made. **The mechanism, not just the
+outcome:** the undo used the btrfs backend (the audit entry says `["btrfs"]` and the saved folder is a
+read-only subvolume in the snapshot subvolume); the run's limits were enforced (a systemd scope with
+`MemoryMax` and `TasksMax` exists while it runs, the result's `unenforced` is empty, Landlock is
+`applied`, and the run's own `/proc/self/status` shows `Seccomp: 2`); the running broker has neither
+`--allow-unenforced-limits` nor `--no-landlock`; the user, not root, can create and delete a
+subvolume in the home. **Who answers the prompt.** A write grant goes through the broker's trusted
+prompt like any other, and nothing grants without one: the test has a **test-only peer**
+(`tests/vm/peer.py`, built into the test derivation only, never into the package, the module or the
+image), a client of the broker as the user whose request handler is a shell's: it takes `ShowPrompt`,
+acknowledges it and answers `AnswerPrompt` on **its own connection**, the only one the broker
+accepts. There is no flag, option or environment variable in `src/`, the module or the image for a
+broker that grants without a prompt, and the peer is not a user-facing CLI. The same peer drives the
+one sandboxed run through the installed broker that D32 (7) deferred (#174), because no program of the
+package starts a run. **The `btrfs`-marked tests** (`tests/broker/test_snapshots_btrfs.py`) run in the
+VM too, as root: they make their own loopback btrfs (which needs `CAP_SYS_ADMIN`), so "as the user on
+the home" is what the broker run proves instead. CLAUDE.md says so.
+
+(8) *#174, the terminals.* A terminal of the installed shell gets its `PATH` from the shell, which the
+package's wrapper has prefixed with store paths. On NixOS the terminal is a **login** shell run under
+`env -i`, and `/etc/profile` sets `PATH` and `XDG_DATA_DIRS` from the system's profiles, so the
+terminal sees the system's `python3` first; the VM test shows it (a terminal's `python3` is not the
+package's interpreter, its `PATH` starts with the system's). The wrapper stays as D32 left it.
+
+(9) *CI.* A job `nixos-vm` on `ubuntu-24.04` (its own `timeout-minutes: 40`, `contents: read`, the
+same pinned actions and token removal as the `nix` job): a udev rule makes `/dev/kvm` usable
+(`KERNEL=="kvm", GROUP="kvm", MODE="0666"`, reloaded and triggered) and the job fails, naming the
+cause, if `/dev/kvm` is still not there, rather than running the test without it (a VM test under
+TCG is too slow to be a test). The `nix` job's evaluation step also evaluates both images and the
+test. If the hosted runner cannot offer KVM, the same job becomes `schedule:` (nightly) and PLAN's
+fallback applies; it is documented in README.
+
+**Consequences.** There is one real place where the whole security story runs, and CI is told when it
+stops being true. The image is a kiosk with a known default password and no network service: it is a
+development and demo VM, not a hardened appliance (the user can open a terminal by design, I1). The
+real-hardware bring-up (drivers, secure boot) is out of scope (PLAN backlog).
