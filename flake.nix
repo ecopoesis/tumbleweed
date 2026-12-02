@@ -90,7 +90,20 @@
     in
     {
       nixosModules.default = import ./nix/module.nix { inherit self; };
-      packages = lib.mapAttrs (_: o: o.packages) outputs;
+      # The kiosk VM image's system, one per architecture (D33 (6)).
+      nixosConfigurations = lib.genAttrs systems (
+        system:
+        nixpkgs.lib.nixosSystem {
+          modules = [
+            (import ./nix/image.nix { inherit self; })
+            { nixpkgs.hostPlatform = system; }
+          ];
+        }
+      );
+      packages = lib.mapAttrs (
+        system: o:
+        o.packages // { kiosk-image = self.nixosConfigurations.${system}.config.system.build.image; }
+      ) outputs;
       devShells = lib.mapAttrs (_: o: o.devShells) outputs;
       checks = lib.mapAttrs (_: o: o.checks) outputs;
       apps = forSystems (system: {

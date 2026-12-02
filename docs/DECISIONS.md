@@ -2632,16 +2632,32 @@ ends greetd shows a text greeter (tuigreet) that offers the Tumbleweed kiosk and
 session (both `wayland-sessions` entries; `programs.sway`). VT2 has a getty login (`getty@tty2` is
 started at boot, and logind starts the other VTs on demand). PipeWire (with PulseAudio and ALSA
 compatibility, rtkit) for the microphone and speech. **No sshd** is in the image, and the firewall
-stays at the NixOS default. The user's password is a **documented default** (`tumbleweed`, README),
-not a secret, set as a hash in the module and **expired** at the first boot (`chage -d 0`, once, by
-a marker), so that the first password login (VT2 or the greeter) is forced to run `passwd`. The kiosk
-logs in without a password and needs none.
+stays at the NixOS default. The user's password is a **documented default** (`tumbleweed`, README), not a secret, set as a
+hash in the module and **expired** at the first boot (`chage -d 0`, once, by a marker), so that the
+first password login at VT2 (or `su`) is forced to run `passwd`. **What the expiry cost, found by
+the VM test:** an expired account fails PAM's account phase with `NEW_AUTHTOK_REQD`, which aborts
+greetd's autologin (and with it the boot to the kiosk: greetd exits) and keeps the user's systemd
+manager from starting (so there is no broker). Neither has anyone to ask for a new password. So the
+module makes the account phase of exactly two PAM services, `greetd` and `systemd-user`, ignore
+`NEW_AUTHTOK_REQD` (`[success=ok new_authtok_reqd=ignore default=bad]` and `pam_permit`: `ok` would
+still be the stack's result), and nothing else: locked accounts and the other account checks still
+fail them, and every other login (VT2's `login`, `su`, ...) is forced to change the password. The
+consequence is that **the greeter's password login accepts the default password until it is
+changed, without forcing the change**; greetd cannot ask for one. The README says to change it, and
+there is no network service to log in over (no sshd). The kiosk's own login uses no password.
 
-(6) *Images.* `packages.<system>.kiosk-image` for `x86_64-linux` and `aarch64-linux`: a GPT disk image
-(systemd-boot, an EFI system partition and a btrfs root made by `image.repart`, grown to the disk at
-first boot), `qcow2` for UTM/Parallels/QEMU. x86_64 is built where KVM is not needed (repart does not
-boot a VM) and aarch64 is **evaluated** in CI, not built, like the package (D32 (7)); the README says
-how to build it from macOS (the container of D32 (10) with a remote or Linux builder for aarch64).
+(6) *Images.* `packages.<system>.kiosk-image` (`nix/image.nix`) for `x86_64-linux` and
+`aarch64-linux`: a raw GPT disk made by `image.repart` (an appliance image, not rebuilt in place):
+an EFI system partition with systemd-boot and a UKI, and a btrfs root of 12 GiB (sparse; zstd,
+`noatime`, `user_subvol_rm_allowed`) holding the store and, once the first boot has made it, the
+home subvolume (`btrfs.filesystem = "/"`). It does not grow at first boot (the README says how to
+grow the disk by hand). x86_64 is built in CI by the `nixos-vm` job (repart needs no KVM, but a user
+namespace) and **aarch64 is evaluated, not built**, in the `nix` job, like the package (D32 (7)):
+no aarch64 runner and no emulated build are worth their cost for an image whose module the VM test
+ran. The image's own boot is therefore checked by hand (it was booted in S27, README) and not by CI:
+the module the test boots is the one the image has, on a different disk layout (the home is a
+directory of the root's btrfs there and a file system of its own in the test; `tumbleweed-home`
+handles both). aarch64 and Parallels are untested: UTM is the target the README names.
 
 (7) *The VM test* (`checks`-style, exposed as `packages.x86_64-linux.kiosk-vm-test`, built with
 `nix build .#kiosk-vm-test`; it is not in `checks` because `nix flake check` of the `nix` job has no
@@ -2667,7 +2683,14 @@ broker that grants without a prompt, and the peer is not a user-facing CLI. The 
 one sandboxed run through the installed broker that D32 (7) deferred (#174), because no program of the
 package starts a run. **The `btrfs`-marked tests** (`tests/broker/test_snapshots_btrfs.py`) run in the
 VM too, as root: they make their own loopback btrfs (which needs `CAP_SYS_ADMIN`), so "as the user on
-the home" is what the broker run proves instead. CLAUDE.md says so.
+the home" is what the broker run proves instead. CLAUDE.md says so. **They had never run**: the CI
+gate always skips them. The first run failed: `test_a_folder_on_btrfs_is_snapshotted_read_only_and_put_back`
+restored through the descriptor the snapshot had walked, and on btrfs a listing through it missed
+the file made since, so the new file stayed. An undo opens its target again (the broker does), so
+the test now does too; the production path was never wrong, and the VM's write run shows the new
+file removed. The second thing the VM found: `BtrfsCli` ran `btrfs` with a fixed `PATH` of
+`/usr/...`, so on NixOS the backend would have fallen back to copies without a word; (4) fixes it,
+and the VM test asserts the backend.
 
 (8) *#174, the terminals.* A terminal of the installed shell gets its `PATH` from the shell, which the
 package's wrapper has prefixed with store paths. On NixOS the terminal is a **login** shell run under
@@ -2676,12 +2699,26 @@ terminal sees the system's `python3` first; the VM test shows it (a terminal's `
 package's interpreter, its `PATH` starts with the system's). The wrapper stays as D32 left it.
 
 (9) *CI.* A job `nixos-vm` on `ubuntu-24.04` (its own `timeout-minutes: 40`, `contents: read`, the
-same pinned actions and token removal as the `nix` job): a udev rule makes `/dev/kvm` usable
-(`KERNEL=="kvm", GROUP="kvm", MODE="0666"`, reloaded and triggered) and the job fails, naming the
-cause, if `/dev/kvm` is still not there, rather than running the test without it (a VM test under
-TCG is too slow to be a test). The `nix` job's evaluation step also evaluates both images and the
-test. If the hosted runner cannot offer KVM, the same job becomes `schedule:` (nightly) and PLAN's
-fallback applies; it is documented in README.
+same pinned install action and token removal as the `nix` job, `system-features` with `kvm` and
+`nixos-test`): a udev rule makes `/dev/kvm` usable (`KERNEL=="kvm", GROUP="kvm", MODE="0666"`,
+reloaded and triggered) and the job **fails, naming the cause**, if `/dev/kvm` is still not there,
+rather than running the test without it (a VM test under emulation is too slow to be a test). Then
+it builds `.#kiosk-vm-test` and `.#kiosk-image`, after the user-namespace sysctl the repart build needs. Cost:
+locally, with the store warm, the test is about 155 s of VM time (boot 60 s, the rest the test)
+and the build around five minutes; cold, the job downloads the VM's closure (a few GB, much of it
+the `nix` job's) and builds the image (a few GB of store paths copied into a 12 GiB sparse disk):
+**not measured on a runner**, budgeted at 40 minutes, and to be checked on the first run. The
+`nix` job's evaluation step also evaluates both images and the test. If the hosted runner cannot
+offer KVM, the job becomes `schedule:` (nightly) and PLAN's fallback applies; README says so.
+
+(10) *Fold-ins.* #156 (the shell must not spawn a broker): done, by the wrapper's default and the
+service, and shown by the VM test. #174: the terminal's `PATH` and `python3` are the system's
+because a login shell resets them (shown, with the shell's own `PATH` for contrast); the sandboxed
+run through the installed broker is done. #175: the unit sets no `PYTHON*` variable (what `-I`
+ignores would not matter); the session's native loader variables are the login shell's, with none of
+`LD_PRELOAD`, `GIO_EXTRA_MODULES`, `GST_PLUGIN_PATH` or `GTK_MODULES` set by the module; the
+`toPythonApplication` change and the double `GDK_PIXBUF_MODULE_FILE` stay open (nothing in the
+module needs them).
 
 **Consequences.** There is one real place where the whole security story runs, and CI is told when it
 stops being true. The image is a kiosk with a known default password and no network service: it is a

@@ -186,12 +186,14 @@ jobs:
         run: nix flake check --print-build-logs
 
       # aarch64 is evaluated, not built: the outputs of every system must evaluate, and the target's
-      # package and runtime resolve to derivations.
+      # package, runtime and kiosk image resolve to derivations (the x86_64 image and the VM test
+      # are built by the `nixos-vm` job).
       - name: Evaluate the aarch64 outputs
         run: |
           nix flake check --all-systems --no-build
           for output in packages.aarch64-linux.tumbleweed packages.aarch64-linux.sandbox-runtime \
-              devShells.aarch64-linux.default; do
+              devShells.aarch64-linux.default packages.aarch64-linux.kiosk-image \
+              packages.x86_64-linux.kiosk-image packages.x86_64-linux.kiosk-vm-test; do
             nix eval --raw ".#${output}.drvPath"
             echo
           done
@@ -265,3 +267,77 @@ jobs:
             lint-imports
             scripts/linux-session pytest -rs
           '
+
+  nixos-vm:
+    name: NixOS kiosk VM test (KVM) and the x86_64 image
+    runs-on: ubuntu-24.04
+    # A cold run downloads the VM's closure (the kernel, systemd, Cage, Sway, GTK, the dev tools of the
+    # test: about 6 GB, most of it already needed by the `nix` job's, none of it cached between
+    # runs) and boots one VM for about three minutes; the image is built after it. Budget: 40
+    # minutes, measured in S27 (README): see D33 (9).
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space for the Nix store
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      # The runner has KVM but not for everyone: the udev rule makes /dev/kvm usable by the job's
+      # user (GitHub's documented way). Without KVM a NixOS VM test runs under emulation, which is
+      # too slow to be a test, so the job fails here, naming the cause: then the job moves to a
+      # nightly `schedule:` (PLAN S27, README).
+      - name: Make /dev/kvm usable
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [ ! -c /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "this runner has no usable /dev/kvm: the VM test needs it (PLAN S27: run it nightly instead)" >&2
+            exit 1
+          fi
+
+      # As in the `nix` job, plus the features a NixOS VM test is scheduled by.
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = false
+            system-features = nixos-test benchmark big-parallel kvm
+
+      - name: Remove the job's token from the Nix configuration
+        run: |
+          set -euo pipefail
+          test -n "$GITHUB_TOKEN"
+          sudo sed -i '/^[[:space:]]*access-tokens[[:space:]]*=/d' /etc/nix/nix.conf
+          sudo systemctl restart nix-daemon.service
+          tokens="$(nix config show access-tokens)"
+          if [ -n "$tokens" ]; then
+            echo "Nix still has access tokens configured" >&2
+            exit 1
+          fi
+          places=()
+          for place in /etc/nix "$HOME/.config/nix"; do
+            if sudo test -e "$place"; then places+=("$place"); fi
+          done
+          if sudo grep -rIlF -- "$GITHUB_TOKEN" "${places[@]}"; then
+            echo "the job's token is still in a Nix configuration file" >&2
+            exit 1
+          fi
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # The acceptance of S27 (docs/PLAN.md), in one VM: see nix/tests/kiosk.nix and D33 (7).
+      - name: The kiosk VM test
+        run: nix build --print-build-logs --no-link .#kiosk-vm-test
+
+      # systemd-repart builds the image in a user namespace of its own (`unshare`), which Ubuntu
+      # 24.04 runners block with AppArmor (the Linux job does the same).
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # The image builds (repart does not boot it; the module it holds is what the test ran).
+      - name: The x86_64 kiosk image
+        run: nix build --print-build-logs --no-link .#kiosk-image
