@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, final
 
-from tumbleweed.broker.client import BrokerClient
+from tumbleweed.broker.client import BrokerClient, BrokerRefused
 from tumbleweed.core.ids import RunId, SnapshotId
 from tumbleweed.core.types import JsonValue
 from tumbleweed.ipc.broker_messages import (
@@ -58,8 +58,9 @@ SYSTEMCTL: Final = "systemctl"
 class ScriptedShell:
     """The shell's request handler: records each prompt and answers it as the user was said to."""
 
-    def __init__(self, allow_write: str | None) -> None:
+    def __init__(self, allow_write: str | None, *, allow_any: bool = False) -> None:
         self._allow_write = allow_write
+        self._allow_any = allow_any
         self.shown: list[ShowPrompt] = []
         self.answers: list[str] = []
         self._tasks: set[asyncio.Task[None]] = set()
@@ -78,7 +79,9 @@ class ScriptedShell:
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a shell request")
 
     def _decide(self, access: object) -> AllowDecision | DenyDecision:
-        if isinstance(access, WriteAccess) and access.path == self._allow_write:
+        if isinstance(access, WriteAccess) and (
+            self._allow_any or access.path == self._allow_write
+        ):
             return AllowDecision(kind="allow", scope="task", picked=None)
         return DenyDecision(kind="deny", reason="user_denied")
 
@@ -283,6 +286,24 @@ async def write_undo(directory: str, denied: str) -> dict[str, JsonValue]:
     }
 
 
+async def hidden(paths: Sequence[str]) -> dict[str, JsonValue]:
+    """A write grant on each of `paths`, with a shell that would say yes to any of them: the
+    broker must refuse before it asks (the prompts shown stay empty)."""
+    results: list[JsonValue] = []
+    shell = ScriptedShell(allow_write=None, allow_any=True)
+    async with await connect(shell) as client:
+        task = (await client.start_task()).task
+        for path in paths:
+            try:
+                outcome = await client.request_write(task, RunId.new(), path, "a persistence path")
+            except BrokerRefused as refused:  # refused outright is a refusal too
+                results.append({"path": path, "granted": False, "refused": refused.reason})
+            else:
+                results.append({"path": path, "granted": outcome.granted})
+        await client.end_task(task)
+    return {"results": results, "prompts": shell.prompts()}
+
+
 def terminal(pid: int) -> dict[str, JsonValue]:
     """What a terminal of the shell `pid` gets: its environment as `child_environment` builds it
     from the shell's own, and the `PATH` and `python3` a login shell of it finds."""
@@ -311,12 +332,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     write.add_argument("directory")
     write.add_argument("denied")
     commands.add_parser("snapshot-id")
+    persistence = commands.add_parser("hidden")
+    persistence.add_argument("paths", nargs="+")
     shell = commands.add_parser("terminal")
     shell.add_argument("pid", type=int)
     args = parser.parse_args(argv)
     match args.command:
         case "sandbox":
             out = asyncio.run(sandbox())
+        case "hidden":
+            out = asyncio.run(hidden(args.paths))
         case "snapshot-id":
             out = {"id": str(SnapshotId.new())}
         case "write-undo":

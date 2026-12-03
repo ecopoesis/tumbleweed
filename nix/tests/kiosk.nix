@@ -105,7 +105,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_tty_matches("1", "New password:")
         machine.fail("pgrep -u ${user} -f bin/cage")  # the kiosk waits for it
         machine.fail("test -e /var/lib/tumbleweed/first-boot-done")
-        t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} (L|LK|NP)\b")  # no password yet
+        t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} L\b")  # locked: not empty (NP), and no password yet
         machine.send_chars("short\n")
         machine.send_chars("short\n")
         machine.wait_until_tty_matches("1", "Too short")
@@ -127,7 +127,8 @@ pkgs.testers.runNixOSTest {
         machine.wait_for_file("/var/lib/tumbleweed/first-boot-done")
         t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} P\b")
         machine.fail("grep -rlF -e " + shlex.quote(PASSWORD) + " /etc/systemd /etc/static/systemd /var/lib/tumbleweed")
-        machine.succeed("systemctl cat tumbleweed-first-boot.service | grep -qv " + shlex.quote(PASSWORD))
+        machine.fail("systemctl cat tumbleweed-first-boot.service | grep -qF -e " + shlex.quote(PASSWORD))
+        machine.fail("journalctl -b --no-pager | grep -qF -e " + shlex.quote(PASSWORD))
 
     with subtest("home is btrfs, a subvolume the user owns, mounted for the user to delete subvolumes"):
         machine.succeed("test \"$(stat -f -c %T /home/${user})\" = btrfs")
@@ -171,6 +172,26 @@ pkgs.testers.runNixOSTest {
         # nothing at all: a fresh subvolume of the user's
         machine.succeed("${homeSetup} ${user} /home/crash3")
         machine.succeed("test \"$(stat -c '%i %U' /home/crash3)\" = '256 ${user}'")
+
+    with subtest("a hidden entry of the home cannot be granted, even if the user would say yes"):
+        paths = [
+            ".local/share/systemd/user/tumbleweed-broker.service.d",
+            ".local/share/dbus-1/services",
+            ".config/systemd/user",
+            ".config/sway",
+            ".config/foot",
+            ".bash_logout",
+            ".nix-profile",
+            ".local/state/nix",
+            ".profile",
+            ".some-tool-nobody-lists",
+        ]
+        as_user("mkdir -p " + " ".join("~/" + p for p in paths if p != ".bash_logout" and p != ".profile"))
+        as_user("touch ~/.bash_logout ~/.profile")
+        found = peer("hidden", *["/home/${user}/" + p for p in paths])
+        print(found)
+        t.assertEqual([r["granted"] for r in found["results"]], [False] * len(paths))
+        t.assertEqual(found["prompts"], [])  # refused before anyone is asked
 
     with subtest("the kiosk session starts the shell"):
         kiosk_up()

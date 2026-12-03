@@ -142,11 +142,14 @@ let
       echo "Tumbleweed: first boot."
       echo "Choose a password for $user (at least $minimum characters). It is asked for at the"
       echo "greeter and on the second console (Ctrl+Alt+F2); the kiosk itself starts without it."
+      # Ctrl-C and Ctrl-Z do not end the prompt: it is how the kiosk is let in.
+      trap "" INT TSTP
       echo
       while :; do
-        read -r -s -p "New password: " first
+        # `IFS=` keeps blanks in the password; a Ctrl-D (end of input) asks again.
+        IFS= read -r -s -p "New password: " first || { echo; continue; }
         echo
-        read -r -s -p "Again: " second
+        IFS= read -r -s -p "Again: " second || { echo; continue; }
         echo
         if [ "''${#first}" -lt "$minimum" ]; then
           echo "Too short: at least $minimum characters."
@@ -300,8 +303,12 @@ in
             message = "services.tumbleweed.settings: ${lib.concatStringsSep ", " (secretNamed cfg.settings)} look like secrets, and the Nix store is world-readable: put the API key in ~/.config/tumbleweed/api-key (mode 0600)";
           }
           {
-            assertion = !(lib.hasPrefix "/nix/store/" (cfg.settings.agent.key_file or ""));
-            message = "services.tumbleweed.settings.agent.key_file is in the Nix store, which is world-readable";
+            assertion = !(lib.any (prefix: lib.hasPrefix prefix (cfg.settings.agent.key_file or "")) [
+              "/nix/"
+              "/run/current-system"
+              "/run/booted-system"
+            ]);
+            message = "services.tumbleweed.settings.agent.key_file is in the Nix store (or a link into it), which is world-readable";
           }
         ];
 
@@ -392,6 +399,9 @@ in
             TTYVHangup = true;
             TTYVTDisallocate = true;
             TimeoutStartSec = "infinity";
+            # Whatever ends the prompt without a password set, it asks again (the kiosk waits).
+            Restart = "on-failure";
+            RestartSec = 1;
           };
         };
 

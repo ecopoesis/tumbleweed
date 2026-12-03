@@ -482,7 +482,11 @@ _SYSTEM_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 def _root_owned(path: Path) -> bool:
-    """Whether `path` is root's and writable by nobody else (so a user cannot replace it)."""
+    """Whether `path` is root's and writable by nobody else (so a user cannot replace it).
+
+    Scope: this checks the file and its own directory, not every ancestor. A root-owned `bin`
+    inside a directory a user can rename could still be swapped; the system's directories and
+    the Nix profiles and store, which are what this accepts in practice, have no such ancestor."""
     try:
         info = path.stat()
     except OSError:

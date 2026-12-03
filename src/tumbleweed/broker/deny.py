@@ -187,8 +187,10 @@ HOME_DENY: Final = (
     ".mysql_history",
     ".sqlite_history",
     ".node_repl_history",
-    # what the user's session or manager runs at the next login: a write there escapes the
-    # sandbox later (S27, D33: the kiosk's `bash -l` and the user manager's units)
+    # what the user's session, manager, session bus, terminal, compositor or `PATH` runs at the
+    # next login or activation: a write there escapes the sandbox later (S27, D33 (11)). These
+    # are the entries the XDG variables can move; every hidden entry of a home is refused as a
+    # class besides (`HIDDEN_HOME_ENTRIES`)
     ".profile",
     ".bash_profile",
     ".bash_login",
@@ -199,6 +201,20 @@ HOME_DENY: Final = (
     ".config/systemd",
     ".config/environment.d",
     ".config/autostart",
+    ".bash_logout",
+    ".config/foot",
+    ".config/sway",
+    ".config/i3",
+    ".config/pipewire",
+    ".config/wireplumber",
+    ".config/mimeapps.list",
+    ".sway",
+    ".i3",
+    ".nix-profile",
+    ".local/state/nix",
+    ".local/share/systemd",
+    ".local/share/dbus-1",
+    ".local/share/applications",
     # Tumbleweed's own directories at their default places (the XDG variables may differ
     # between processes, so the defaults are listed as well as what the environment says)
     ".config/tumbleweed",
@@ -245,6 +261,10 @@ SYSTEM_DENY: Final = (
 )
 
 SHARED_DIRECTORY: Final = "world-writable sticky directory"  # the label of that refusal
+HIDDEN_HOME_ENTRIES: Final = "hidden entries of the home"
+"""The label of the class refusal: no grant may be, or be inside, `~/.<anything>`. Every login-,
+session-, bus-, terminal-, compositor- and `PATH`-configuration a user has lives there, and a
+list of names cannot keep up with it (S27, D33 (11)); `~` itself is refused as an ancestor."""
 _XDG: Final = (
     ("XDG_CONFIG_HOME", ".config"),
     ("XDG_DATA_HOME", ".local/share"),
@@ -462,10 +482,24 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries",)
+    __slots__ = ("_entries", "_homes")
 
-    def __init__(self, entries: Sequence[DenyEntry]) -> None:
+    def __init__(self, entries: Sequence[DenyEntry], homes: Sequence[tuple[str, ...]] = ()) -> None:
         self._entries = tuple(entries)
+        self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
+
+    def _hidden(self, folded: tuple[str, ...]) -> DenyMatch | None:
+        for home in self._homes:
+            if (
+                len(folded) > len(home)
+                and folded[: len(home)] == home
+                and folded[len(home)].startswith(".")
+            ):
+                relation = (
+                    DenyRelation.EQUAL if len(folded) == len(home) + 1 else DenyRelation.INSIDE
+                )
+                return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)
+        return None
 
     @classmethod
     def build(cls, context: DenyContext) -> Self:
@@ -479,7 +513,12 @@ class DenyRules:
             entries.append(
                 DenyEntry(definition.label, _forms_of(definition.label, definition.path))
             )
-        return cls(entries)
+        homes: list[tuple[str, ...]] = []
+        for home in context.homes:  # as written, and as the file system resolves it
+            for form in _forms_of("home", home):
+                if form.folded not in homes:
+                    homes.append(form.folded)
+        return cls(entries, homes)
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -501,7 +540,7 @@ class DenyRules:
                 relation = _relation(form, path.folded, path.chain_set, path.identity)
                 if relation is not None:
                     return DenyMatch(entry=entry.label, relation=relation)
-        return None
+        return self._hidden(path.folded)  # a named entry is reported by its own label first
 
     def check_text(self, path: StoredPath) -> DenyMatch | None:
         """Like `check`, for a stored grant path: by folded text only, because a stored record
@@ -512,4 +551,4 @@ class DenyRules:
                 relation = _relation(form, folded, frozenset(), None)
                 if relation is not None:
                     return DenyMatch(entry=entry.label, relation=relation)
-        return None
+        return self._hidden(folded)

@@ -279,10 +279,18 @@ class TestTheAncestorRule:
         assert world.rules.check(resolve(world.home / "Photos" / "a.jpg")) is None
 
     def test_a_sibling_whose_name_starts_like_an_entry_is_fine(self, world: World) -> None:
-        for name in (".ssh2", ".sshx", ".ssh-backup", ".awsome", ".config/gcloud2"):
+        # Not hidden: a name like an entry's is not the entry.
+        for name in ("ssh2", "sshx", "ssh-backup", "awsome", "Projects/.ssh"):
             path = world.home / name
             path.mkdir(parents=True)
             assert world.rules.check(resolve(path)) is None, name
+        # Hidden: refused as the class (S27), by the class's label and never as the entry's.
+        for name in (".ssh2", ".sshx", ".ssh-backup", ".awsome", ".config/gcloud2"):
+            path = world.home / name
+            path.mkdir(parents=True)
+            match = world.rules.check(resolve(path))
+            assert match is not None, name
+            assert match.entry not in ("~/.ssh", "~/.aws", "~/.config/gcloud"), name
 
     def test_a_path_outside_the_home_that_holds_nothing_protected_is_fine(
         self, world: World
@@ -368,8 +376,11 @@ class TestSpellings:
             assert world.rules.check_text(stored) is not None, ascii(variant)
 
     def test_different_names_are_not_confused(self, world: World) -> None:
-        for name in (".sshd", ".s-sh", "ssh", ".ssh" + chr(0xE9), ".sh"):
-            assert world.rules.check(resolve(f"{world.home}/{name}")) is None, name
+        assert world.rules.check(resolve(f"{world.home}/ssh")) is None
+        for name in (".sshd", ".s-sh", ".ssh" + chr(0xE9), ".sh"):  # hidden: the class, not .ssh
+            match = world.rules.check(resolve(f"{world.home}/{name}"))
+            assert match is not None, name
+            assert match.entry == "hidden entries of the home", name
 
 
 class TestIdentity:
@@ -957,3 +968,48 @@ class TestEntriesMovedByTheXdgVariables:
         assert match.relation is INSIDE
         assert parent is not None
         assert parent.relation is ANCESTOR
+
+
+class TestHiddenEntriesOfTheHome:
+    """No grant may be, or be inside, `~/.<anything>`: every login-, session-, bus-, terminal-,
+    compositor- and `PATH`-configuration lives there (S27, D33 (11)). The paths of the review's
+    probe, which a list of names had missed, and others no list names."""
+
+    PERSISTENCE = (
+        ".local/share/systemd/user/tumbleweed-broker.service.d",
+        ".local/share/dbus-1/services/org.example.service",
+        ".bash_logout",
+        ".config/sway/config",
+        ".sway/config",
+        ".config/i3/config",
+        ".i3/config",
+        ".config/foot/foot.ini",
+        ".config/pipewire/pipewire.conf.d",
+        ".config/wireplumber",
+        ".nix-profile/bin",
+        ".local/state/nix/profile/bin",
+        ".local/share/applications/x.desktop",
+        ".config/mimeapps.list",
+        ".some-tool-nobody-lists/config",  # the class: no name is needed
+        ".inputrc",
+        ".local/lib/python3.12/site-packages",
+    )
+
+    @pytest.mark.parametrize("relative", PERSISTENCE)
+    def test_a_hidden_entry_of_the_home_is_refused(self, world: World, relative: str) -> None:
+        assert relation_of(world, world.home / relative) is not None
+
+    @pytest.mark.parametrize("relative", PERSISTENCE)
+    def test_a_stored_grant_on_one_is_refused_too(self, world: World, relative: str) -> None:
+        stored = StoredPath(path=str(world.home / relative), identity=FsIdentity(fsid=1, ino=2))
+
+        assert world.rules.check_text(stored) is not None
+
+    @pytest.mark.parametrize(
+        "relative", ["Documents", "Pictures/x", "Projects/app/.hidden-inside", "notes.txt"]
+    )
+    def test_ordinary_places_are_still_grantable(self, world: World, relative: str) -> None:
+        assert relation_of(world, world.home / relative) is None
+
+    def test_a_hidden_entry_outside_a_home_is_not_the_homes(self, world: World) -> None:
+        assert relation_of(world, world.home.parent / ".elsewhere") is None

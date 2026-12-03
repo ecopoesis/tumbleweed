@@ -159,7 +159,11 @@ class TestDenyBeatsGrant:
         assert [(s.grant, s.reason) for s in selection.skipped] == [
             (grant.id, SkipReason.STATIC_DENY)
         ]
-        assert isinstance(decision, NeedsPrompt)  # not an Allow; a new, narrower grant is possible
+        # Not an Allow, and since S27 no narrower grant is possible either: a hidden entry of the
+        # home is refused as a class, `.config/other` included (D33 (11)).
+        reason = refusal_of(decision)
+        assert isinstance(reason, StaticDeny)
+        assert reason.entry == "hidden entries of the home"
 
     def test_a_grant_made_before_the_list_grew_is_withdrawn_when_it_grows(
         self, world: World, task: TaskState
