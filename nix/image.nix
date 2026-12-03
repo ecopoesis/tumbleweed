@@ -30,10 +30,16 @@
   # The loader is installed into the image by hand (below): a UKI under the EFI default path.
   boot.loader.grub.enable = false;
 
+  # The disk is grown by resizing the image file (README) and rebooting: the partition and the
+  # file system follow at boot. There is no administrator account in the image on purpose (no
+  # wheel, root locked), so nobody could do it by hand (D33 (6)).
+  boot.growPartition = true;
+
   fileSystems = {
     "/" = {
       device = "/dev/disk/by-partlabel/root";
       fsType = "btrfs";
+      autoResize = true;
       options = [
         "compress=zstd"
         "noatime"

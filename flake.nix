@@ -84,6 +84,7 @@
               testsSource
               self
               ;
+            kioskImage = self.nixosConfigurations.${system}.config;
             package = tumbleweed;
           };
         };

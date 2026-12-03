@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Final, final
 
 from tumbleweed.broker.client import BrokerClient
-from tumbleweed.core.ids import RunId
+from tumbleweed.core.ids import RunId, SnapshotId
 from tumbleweed.core.types import JsonValue
 from tumbleweed.ipc.broker_messages import (
     RunResult,
@@ -141,7 +141,16 @@ async def watch_scope() -> dict[str, JsonValue]:
         units = [line.split()[0] for line in listing.splitlines() if line.startswith("run-")]
         if units:
             properties = systemctl(
-                "show", units[0], "-p", "MemoryMax", "-p", "TasksMax", "-p", "ControlGroup"
+                "show",
+                units[0],
+                "-p",
+                "MemoryMax",
+                "-p",
+                "TasksMax",
+                "-p",
+                "CPUQuotaPerSecUSec",
+                "-p",
+                "ControlGroup",
             )
             found: dict[str, JsonValue] = {}
             for line in properties.splitlines():
@@ -157,7 +166,34 @@ PROBE_CODE: Final = (
     "import time\n"
     "status = open('/proc/self/status').read().splitlines()\n"
     "print([line for line in status if line.startswith(('Seccomp:', 'NoNewPrivs:'))])\n"
+    # The sandbox's own filter (the launcher's), not the unit's: no Unix socket can be made.
+    "import socket\n"
+    "try:\n"
+    "    socket.socket(socket.AF_UNIX)\n"
+    "    print('unix-socket: allowed')\n"
+    "except OSError as error:\n"
+    "    print('unix-socket: denied', error.errno)\n"
     "time.sleep(6)\n"
+)
+
+# A run that forks until the kernel says no: the scope's TasksMax is enforced by behaviour.
+FORK_CODE: Final = (
+    "import os, time\n"
+    "children = []\n"
+    "error = None\n"
+    "for _ in range(400):\n"
+    "    try:\n"
+    "        pid = os.fork()\n"
+    "    except OSError as caught:\n"
+    "        error = caught.errno\n"
+    "        break\n"
+    "    if pid == 0:\n"
+    "        time.sleep(30)\n"
+    "        os._exit(0)\n"
+    "    children.append(pid)\n"
+    "print('forked', len(children), 'error', error)\n"
+    "for pid in children:\n"
+    "    os.kill(pid, 9)\n"
 )
 
 
@@ -171,8 +207,16 @@ async def sandbox() -> dict[str, JsonValue]:
         )
         scope = await watch_scope()
         result = await run
+        forked = await client.run_in_sandbox(
+            task, RunId.new(), ("python3", "-I", "-c", FORK_CODE), wall_seconds=60
+        )
         await client.end_task(task)
-    return {"run": run_summary(result), "scope": scope, "prompts": shell.prompts()}
+    return {
+        "run": run_summary(result),
+        "scope": scope,
+        "fork": run_summary(forked),
+        "prompts": shell.prompts(),
+    }
 
 
 def edit_code(directory: str) -> str:
@@ -248,12 +292,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     write = commands.add_parser("write-undo")
     write.add_argument("directory")
     write.add_argument("denied")
+    commands.add_parser("snapshot-id")
     shell = commands.add_parser("terminal")
     shell.add_argument("pid", type=int)
     args = parser.parse_args(argv)
     match args.command:
         case "sandbox":
             out = asyncio.run(sandbox())
+        case "snapshot-id":
+            out = {"id": str(SnapshotId.new())}
         case "write-undo":
             out = asyncio.run(write_undo(args.directory, args.denied))
         case _:

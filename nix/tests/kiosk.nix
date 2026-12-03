@@ -26,6 +26,7 @@ let
     ]
   );
   user = "tumbleweed";
+  password = "correct horse battery"; # the test's own, chosen at its first boot
 in
 pkgs.testers.runNixOSTest {
   name = "tumbleweed-kiosk";
@@ -37,7 +38,8 @@ pkgs.testers.runNixOSTest {
       services.tumbleweed = {
         enable = true;
         kiosk.enable = true;
-        settings.voice.stt_url = "http://10.0.2.2:8080/inference";
+        # The base URL: the shell appends /inference (tests/voice/test_stt_example.py pins it).
+        settings.voice.stt_url = "http://10.0.2.2:8080";
       };
 
       # The home is a btrfs file system of its own, made at the first boot (as snapper's own test).
@@ -54,6 +56,9 @@ pkgs.testers.runNixOSTest {
           device = "/dev/disk/by-id/virtio-home";
           fsType = "btrfs";
           autoFormat = true;
+          # Mounted before the activation that makes homes, as the image's root is: the home it
+          # makes is a plain directory on btrfs, and the conversion to a subvolume runs (D33 (4)).
+          neededForBoot = true;
           options = config.services.tumbleweed.btrfs.mountOptions;
         };
         # Cage needs a DRM device that is not the default `-vga std` (nixpkgs' own cage test).
@@ -61,11 +66,20 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript =
+    { nodes, ... }:
+    let
+      homeSetup = builtins.head (
+        pkgs.lib.splitString " " nodes.machine.systemd.services.tumbleweed-home.serviceConfig.ExecStart
+      );
+    in
+    ''
     import json
     import shlex
 
     UID = 1000
+    PASSWORD = "${password}"
+    SNAPSHOTS = "/home/${user}/.local/share/tumbleweed/btrfs-snapshots"
     ENV = f"XDG_RUNTIME_DIR=/run/user/{UID} HOME=/home/${user} USER=${user} PATH=/run/current-system/sw/bin"
 
 
@@ -73,31 +87,59 @@ pkgs.testers.runNixOSTest {
         return machine.succeed(f"runuser -u ${user} -- env {ENV} bash -c {shlex.quote(command)}")
 
 
-    def as_user_fails(command):
-        return machine.fail(f"runuser -u ${user} -- env {ENV} bash -c {shlex.quote(command)}")
-
-
     def peer(*arguments):
         out = as_user("${peer} " + " ".join(shlex.quote(a) for a in arguments))
         return json.loads(out.strip().splitlines()[-1])
 
 
+    def kiosk_up():
+        machine.wait_until_succeeds("pgrep -u ${user} -f bin/cage", timeout=180)
+        machine.wait_until_succeeds("pgrep -u ${user} -f tumbleweed-shell", timeout=180)
+
+
     start_all()
     machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("tumbleweed-home.service")
+
+    with subtest("first boot: the password is chosen on the console before the kiosk starts"):
+        machine.wait_until_tty_matches("1", "New password:")
+        machine.fail("pgrep -u ${user} -f bin/cage")  # the kiosk waits for it
+        machine.fail("test -e /var/lib/tumbleweed/first-boot-done")
+        t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} (L|LK|NP)\b")  # no password yet
+        machine.send_chars("short\n")
+        machine.send_chars("short\n")
+        machine.wait_until_tty_matches("1", "Too short")
+        machine.send_chars("a-long-enough-one\n")
+        machine.send_chars("another-long-one\n")
+        machine.wait_until_tty_matches("1", "not the same")
+
+    with subtest("an interrupted prompt (power loss) asks again at the next boot"):
+        machine.crash()
+        machine.start()
+        machine.wait_for_unit("multi-user.target")
+        machine.wait_until_tty_matches("1", "New password:")
+        machine.fail("test -e /var/lib/tumbleweed/first-boot-done")
+        machine.fail("pgrep -u ${user} -f bin/cage")
+
+    with subtest("the chosen password is set, and is nowhere in the store or the units"):
+        machine.send_chars(PASSWORD + "\n")
+        machine.send_chars(PASSWORD + "\n")
+        machine.wait_for_file("/var/lib/tumbleweed/first-boot-done")
+        t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} P\b")
+        machine.fail("grep -rlF -e " + shlex.quote(PASSWORD) + " /etc/systemd /etc/static/systemd /var/lib/tumbleweed")
+        machine.succeed("systemctl cat tumbleweed-first-boot.service | grep -qv " + shlex.quote(PASSWORD))
 
     with subtest("home is btrfs, a subvolume the user owns, mounted for the user to delete subvolumes"):
-        machine.wait_for_unit("tumbleweed-home.service")
         machine.succeed("test \"$(stat -f -c %T /home/${user})\" = btrfs")
         machine.succeed("test \"$(stat -c %i /home/${user})\" = 256")  # a subvolume's root
         machine.succeed("test \"$(stat -c %U /home/${user})\" = ${user}")
-        print(machine.succeed("findmnt /home; grep home /proc/mounts; grep home /etc/fstab; systemctl cat home.mount"))
         machine.succeed("findmnt -no OPTIONS /home | grep -q user_subvol_rm_allowed")
         # the user, not root, creates and deletes a subvolume in it
         as_user("btrfs subvolume create ~/trial && btrfs subvolume delete ~/trial")
         machine.succeed("test ! -e /home/${user}/trial")
         # the broker's snapshot subvolume is the user's, private
-        machine.succeed("test \"$(stat -c '%U %a' /home/${user}/.local/share/tumbleweed/btrfs-snapshots)\" = '${user} 700'")
-        machine.succeed("btrfs subvolume show /home/${user}/.local/share/tumbleweed/btrfs-snapshots")
+        machine.succeed(f"test \"$(stat -c '%U %a' {SNAPSHOTS})\" = '${user} 700'")
+        machine.succeed(f"btrfs subvolume show {SNAPSHOTS}")
 
     with subtest("snapper keeps a timeline of the home"):
         machine.succeed("snapper -c home list")
@@ -105,11 +147,42 @@ pkgs.testers.runNixOSTest {
         machine.succeed("snapper -c home list | grep -q single")
         machine.succeed("systemctl is-enabled snapper-timeline.timer")
 
+    with subtest("the root service does not follow links the user plants (user to root)"):
+        machine.succeed("install -d -m 0755 /srv/victim && install -d -m 0700 /srv/victim2")
+        as_user("mv ~/.config ~/.config.moved && ln -s /srv/victim ~/.config")
+        as_user("mv ~/.snapshots ~/.snapshots.moved && ln -s /srv/victim2 ~/.snapshots")
+        machine.execute("systemctl restart tumbleweed-home.service")
+        t.assertEqual(machine.succeed("stat -c '%U %a' /srv/victim").strip(), "root 755")
+        t.assertEqual(machine.succeed("stat -c '%U %a' /srv/victim2").strip(), "root 700")
+        as_user("rm ~/.config ~/.snapshots && mv ~/.config.moved ~/.config && mv ~/.snapshots.moved ~/.snapshots")
+        machine.succeed("systemctl restart tumbleweed-home.service")
+
+    with subtest("an interrupted home conversion is finished or undone, never emptied"):
+        # home missing, the new copy whole, the old one still there: finish the swap
+        machine.succeed("cd /home && btrfs subvolume create crash.new && echo new > crash.new/f && mkdir crash.old && echo old > crash.old/f && chown ${user} crash.new crash.old")
+        machine.succeed("${homeSetup} ${user} /home/crash")
+        t.assertEqual(machine.succeed("cat /home/crash/f").strip(), "new")
+        machine.succeed("test \"$(stat -c %i /home/crash)\" = 256 && test ! -e /home/crash.old && test ! -e /home/crash.new")
+        # home missing, only the old one: put it back (and make it a subvolume)
+        machine.succeed("cd /home && mkdir crash2.old && echo old > crash2.old/f && chown ${user} crash2.old")
+        machine.succeed("${homeSetup} ${user} /home/crash2")
+        t.assertEqual(machine.succeed("cat /home/crash2/f").strip(), "old")
+        machine.succeed("test \"$(stat -c %i /home/crash2)\" = 256 && test ! -e /home/crash2.old")
+        # nothing at all: a fresh subvolume of the user's
+        machine.succeed("${homeSetup} ${user} /home/crash3")
+        machine.succeed("test \"$(stat -c '%i %U' /home/crash3)\" = '256 ${user}'")
+
     with subtest("the kiosk session starts the shell"):
-        machine.wait_until_succeeds("pgrep -u ${user} -f bin/cage", timeout=30)
-        machine.wait_until_succeeds("pgrep -u ${user} -f tumbleweed-shell", timeout=180)
+        kiosk_up()
         machine.sleep(5)
         machine.screenshot("kiosk")
+
+    with subtest("the second console is reachable from inside the kiosk, and the shell keeps running"):
+        machine.send_key("ctrl-alt-f2")
+        machine.wait_until_tty_matches("2", "login: ")
+        machine.send_key("ctrl-alt-f1")
+        machine.sleep(2)
+        machine.succeed("pgrep -u ${user} -f tumbleweed-shell")
 
     with subtest("the broker is the user's service, not the shell's child"):
         as_user("systemctl --user is-active tumbleweed-broker.service")
@@ -141,7 +214,7 @@ pkgs.testers.runNixOSTest {
         t.assertTrue(found["terminal_path"].startswith("/run/wrappers/bin:"), found["terminal_path"])
         t.assertNotEqual(found["terminal_path"], found["shell_path"])
 
-    with subtest("a sandboxed run succeeds, with its limits enforced"):
+    with subtest("a sandboxed run succeeds, with its limits enforced by the kernel"):
         found = peer("sandbox")
         print(found)
         run = found["run"]
@@ -150,12 +223,20 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(run["landlock"], "applied")
         t.assertIn("Seccomp:\\t2", run["stdout"])
         t.assertIn("NoNewPrivs:\\t1", run["stdout"])
+        # the sandbox's own filter, which the unit's does not include: no Unix socket
+        t.assertIn("unix-socket: denied", run["stdout"])
         scope = found["scope"]
         t.assertTrue(scope["unit"], "no systemd scope was seen during the run")
         t.assertIn("user@", scope["properties"]["ControlGroup"])
-        t.assertNotEqual(scope["properties"]["MemoryMax"], "infinity")
-        t.assertNotEqual(scope["properties"]["TasksMax"], "infinity")
+        for limit in ("MemoryMax", "TasksMax", "CPUQuotaPerSecUSec"):
+            t.assertNotEqual(scope["properties"][limit], "infinity", limit)
         t.assertEqual(found["prompts"], [])
+        # by behaviour: a run that forks without end is stopped by the scope's TasksMax (EAGAIN)
+        fork = found["fork"]
+        t.assertEqual(fork["exit_code"], 0, fork["stderr"])
+        t.assertRegex(fork["stdout"], r"forked (\d+) error 11")
+        forked = int(fork["stdout"].split()[1])
+        t.assertTrue(10 <= forked < 100, forked)
 
     with subtest("a write run and its undo go through the prompt and the btrfs backend"):
         as_user("mkdir -p ~/proj/sub ~/other && echo alpha > ~/proj/a.txt && echo beta > ~/proj/sub/b.txt && echo keep > ~/other/a.txt")
@@ -182,22 +263,40 @@ pkgs.testers.runNixOSTest {
         taken = [e for e in audit if e.get("kind") == "snapshot_taken" and e.get("snapshot_kind") == "run"]
         t.assertEqual([e["backends"] for e in taken], [["btrfs"]])
         t.assertEqual([e for e in audit if e.get("kind") in ("snapshot_fallback", "snapshot_refused", "no_undo_accepted")], [])
-        saved = "/home/${user}/.local/share/tumbleweed/btrfs-snapshots/" + found["snapshot"] + "-0"
+        saved = SNAPSHOTS + "/" + found["snapshot"] + "-0"
         as_user(f"test \"$(stat -c %i {saved})\" = 256")  # a subvolume's root, the user's to see
         t.assertIn("ro=true", machine.succeed(f"btrfs property get -ts {saved}").replace(" ", ""))
 
+    with subtest("the broker deletes a read-only snapshot it owns (the sweep of an orphan)"):
+        orphan = SNAPSHOTS + "/" + peer("snapshot-id")["id"] + "-0"
+        as_user(f"btrfs subvolume snapshot -r ~ {orphan}")
+        t.assertIn("ro=true", machine.succeed(f"btrfs property get -ts {orphan}").replace(" ", ""))
+        # the user cannot delete it themselves: a read-only subvolume is EROFS for its owner
+        machine.fail(f"runuser -u ${user} -- btrfs subvolume delete {orphan}")
+        as_user("systemctl --user restart tumbleweed-broker.service")  # the sweep at its start
+        machine.wait_until_fails(f"test -e {orphan}", timeout=120)
+        machine.succeed(f"test -e {saved}")  # the snapshot of the write run has a record: kept
+        machine.fail("journalctl _UID=" + str(UID) + " --no-pager | grep -i 'btrfs failed'")
+
     with subtest("the btrfs-marked tests of the repo run here, against a real btrfs"):
-        out = machine.succeed(
+        command = (
             "cd ${testsSource} && "
             "files=$(grep -rl --include='*.py' -e 'pytest.mark.btrfs' tests | grep -v '^tests/plugins/') && "
             "test -n \"$files\" && "
             "env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=${testsSource} "
-            "${pytestPython}/bin/python3 -m pytest -m btrfs -rs -p no:cacheprovider "
-            "--no-cov --basetemp=/tmp/pt $files 2>&1"
+            "${pytestPython}/bin/python3 -m pytest -m btrfs -p no:cacheprovider --no-cov --basetemp=/tmp/pt "
         )
+        collected = int(machine.succeed(command + "--collect-only -q $files | grep -c '::'").strip())
+        out = machine.succeed(command + "-rs $files 2>&1")
         print(out)
-        t.assertRegex(out, r"\b2 passed\b")  # both tests of the file ran
+        t.assertGreater(collected, 0)
+        t.assertRegex(out, rf"\b{collected} passed\b")  # every collected test ran, none skipped
         t.assertNotRegex(out, r"\d+ (skipped|failed|error)")
+
+    with subtest("the broker is not the only way in: no listener but the DHCP client"):
+        listeners = machine.succeed("ss -tuln --no-header").splitlines()
+        t.assertEqual([line for line in listeners if ":68 " not in line], [])
+        machine.fail("systemctl is-active sshd.service")
 
     with subtest("a shell crash yields foot"):
         machine.succeed("pkill -KILL -u ${user} -f tumbleweed-shell")
@@ -214,18 +313,35 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -x /run/current-system/sw/bin/sway")
         machine.screenshot("greeter")
 
-    with subtest("VT2 has a login, and the default password has to be changed"):
+    with subtest("VT2 has a login that takes the chosen password and refuses another"):
         machine.succeed("systemctl is-active getty@tty2.service")
         machine.send_key("alt-f2")
         machine.wait_until_tty_matches("2", "login: ")
         machine.send_chars("${user}\n", delay=0.2)
         machine.wait_until_tty_matches("2", "Password: ")
-        machine.send_chars("tumbleweed\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "You are required to change your password immediately")
+        machine.send_chars("not the password\n", delay=0.2)
+        machine.wait_until_tty_matches("2", "Login incorrect")
+        machine.wait_until_tty_matches("2", "login: ")
+        machine.send_chars("${user}\n", delay=0.2)
+        machine.wait_until_tty_matches("2", "Password: ")
+        machine.send_chars(PASSWORD + "\n", delay=0.2)
+        machine.wait_until_tty_matches("2", "${user}@")
+        machine.send_chars("id -un > /tmp/vt2-login\n")
+        machine.wait_until_succeeds("test \"$(cat /tmp/vt2-login)\" = ${user}")
         machine.screenshot("vt2")
 
-    with subtest("no sshd, no listening service"):
-        machine.fail("systemctl is-active sshd.service")
-        machine.fail("ss -tln | grep -q LISTEN")
+    with subtest("the fallback session starts"):
+        machine.send_chars("sway\n")
+        machine.wait_until_succeeds("pgrep -u ${user} -x sway", timeout=60)
+        machine.succeed("pkill -u ${user} -x sway")
+
+    with subtest("a second boot does not ask for a password again, and the kiosk starts"):
+        machine.shutdown()
+        machine.start()
+        machine.wait_for_unit("multi-user.target")
+        kiosk_up()
+        t.assertEqual(machine.succeed("systemctl show -p ConditionResult --value tumbleweed-first-boot.service").strip(), "no")
+        t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} P\b")
+        machine.screenshot("second-boot")
   '';
 }

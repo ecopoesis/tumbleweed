@@ -24,15 +24,29 @@ let
   # itself), on the deny list through `--btrfs-snapshots`.
   snapshotSubvolume = "${home}/.local/share/tumbleweed/btrfs-snapshots";
 
-  # The text of the documented default password: a hash, in the store, of a password that the
-  # README gives and that is expired at the first boot (D33 (5)). It protects nothing by itself.
-  defaultPasswordHash = "$6$tumbleweedsalt$aXAV4Qy6lY/8s9gRd2RO.WFaRmOQMfxwpA29lRvuzSMlb4rDmnVjkPy3XuItt8nbnTq9OgbbzA8Fq97fDScKw1";
-
   btrfsMount = cfg.btrfs.filesystem;
+
+  # The attribute names in `settings`, at any depth, that look like a secret (`key_file` is the
+  # one setting that names a key and holds only a path, checked apart).
+  secretNamed =
+    attrs:
+    lib.concatMap (
+      name:
+      lib.optional (
+        name != "key_file" && builtins.match ".*(key|token|secret|password).*" (lib.toLower name) != null
+      ) name
+      ++ lib.optionals (lib.isAttrs attrs.${name}) (secretNamed attrs.${name})
+    ) (lib.attrNames attrs);
 
   # Makes the home a subvolume of the user's, the subvolume snapper keeps history of, the one the
   # broker snapshots into, and the user's directories and config. Idempotent: it runs at every
-  # boot and changes nothing that is already right.
+  # boot and changes nothing that is already right. `tumbleweed-home-setup USER HOME`.
+  #
+  # It runs as root on a home the user owns, so it touches that tree only **as the user**
+  # (`runuser`): a link the user planted (`~/.config` -> /etc) is then only as powerful as the
+  # user. What root does itself is the home subvolume (a sibling in /home, root's directory) and
+  # snapper's `.snapshots`, which it creates only if nothing is there, and never chmods or
+  # follows (S27 review, D33 (4)).
   homeSetup = pkgs.writeShellApplication {
     name = "tumbleweed-home-setup";
     runtimeInputs = [
@@ -41,11 +55,22 @@ let
       pkgs.util-linux
     ];
     text = ''
-      user=${lib.escapeShellArg cfg.user}
-      home=${lib.escapeShellArg home}
+      user="$1"
+      home="$2"
       group="$(id -gn "$user")"
+      as_user() { runuser -u "$user" -- "$@"; }
       subvolume_root() { [ "$(stat -f -c %T "$1")" = btrfs ] && [ "$(stat -c %i "$1")" = 256 ]; }
 
+      # An interrupted conversion (below) is finished or undone first, before anything else could
+      # make an empty home that the next step would then delete the old one for. The new copy is
+      # whole whenever the home itself is missing: it is renamed only after the copy ended.
+      if [ ! -e "$home" ]; then
+        if [ -e "$home.new" ] && [ -e "$home.old" ]; then
+          mv "$home.new" "$home"
+        elif [ -e "$home.old" ]; then
+          mv "$home.old" "$home"
+        fi
+      fi
       if [ ! -e "$home" ]; then
         # /home is a file system of its own, mounted after the activation that makes homes: the
         # home it made is under the mount.
@@ -58,10 +83,10 @@ let
         exit 1
       fi
       if subvolume_root "$home"; then
-        # An earlier run that stopped after the swap below.
-        if [ -e "$home.old" ]; then rm -rf "$home.old"; fi
+        # Only now is the old copy not needed (it is there after a run that stopped after the swap).
+        if [ ! -e "$home.new" ] && [ -e "$home.old" ]; then rm -rf "$home.old"; fi
       else
-        # A plain directory (the first boot, or an image): copy it into a subvolume, once.
+        # A plain directory (the first boot of an image): copy it into a subvolume, once.
         if [ -e "$home.new" ]; then btrfs subvolume delete "$home.new" || rm -rf "$home.new"; fi
         btrfs subvolume create "$home.new" > /dev/null
         cp -a --reflink=auto "$home/." "$home.new/"
@@ -72,27 +97,69 @@ let
         rm -rf "$home.old"
       fi
 
-      # snapper's own, root's, as snapper requires.
-      if [ ! -e "$home/.snapshots" ]; then btrfs subvolume create "$home/.snapshots" > /dev/null; fi
-      chmod 0750 "$home/.snapshots"
+      # snapper's own, root's, as snapper requires: created if there is nothing, never chmodded
+      # (the user owns the directory it is in and can rename it; snapper itself refuses one that
+      # is not a root-owned subvolume).
+      if [ -L "$home/.snapshots" ]; then
+        echo "$home/.snapshots is a link: left alone" >&2
+      elif [ ! -e "$home/.snapshots" ]; then
+        btrfs subvolume create "$home/.snapshots" > /dev/null
+      fi
 
       data="$home/.local/share/tumbleweed"
-      for directory in "$home/.local" "$home/.local/share" "$home/.config"; do
-        install -d -m 0755 -o "$user" -g "$group" "$directory"
-      done
-      install -d -m 0700 -o "$user" -g "$group" "$data" "$home/.config/tumbleweed"
-      if [ ! -e ${lib.escapeShellArg snapshotSubvolume} ]; then
-        # As the user, so that it is theirs and the file system lets them delete it again.
-        runuser -u "$user" -- btrfs subvolume create ${lib.escapeShellArg snapshotSubvolume} > /dev/null
+      snapshots="$data/btrfs-snapshots"
+      as_user install -d -m 0755 "$home/.local" "$home/.local/share" "$home/.config"
+      as_user install -d -m 0700 "$data" "$home/.config/tumbleweed"
+      if [ ! -e "$snapshots" ]; then
+        # The user's own subvolume, so that the file system lets them delete it and what is in it.
+        as_user btrfs subvolume create "$snapshots" > /dev/null
       fi
-      chmod 0700 ${lib.escapeShellArg snapshotSubvolume}
+      as_user chmod 0700 "$snapshots"
       ${lib.optionalString (cfg.settings != { }) ''
         # A copy, never a link, and never over the user's own: the config reader refuses a symlink
         # and a file that is not the user's (agent/config.py).
         if [ ! -e "$home/.config/tumbleweed/config.toml" ]; then
-          install -m 0600 -o "$user" -g "$group" ${configFile} "$home/.config/tumbleweed/config.toml"
+          as_user install -m 0600 ${configFile} "$home/.config/tumbleweed/config.toml"
         fi
       ''}
+    '';
+  };
+
+  # The first boot: the password is chosen on the console, before greetd (and so before the
+  # kiosk) starts (D33 (5)). Nothing of it is in the store, a unit or an argument list: it is read
+  # from the terminal into the shell's memory and written through a pipe to chpasswd. The marker
+  # is written only after chpasswd succeeded, so an interrupted prompt (power loss) asks again.
+  firstBoot = pkgs.writeShellApplication {
+    name = "tumbleweed-first-boot";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.shadow
+    ];
+    text = ''
+      user=${lib.escapeShellArg cfg.user}
+      minimum=8
+      echo
+      echo "Tumbleweed: first boot."
+      echo "Choose a password for $user (at least $minimum characters). It is asked for at the"
+      echo "greeter and on the second console (Ctrl+Alt+F2); the kiosk itself starts without it."
+      echo
+      while :; do
+        read -r -s -p "New password: " first
+        echo
+        read -r -s -p "Again: " second
+        echo
+        if [ "''${#first}" -lt "$minimum" ]; then
+          echo "Too short: at least $minimum characters."
+        elif [ "$first" != "$second" ]; then
+          echo "The two are not the same."
+        elif printf '%s:%s\n' "$user" "$first" | chpasswd; then
+          break
+        else
+          echo "The password could not be set. Try again."
+        fi
+      done
+      touch /var/lib/tumbleweed/first-boot-done
+      echo "Password set. Starting Tumbleweed."
     '';
   };
 
@@ -166,15 +233,26 @@ in
       default = { };
       example = lib.literalExpression ''
         {
-          voice.stt_url = "http://10.0.2.2:8080/inference";
-          voice.tts.piper_path = "/run/current-system/sw/bin/piper";
+          # The base URL of whisper-server: the shell appends /inference itself.
+          voice.stt_url = "http://10.0.2.2:8080";
         }
       '';
       description = ''
         `~/.config/tumbleweed/config.toml`, copied there if the user has none. It never holds the
         API key: the key is read from `~/.config/tumbleweed/api-key` (mode 0600), which nothing
-        here writes, so that the key is never in the Nix store.
+        here writes, so that the key is never in the Nix store (an attribute named like a key,
+        token, secret or password is refused: the store is world-readable). The image has none
+        unless this is set; the file is the user's afterwards.
       '';
+    };
+
+    piper = {
+      enable = lib.mkEnableOption ''
+        Piper (speech output) in the system and its `piper_path` in the config. Off in the image:
+        Piper pulls in PyTorch, which is most of a 13 GB download (#175). The voice model is a
+        file of the user's: `voice.tts.voice_model`.
+      ''
+;
     };
 
     btrfs = {
@@ -214,24 +292,36 @@ in
             message = "services.tumbleweed: fileSystems.\"${btrfsMount}\" must exist with fsType = \"btrfs\" (the home layout, D33 (4))";
           }
           {
-            assertion = lib.hasPrefix btrfsMount home;
+            assertion = lib.hasPrefix "${lib.removeSuffix "/" btrfsMount}/" home;
             message = "services.tumbleweed: the home of ${cfg.user} (${home}) is not on ${btrfsMount}";
           }
+          {
+            assertion = secretNamed cfg.settings == [ ];
+            message = "services.tumbleweed.settings: ${lib.concatStringsSep ", " (secretNamed cfg.settings)} look like secrets, and the Nix store is world-readable: put the API key in ~/.config/tumbleweed/api-key (mode 0600)";
+          }
+          {
+            assertion = !(lib.hasPrefix "/nix/store/" (cfg.settings.agent.key_file or ""));
+            message = "services.tumbleweed.settings.agent.key_file is in the Nix store, which is world-readable";
+          }
         ];
+
+        services.tumbleweed.settings = lib.mkIf cfg.piper.enable {
+          voice.tts.piper_path = "/run/current-system/sw/bin/piper";
+        };
 
         fileSystems.${btrfsMount}.options = cfg.btrfs.mountOptions;
 
         users.users.${cfg.user} = {
           isNormalUser = true;
           uid = lib.mkDefault 1000;
-          initialHashedPassword = defaultPasswordHash;
         };
 
         environment.systemPackages = [
           cfg.package
           pkgs.btrfs-progs
           pkgs.snapper
-        ];
+        ]
+        ++ lib.optional cfg.piper.enable pkgs.piper-tts;
 
         # The broker: the user's own service, not the system's and not the shell's child (#156).
         systemd.user.services.tumbleweed-broker = {
@@ -268,7 +358,7 @@ in
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = "${homeSetup}/bin/tumbleweed-home-setup";
+            ExecStart = "${homeSetup}/bin/tumbleweed-home-setup ${cfg.user} ${home}";
           };
         };
 
@@ -281,50 +371,27 @@ in
       }
 
       (lib.mkIf cfg.kiosk.enable {
-        # The default password is expired at the first boot, once: the first login with it (VT2,
-        # the greeter) has to change it. The kiosk's own login needs no password.
-        systemd.services.tumbleweed-password-expiry = {
-          description = "Tumbleweed: the default password must be changed at first login";
-          wantedBy = [ "multi-user.target" ];
-          before = [ "systemd-user-sessions.service" ];
-          unitConfig.ConditionPathExists = "!/var/lib/tumbleweed/password-expired";
-          path = [ pkgs.shadow ];
+        # The password is chosen on the console at the first boot, before greetd starts (D33 (5)).
+        # `requiredBy`: if the prompt fails, the kiosk does not start without a password having
+        # been set. Interrupted, it simply asks again at the next boot.
+        systemd.services.tumbleweed-first-boot = {
+          description = "Tumbleweed: choose the password at the first boot";
+          requiredBy = [ "greetd.service" ];
+          before = [ "greetd.service" ];
+          unitConfig.ConditionPathExists = "!/var/lib/tumbleweed/first-boot-done";
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
             StateDirectory = "tumbleweed";
-          };
-          script = ''
-            chage -d 0 ${lib.escapeShellArg cfg.user}
-            touch /var/lib/tumbleweed/password-expired
-          '';
-        };
-
-        # greetd's autologin runs the PAM account phase, and an expired password fails it
-        # (NEW_AUTHTOK_REQD aborts greetd: it cannot ask for a new one). So greetd's account
-        # check ignores expiry, and nothing else: the forced change applies to every other login
-        # (VT2's, su, ...). The kiosk's own login has no password; D33 (5) says what this costs.
-        # The user's systemd manager (PAM service `systemd-user`) is the same: it cannot start
-        # for an expired account, and without it there is no broker.
-        security.pam.services.systemd-user.rules.account = {
-          unix.control = lib.mkForce "[success=ok new_authtok_reqd=ignore ignore=ignore default=bad]";
-          permit = {
-            order = 10100;
-            control = "required";
-            modulePath = "${config.security.pam.package}/lib/security/pam_permit.so";
-          };
-        };
-        security.pam.services.greetd.rules.account = lib.mkForce {
-          unix = {
-            order = 10000;
-            # `ignore`, not `ok`: an `ok` NEW_AUTHTOK_REQD is still the stack's result.
-            control = "[success=ok new_authtok_reqd=ignore ignore=ignore default=bad]";
-            modulePath = "${config.security.pam.package}/lib/security/pam_unix.so";
-          };
-          permit = {
-            order = 10100;
-            control = "required";
-            modulePath = "${config.security.pam.package}/lib/security/pam_permit.so";
+            ExecStart = "${firstBoot}/bin/tumbleweed-first-boot";
+            StandardInput = "tty-force";
+            StandardOutput = "tty";
+            StandardError = "tty";
+            TTYPath = "/dev/tty1";
+            TTYReset = true;
+            TTYVHangup = true;
+            TTYVTDisallocate = true;
+            TimeoutStartSec = "infinity";
           };
         };
 

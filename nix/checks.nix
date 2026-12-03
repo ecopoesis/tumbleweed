@@ -5,6 +5,7 @@
   runtime,
   src,
   testsSource,
+  kioskImage,
   self,
   package,
 }:
@@ -38,6 +39,17 @@ in
     ${scan} ${testsSource} all
     touch $out
   '';
+
+  # What the VM test cannot see, because the test node replaces `fileSystems` (qemu-vm): the
+  # image's root has the option that lets the broker delete its snapshots, and grows with the disk.
+  kiosk-image-root =
+    assert builtins.elem "user_subvol_rm_allowed" kioskImage.fileSystems."/".options;
+    assert kioskImage.fileSystems."/".autoResize;
+    assert kioskImage.boot.growPartition;
+    assert kioskImage.fileSystems."/".fsType == "btrfs";
+    assert kioskImage.users.users.tumbleweed.extraGroups == [ ]; # no administrator
+    assert kioskImage.users.users.root.hashedPassword == null && kioskImage.users.users.root.password == null;
+    pkgs.runCommand "kiosk-image-root" { } "touch $out";
 
   # The scan itself works: it must fail on a tree with a key and a PEM file in it. Without this a
   # scan that matched nothing would pass forever.

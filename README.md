@@ -593,71 +593,88 @@ builds to, for `nix build .#packages.aarch64-linux.tumbleweed`.
 user's systemd service (never the shell's child), the home as a btrfs subvolume the user owns with
 a snapper timeline and the subvolume the broker snapshots into, and, with `kiosk.enable`, greetd
 that logs the user straight into the Tumbleweed session (Cage running `tumbleweed-shell`; `foot`
-if the shell exits non-zero), then offers the Tumbleweed and Sway sessions, a login on VT2, and
-PipeWire. The flake builds a disk image of it, `packages.<system>.kiosk-image` (x86_64-linux and
-aarch64-linux), and the test that boots the module in a VM, `packages.x86_64-linux.kiosk-vm-test`.
+if the shell exits non-zero), then offers the Tumbleweed and Sway sessions, a login on the second
+console, and PipeWire. The flake builds a disk image of it, `packages.<system>.kiosk-image`
+(x86_64-linux and aarch64-linux), and the test that boots the module in a VM,
+`packages.x86_64-linux.kiosk-vm-test`.
 
 ```sh
 nix build .#kiosk-image                          # result/tumbleweed-kiosk_0.0.0.raw (GPT: ESP, btrfs root)
-nix build .#packages.aarch64-linux.kiosk-image   # for UTM/Parallels on Apple silicon (see below)
+nix build .#packages.aarch64-linux.kiosk-image   # for UTM on Apple silicon (see below)
 nix build .#kiosk-vm-test -L                     # the VM test: needs KVM and the `nixos-test` feature
 ```
 
-**Building from a Mac.** Nix has no macOS build of this. Use the container above (it builds
-`.#packages.aarch64-linux.kiosk-image` for an Apple-silicon VM only on an aarch64 Docker host, which
-Docker Desktop on a Mac is; an x86_64 image there needs emulation and is slow) or Nix's
-`linux-builder` (`nix run nixpkgs#darwin.linux-builder`, then `nix build` with it as a remote
-builder). The image is a raw disk: copy it out of the store (`cp --no-preserve=mode result/*.raw
-tumbleweed.raw`; it is sparse, 20 GiB of disk), `qemu-img convert -f raw -O qcow2 tumbleweed.raw
-tumbleweed.qcow2` if the VM manager wants qcow2.
+**Building from a Mac.** Nix has no macOS build of this. Use the container above (on an
+Apple-silicon Docker host it builds `.#packages.aarch64-linux.kiosk-image` natively; an x86_64
+image there needs emulation and is slow; `systemd-repart` needs user namespaces, so add
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt
+systempaths=unconfined` to `docker run`) or Nix's `linux-builder` (`nix run
+nixpkgs#darwin.linux-builder`, then `nix build` with it as a remote builder). The image is a raw
+disk, sparse (20 GiB, about 5 GiB used): copy it out of the store (`cp --sparse=always
+--no-preserve=mode result/*.raw tumbleweed.raw`), and `qemu-img convert -f raw -O qcow2
+tumbleweed.raw tumbleweed.qcow2` if the VM manager wants qcow2. The aarch64 image is evaluated by
+CI and never booted yet (#177).
 
-**Booting it.** UTM: *Create a new VM, Virtualize, Other*, skip the ISO, boot with *UEFI*, delete
+**Booting it (UTM).** *Create a new VM, Virtualize, Other*, skip the ISO, boot with *UEFI*, delete
 the default drive and *Import* `tumbleweed.qcow2` as a VirtIO drive; give it 4 GiB, 2 or more
-cores and a *virtio-gpu* display (the default). The disk can be grown afterwards
-(`qemu-img resize tumbleweed.qcow2 +20G`, then in the VM `sudo btrfs filesystem resize max /`
-after growing the partition with `sudo growpart` or `systemd-repart`). Parallels can import the
-raw disk through its *Other Linux* template with an EFI VM; that path is not tested here, and the
-guest has no Parallels tools. The VM boots to the kiosk with no login. Escape hatches that
-survive a crash of the shell: when it exits non-zero a terminal (`foot`) opens in the same session;
-when that is closed the greeter offers the Tumbleweed or Sway session; `Ctrl+Alt+F2` is a login
-console; `Ctrl+Alt+F1` is the greeter's.
+cores and a *virtio-gpu* display (the default). To grow the disk, shut the VM down,
+`qemu-img resize tumbleweed.qcow2 +20G`, and boot: the partition and the file system grow at
+boot (the image has no administrator account on purpose, so nothing is done by hand). Parallels can
+import the raw disk through its *Other Linux* template with an EFI VM; that is not tested (#177).
 
-**The user and the password.** The user is `tumbleweed` and the password **`tumbleweed`**, a documented default and
-not a secret. It is expired at the first boot, so the first password login (VT2, or `su`) makes you
-change it with `passwd`. The kiosk's own login and the user's systemd manager do not ask for it
-(they cannot: they have no one to ask, D33 (5)), and the greeter's password login accepts it as it
-is until you change it: **change it** (`passwd` in the shell's terminal, or at VT2). There is no
-sshd in the image and the firewall is NixOS's default (closed).
+**First boot and the password.** The first boot stops on the console and asks you to choose a
+password for the user `tumbleweed` (twice, at least 8 characters); there is no default password.
+It is the password of the greeter and of the second console; the kiosk itself starts without it on
+every later boot. If the VM is stopped at the prompt it asks again next time. While the kiosk
+runs, `Ctrl+Alt+F2` is a login console (a terminal one keystroke away if the shell hangs) and
+`Ctrl+Alt+F1` returns to the kiosk; when the shell exits with an error a terminal (`foot`) opens in
+the same session, and when that is closed the greeter offers the Tumbleweed or Sway session. There
+is no sshd and no sudo; the firewall is NixOS's default (closed).
 
-**The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your
-own file; open the terminal in the shell and `install -m 0600 /dev/stdin ~/.config/tumbleweed/api-key`
-then paste it): it never goes in the Nix store, the image, a unit or an environment. The first boot
-copies `services.tumbleweed.settings` to `~/.config/tumbleweed/config.toml` if there is none; edit
-that file (it is the user's after that).
+**The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own
+file: open the terminal in the shell and `install -m 0600 /dev/stdin
+~/.config/tumbleweed/api-key`, paste the key, press `Ctrl+D`): it never goes in the Nix store, the
+image, a unit or an environment. The image has no `config.toml`; create `~/.config/tumbleweed/config.toml`
+yourself (below), or build an image of your own with `services.tumbleweed.settings`, which the
+first boot copies there if there is none (the file is yours afterwards).
 
-**Speech on the host.** The VM reaches the host at `10.0.2.2` with QEMU's user networking (UTM's
-*Emulated VLAN*; with *Shared Network* use the host's address on the `bridge100` interface).
-Run whisper.cpp's server and Piper on the Mac, then in the VM's `config.toml`:
+**Speech on the host.** With QEMU's user networking (UTM's *Emulated VLAN*) the VM reaches the
+host's loopback at `10.0.2.2`. Run whisper.cpp's server on the Mac with
+`whisper-server --host 127.0.0.1` (a bind to `0.0.0.0` would offer an unauthenticated server to
+your whole network; with UTM's *Shared Network* bind the `bridge100` address instead), then in the
+VM's `config.toml` give the **base** URL (the shell adds `/inference`):
 
 ```toml
 [voice]
-stt_url = "http://10.0.2.2:8080/inference"   # whisper-server on the host
-
-[voice.tts]
-piper_path = "/path/to/piper"                # Piper must run where the shell does: see below
-voice_model = "/path/to/voice.onnx"
+stt_url = "http://10.0.2.2:8080"   # whisper-server on the host
 ```
 
-or set it in the image's configuration with `services.tumbleweed.settings`. `stt_url` is the only
-host-side service the shell calls by URL (whisper.cpp's `whisper-server --host 0.0.0.0`); Piper is a program
-the shell starts (`piper_path`), so for it to run on the host it needs a small wrapper that reaches
-it (an `ssh` or `nc` to the Mac is not part of the image, which has no ssh client configured), or
-the `piper` package installed in the VM (`environment.systemPackages = [ pkgs.piper-tts ]`).
+Piper is a program the shell starts (`voice.tts.piper_path`), so it cannot run on the host, and the
+image does not ship it (PyTorch is most of a 13 GB download, #178). To have speech output, build
+your own image from a flake of yours:
 
-**The VM test in CI.** `nixos-vm` (`.github/workflows/ci.yml`) runs it on x86_64 with KVM made
-usable by a udev rule, in its own 40-minute budget. If a runner has no `/dev/kvm` the job fails
-naming that, and the same job moves to a nightly `schedule:` (PLAN S27): a VM test under emulation
-is too slow to be a test. Locally, with the container: add `--device /dev/kvm` and
+```nix
+{
+  inputs.tumbleweed.url = "github:ecopoesis/tumbleweed";
+  outputs = { self, tumbleweed }: {
+    nixosConfigurations.kiosk = tumbleweed.inputs.nixpkgs.lib.nixosSystem {
+      modules = [
+        (import "${tumbleweed}/nix/image.nix" { self = tumbleweed; })
+        { nixpkgs.hostPlatform = "aarch64-linux"; services.tumbleweed.piper.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+and put a voice model where `voice.tts.voice_model` says.
+
+**The VM test.** CI does not boot it (the hosted runners have no KVM we can rely on): every pull
+request **builds** it (`kiosk-build`: the test's driver and the x86_64 image), the `nixos-vm` job
+runs it when dispatched by hand on a runner that has `/dev/kvm`, and the author runs it under KVM
+before a change to the module merges (the result is in the pull request). Locally, with a Linux
+host that has KVM, `nix build .#kiosk-vm-test -L` (about ten minutes of VM time over three boots
+once the store is warm); with the container above add `--device /dev/kvm` and
 `system-features = kvm nixos-test` to `NIX_CONFIG`.
 
 ### IPC
