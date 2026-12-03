@@ -109,7 +109,7 @@ pkgs.testers.runNixOSTest {
         # Ctrl-D (end of input) does not end the prompt: it asks again, and is live
         machine.send_key("ctrl-d")
         machine.sleep(3)
-        machine.succeed("test "$(systemctl show -p ActiveState --value tumbleweed-first-boot.service)" = activating")
+        machine.succeed("test \"$(systemctl show -p ActiveState --value tumbleweed-first-boot.service)\" = activating")
         machine.succeed("pgrep -f tumbleweed-first-boot")
         machine.send_chars("short\n")
         machine.send_chars("short\n")
