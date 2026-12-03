@@ -187,6 +187,18 @@ HOME_DENY: Final = (
     ".mysql_history",
     ".sqlite_history",
     ".node_repl_history",
+    # what the user's session or manager runs at the next login: a write there escapes the
+    # sandbox later (S27, D33: the kiosk's `bash -l` and the user manager's units)
+    ".profile",
+    ".bash_profile",
+    ".bash_login",
+    ".bashrc",
+    ".zprofile",
+    ".zshrc",
+    ".zshenv",
+    ".config/systemd",
+    ".config/environment.d",
+    ".config/autostart",
     # Tumbleweed's own directories at their default places (the XDG variables may differ
     # between processes, so the defaults are listed as well as what the environment says)
     ".config/tumbleweed",

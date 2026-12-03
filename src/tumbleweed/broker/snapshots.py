@@ -400,9 +400,11 @@ class BtrfsCli:
 
     def __init__(self, program: str) -> None:
         # The tool runs with a `PATH` of its own (below), which a Nix system's tools are not on, so
-        # a bare name is looked up here, on the broker's `PATH` (the package's wrapper puts
-        # btrfs-progs there, D32), and the child is given the absolute path (S27, D33).
-        self._program = shutil.which(program) or program
+        # a bare name is looked up here and the child is given the absolute path (S27, D33): the
+        # system's directories first (as before this step), then the absolute entries of the
+        # broker's `PATH` (the package's wrapper puts btrfs-progs there, D32). A relative entry
+        # is never searched: it would run what is in the current directory.
+        self._program = _absolute_program(program)
 
     def is_btrfs(self, fd: int) -> bool:
         if not Path("/proc/self/fd").is_dir():
@@ -468,7 +470,28 @@ class BtrfsCli:
         return os.fstat(fd).st_ino
 
     def delete(self, directory: int, name: str) -> None:
-        self._run(["subvolume", "delete", f"/proc/self/fd/{directory}/{name}"], (directory,))
+        # A read-only subvolume cannot be deleted by its owner (EROFS, whatever the mount's
+        # `user_subvol_rm_allowed`): the snapshots are made read-only, so the owner makes this one
+        # writable first (S27, found by the VM test's review).
+        target = f"/proc/self/fd/{directory}/{name}"
+        self._run(["property", "set", "-ts", target, "ro", "false"], (directory,))
+        self._run(["subvolume", "delete", target], (directory,))
+
+
+_SYSTEM_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _absolute_program(program: str) -> str:
+    """`program` as an absolute path if it is one or is found in the system's directories or in
+    the absolute entries of `PATH`; otherwise unchanged (and then not found by the child)."""
+    if "/" in program:
+        return program
+    entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if Path(e).is_absolute()]
+    for search in (_SYSTEM_PATH, os.pathsep.join(entries)):
+        found = shutil.which(program, path=search)
+        if found is not None and Path(found).is_absolute():
+            return found
+    return program
 
 
 @final

@@ -481,6 +481,14 @@ def test_the_subvolume_root_is_found_by_its_inode_number(
     assert elsewhere is None
 
 
+def fake_btrfs(directory: Path, log: Path) -> Path:
+    directory.mkdir(exist_ok=True)
+    program = directory / "btrfs"
+    program.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    program.chmod(0o755)
+    return program
+
+
 def test_the_btrfs_program_is_looked_up_on_the_brokers_path_and_run_by_its_absolute_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -488,13 +496,10 @@ def test_the_btrfs_program_is_looked_up_on_the_brokers_path_and_run_by_its_absol
     name found on the broker's own `PATH` is what the child is started with."""
     from tumbleweed.broker.snapshots import BtrfsCli
 
-    bin_directory = tmp_path / "bin"
-    bin_directory.mkdir()
-    marker = tmp_path / "ran"
-    program = bin_directory / "btrfs"
-    program.write_text(f'#!/bin/sh\necho "$@" > {marker}\n')
-    program.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bin_directory))
+    log = tmp_path / "ran"
+    fake_btrfs(tmp_path / "bin", log)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     (tmp_path / "snapshots").mkdir()
     directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -502,4 +507,30 @@ def test_the_btrfs_program_is_looked_up_on_the_brokers_path_and_run_by_its_absol
     finally:
         os.close(directory)
 
-    assert marker.read_text().startswith("subvolume delete /proc/self/fd/")
+    # A read-only subvolume cannot be deleted by its owner: it is made writable first.
+    first, second = log.read_text().splitlines()
+    assert first.startswith("property set -ts /proc/self/fd/")
+    assert first.endswith("/gone ro false")
+    assert second.startswith("subvolume delete /proc/self/fd/")
+
+
+def test_a_relative_path_entry_is_never_searched_for_the_btrfs_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    log = tmp_path / "ran"
+    fake_btrfs(tmp_path / "bin", log)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.chdir(tmp_path / "bin")  # a `btrfs` in the current directory, and "." on PATH
+    monkeypatch.setenv("PATH", f".:relative:{tmp_path / 'bin'}")
+    (tmp_path / "snapshots").mkdir()
+    directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        BtrfsCli("btrfs").delete(directory, "gone")
+    finally:
+        os.close(directory)
+
+    # The absolute entry was used (the relative ones were skipped, the absolute path run).
+    assert log.read_text().count("property set") == 1
+    assert Path(BtrfsCli("btrfs")._program).is_absolute()  # noqa: SLF001  (what the child is given)

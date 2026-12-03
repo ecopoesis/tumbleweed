@@ -109,6 +109,18 @@ EXPECTED_HOME_DENY = (
     ".mysql_history",
     ".sqlite_history",
     ".node_repl_history",
+    # what the user's session or manager runs at the next login: a write there escapes the
+    # sandbox later (S27, D33: the kiosk's `bash -l` and the user manager's units)
+    ".profile",
+    ".bash_profile",
+    ".bash_login",
+    ".bashrc",
+    ".zprofile",
+    ".zshrc",
+    ".zshenv",
+    ".config/systemd",
+    ".config/environment.d",
+    ".config/autostart",
     ".config/tumbleweed",
     ".local/share/tumbleweed",
     ".local/state/tumbleweed",
