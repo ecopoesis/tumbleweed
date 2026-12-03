@@ -133,16 +133,32 @@ def systemctl(*arguments: str) -> str:
     return done.stdout
 
 
+def holds_the_probe(group: str) -> bool:
+    """Whether a process of the cgroup `group` runs `PROBE_CODE`: the scope of *this* run, not the
+    launcher's own probe scope (which has limits of its own and a moment's life)."""
+    try:
+        pids = Path(f"/sys/fs/cgroup{group}/cgroup.procs").read_text().split()
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            if b"unix-socket" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 async def watch_scope() -> dict[str, JsonValue]:
     """The systemd scope of the run in progress and the limits it carries (polled: the run starts
     when the broker has made its snapshot and policy)."""
     for _ in range(80):
         listing = systemctl("list-units", "--type=scope", "--plain", "--no-legend")
         units = [line.split()[0] for line in listing.splitlines() if line.startswith("run-")]
-        if units:
+        for unit in units:
             properties = systemctl(
                 "show",
-                units[0],
+                unit,
                 "-p",
                 "MemoryMax",
                 "-p",
@@ -157,7 +173,9 @@ async def watch_scope() -> dict[str, JsonValue]:
                 name, separator, value = line.partition("=")
                 if separator:
                     found[name] = value
-            return {"unit": units[0], "properties": found}
+            group = found.get("ControlGroup")
+            if isinstance(group, str) and holds_the_probe(group):
+                return {"unit": unit, "properties": found}
         await asyncio.sleep(0.25)
     return {"unit": None}
 

@@ -236,7 +236,9 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(fork["exit_code"], 0, fork["stderr"])
         t.assertRegex(fork["stdout"], r"forked (\d+) error 11")
         forked = int(fork["stdout"].split()[1])
-        t.assertTrue(10 <= forked < 100, forked)
+        limit = int(scope["properties"]["TasksMax"])
+        # stopped by the scope's own limit: all but the few tasks that are not the program's
+        t.assertTrue(limit - 10 <= forked <= limit, (forked, limit))
 
     with subtest("a write run and its undo go through the prompt and the btrfs backend"):
         as_user("mkdir -p ~/proj/sub ~/other && echo alpha > ~/proj/a.txt && echo beta > ~/proj/sub/b.txt && echo keep > ~/other/a.txt")
