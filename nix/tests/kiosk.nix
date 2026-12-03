@@ -323,6 +323,9 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_tty_matches("2", "Password: ")
         machine.send_chars("not the password\n", delay=0.2)
         machine.wait_until_tty_matches("2", "Login incorrect")
+        # login delays after a failure, and the old "login:" is still on the screen: let it
+        # print the new prompt before typing into it
+        machine.sleep(6)
         machine.wait_until_tty_matches("2", "login: ")
         machine.send_chars("${user}\n", delay=0.2)
         machine.wait_until_tty_matches("2", "Password: ")
