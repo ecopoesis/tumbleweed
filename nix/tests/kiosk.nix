@@ -316,30 +316,26 @@ pkgs.testers.runNixOSTest {
         machine.screenshot("greeter")
 
     with subtest("VT2 has a login that takes the chosen password and refuses another"):
+        # The console's old text stays on the screen, so a prompt is waited for with time, not by
+        # reading the screen again: type, wait, type.
+        def vt2_login(secret):
+            machine.sleep(3)
+            machine.send_chars("${user}\n", delay=0.2)
+            machine.sleep(3)
+            machine.send_chars(secret + "\n", delay=0.2)
+            machine.sleep(5)
+
         machine.succeed("systemctl is-active getty@tty2.service")
         machine.send_key("alt-f2")
         machine.wait_until_tty_matches("2", "login: ")
-        machine.send_chars("${user}\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "Password: ")
-        machine.send_chars(PASSWORD + "\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "${user}@")
+        vt2_login("not the password")
+        machine.succeed("journalctl -b -t login --no-pager | grep -q 'FAILED LOGIN.*tty2'")
+        machine.fail("test -e /tmp/vt2-login")
+        machine.sleep(5)  # login's delay after a failure
+        vt2_login(PASSWORD)
         machine.send_chars("id -un > /tmp/vt2-login\n")
         machine.wait_until_succeeds("test \"$(cat /tmp/vt2-login)\" = ${user}")
         machine.screenshot("vt2")
-        # the same console refuses another password (after a logout, on a fresh prompt)
-        machine.send_chars("exit\n")
-        machine.sleep(4)
-        machine.wait_until_tty_matches("2", "login: ")
-        machine.send_chars("${user}\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "Password: ")
-        machine.send_chars("not the password\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "Login incorrect")
-        machine.sleep(6)
-        machine.wait_until_tty_matches("2", "login: ")
-        machine.send_chars("${user}\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "Password: ")
-        machine.send_chars(PASSWORD + "\n", delay=0.2)
-        machine.wait_until_tty_matches("2", "${user}@")
 
     with subtest("the fallback session starts"):
         machine.send_chars("sway\n")
