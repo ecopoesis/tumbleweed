@@ -291,6 +291,10 @@ in
       {
         assertions = [
           {
+            assertion = config.users.mutableUsers;
+            message = "services.tumbleweed: users.mutableUsers must be true: the password chosen at the first boot lives in /etc/shadow, which every activation would rewrite without it";
+          }
+          {
             assertion = (config.fileSystems ? ${btrfsMount}) && config.fileSystems.${btrfsMount}.fsType == "btrfs";
             message = "services.tumbleweed: fileSystems.\"${btrfsMount}\" must exist with fsType = \"btrfs\" (the home layout, D33 (4))";
           }

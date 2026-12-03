@@ -615,11 +615,16 @@ disk, sparse (20 GiB, about 5 GiB used): copy it out of the store (`cp --sparse=
 tumbleweed.raw tumbleweed.qcow2` if the VM manager wants qcow2. The aarch64 image is evaluated by
 CI and never booted yet (#177).
 
+**Snapshots.** The broker's btrfs snapshots need btrfs-progs from the package's wrapper (the image
+has it). A broker started by hand on a Nix host without that wrapper (a single-user install, where
+the store is yours) refuses a `btrfs` it cannot trust and keeps its snapshots as copies.
+
 **Booting it (UTM).** *Create a new VM, Virtualize, Other*, skip the ISO, boot with *UEFI*, delete
 the default drive and *Import* `tumbleweed.qcow2` as a VirtIO drive; give it 4 GiB, 2 or more
 cores and a *virtio-gpu* display (the default). To grow the disk, shut the VM down,
-`qemu-img resize tumbleweed.qcow2 +20G`, and boot: the partition and the file system grow at
-boot (the image has no administrator account on purpose, so nothing is done by hand). Parallels can
+`qemu-img resize tumbleweed.qcow2 +20G`, and boot: the partition and the file system are made to grow at boot (checked
+by hand in S27 on x86_64 QEMU, 20 GiB to 26 GiB; aarch64 untested, #177). The image has no
+administrator account on purpose, so nothing is done by hand. Parallels can
 import the raw disk through its *Other Linux* template with an EFI VM; that is not tested (#177).
 
 **First boot and the password.** The first boot stops on the console and asks you to choose a

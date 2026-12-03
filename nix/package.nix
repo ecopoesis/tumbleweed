@@ -103,7 +103,8 @@ ps.buildPythonPackage {
       wrapProgram "$out/bin/tumbleweed-broker" \
         --prefix PATH : ${runtimePath} \
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ libseccomp ]} \
-        --set TUMBLEWEED_RUNTIME_MANIFEST ${runtimeManifest}
+        --set TUMBLEWEED_RUNTIME_MANIFEST ${runtimeManifest} \
+        --set TUMBLEWEED_BTRFS_PROGRAM ${btrfs-progs}/bin/btrfs
     }
     postFixupHooks+=(wrapTheBroker)
   '';

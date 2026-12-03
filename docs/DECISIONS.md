@@ -2637,9 +2637,14 @@ broker snapshot is of the whole home (D28's accepted risk), and the snapshot sub
 **inside** it: a snapshot leaves a nested subvolume out, so it does not snapshot itself, and
 `~/.local/share/tumbleweed/` is on the deny list as before. A snapper timeline config for
 `/home/<user>` (hourly, kept by snapper's own limits) is the user's whole-home history, apart
-from the broker's per-run snapshots. `BtrfsCli` looks the `btrfs` program up (the system's
-directories, then the *absolute* entries of the broker's `PATH`, never a relative one, and runs
-the absolute path): it ran the tool with a fixed `PATH` of `/usr/...`, which a Nix system has none
+from the broker's per-run snapshots. `BtrfsCli` is given the `btrfs` program as an absolute path: on Nix the
+package's wrapper sets `TUMBLEWEED_BTRFS_PROGRAM` to btrfs-progs' store path (`--set`, like the
+runtime manifest; "owned by root" proves nothing in the store, where any user can add root-owned
+paths), and no lookup is made. **Without that anchor** (Debian and the like) it looks the program
+up in the system's directories and then the *absolute* entries of the broker's `PATH`, never a
+relative one, and uses it only if its resolved path and **every directory above it** are root's and
+writable by nobody else (**defence in depth**; on Nix the lookup always refuses: `/nix/store` is
+group-writable, and on a single-user install it is the user's, where the broker would use copies): it ran the tool with a fixed `PATH` of `/usr/...`, which a Nix system has none
 of, so the backend silently fell back to copies there; the VM test checks the backend that took
 the snapshot, not only that the files came back.
 
@@ -2791,12 +2796,10 @@ each is never asked and nothing is granted. Not covered (follow-ups if wanted):
 `~/.local/lib/python*/site-packages` is a hidden entry and so refused; paths outside a home
 (`/etc`, a mount) are the system list's. The module also refuses a `settings` attribute named
 like a secret and a `key_file` in the store (or a link into it: `/nix/`, `/run/current-system`),
-because the store is world-readable. A `btrfs` the broker finds is used only if it and its
-directory are root's alone (a user's `~/.local/bin/btrfs` would run outside the sandbox): refused
-and logged, and the snapshot falls back to a copy; the check is of the file and its directory, not
-of every ancestor.
+because the store is world-readable. The `btrfs` program the broker uses is the wrapper's store path on Nix; elsewhere a lookup is
+used only if every part of the resolved way is root's alone (see (4)).
 
 **Consequences.** There is one real place where the whole security story runs, and CI is told when it
-stops being true. The image is a kiosk with a known default password and no network service: it is a
+stops being true. The image is a kiosk with a password chosen at its first boot and no network service: it is a
 development and demo VM, not a hardened appliance (the user can open a terminal by design, I1). The
 real-hardware bring-up (drivers, secure boot) is out of scope (PLAN backlog).

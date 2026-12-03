@@ -976,6 +976,7 @@ class TestHiddenEntriesOfTheHome:
     probe, which a list of names had missed, and others no list names."""
 
     PERSISTENCE = (
+        ".local/share/systemd/user",  # a drop-in here restarted the broker without Landlock
         ".local/share/systemd/user/tumbleweed-broker.service.d",
         ".local/share/dbus-1/services/org.example.service",
         ".bash_logout",
@@ -987,7 +988,7 @@ class TestHiddenEntriesOfTheHome:
         ".config/pipewire/pipewire.conf.d",
         ".config/wireplumber",
         ".nix-profile/bin",
-        ".local/state/nix/profile/bin",
+        ".local/state/nix/profile/bin",  # before the system on PATH: a planted `ls` hijacks bash -l
         ".local/share/applications/x.desktop",
         ".config/mimeapps.list",
         ".some-tool-nobody-lists/config",  # the class: no name is needed

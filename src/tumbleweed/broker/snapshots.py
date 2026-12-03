@@ -489,32 +489,50 @@ class BtrfsCli:
 _SYSTEM_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 
-def _root_owned(path: Path) -> bool:
-    """Whether `path` is root's and writable by nobody else (so a user cannot replace it).
+BTRFS_PROGRAM_ENV: Final = "TUMBLEWEED_BTRFS_PROGRAM"
+"""The Nix package's wrapper sets this (`--set`, like the runtime manifest) to btrfs-progs' store
+path: the trust anchor on Nix, where "owned by root" proves nothing (any user can add root-owned
+store paths). Set by whoever starts the broker, which is the user: the same trust as `PATH`."""
 
-    Scope: this checks the file and its own directory, not every ancestor. A root-owned `bin`
-    inside a directory a user can rename could still be swapped; the system's directories and
-    the Nix profiles and store, which are what this accepts in practice, have no such ancestor."""
+
+def _trusted_location(path: Path) -> bool:
+    """Whether `path`, once resolved, and every directory above it are root's and writable by
+    nobody else, so that no user can replace a link or a directory on the way to it.
+
+    **Defence in depth, for hosts without the anchor above** (Debian and the like): a `btrfs` in
+    `~/.local/bin` or behind a user's link is refused. On Nix it always refuses (`/nix/store` is
+    group-writable, and on a single-user install it is the user's): the wrapper's anchor is what
+    is used there."""
     try:
-        info = path.stat()
+        resolved = path.resolve(strict=True)
+        for each in (resolved, *resolved.parents):
+            info = each.stat()
+            if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False
     except OSError:
         return False
-    return info.st_uid == 0 and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    return True
 
 
 def _absolute_program(program: str) -> str:
-    """`program` as an absolute path if it is one or is found in the system's directories or in
-    the absolute entries of `PATH` *and the place is root's* (a `btrfs` in `~/.local/bin` is the
-    user's, and the broker would run it outside the sandbox: it is refused, logged, and the
-    snapshot falls back to a copy); otherwise unchanged (and then not found by the child)."""
+    """The program the child is given, as an absolute path.
+
+    A path is used as given. A bare name is the wrapper's anchor if there is one; otherwise it is
+    looked up (the system's directories, then the *absolute* entries of `PATH`, never a relative
+    one) and used only if every part of the way to it is root's alone (`_trusted_location`);
+    refused, logged and left bare otherwise, so that the child finds none and the snapshot falls
+    back to a copy."""
     if "/" in program:
         return program
+    anchor = os.environ.get(BTRFS_PROGRAM_ENV, "")
+    if anchor and Path(anchor).is_absolute():
+        return anchor
     entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if Path(e).is_absolute()]
     for search in (_SYSTEM_PATH, os.pathsep.join(entries)):
         found = shutil.which(program, path=search)
         if found is None or not Path(found).is_absolute():
             continue
-        if _root_owned(Path(found).parent) and _root_owned(Path(found)):
+        if _trusted_location(Path(found)):
             return found
         _log.warning("%s is not root's alone: not used for btrfs snapshots", Path(found).parent)
     return program

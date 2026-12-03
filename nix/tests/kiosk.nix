@@ -134,6 +134,8 @@ pkgs.testers.runNixOSTest {
         machine.fail("grep -rlF -e " + shlex.quote(PASSWORD) + " /etc/systemd /etc/static/systemd /var/lib/tumbleweed")
         machine.fail("systemctl cat tumbleweed-first-boot.service | grep -qF -e " + shlex.quote(PASSWORD))
         machine.fail("journalctl -b --no-pager | grep -qF -e " + shlex.quote(PASSWORD))
+        # nor in the system's own tree (what the store holds of /etc and the units)
+        machine.fail("grep -RlF -e " + shlex.quote(PASSWORD) + " /run/current-system/etc /run/current-system/systemd")
 
     with subtest("home is btrfs, a subvolume the user owns, mounted for the user to delete subvolumes"):
         machine.succeed("test \"$(stat -f -c %T /home/${user})\" = btrfs")
@@ -311,7 +313,7 @@ pkgs.testers.runNixOSTest {
             "cd ${testsSource} && "
             "files=$(grep -rl --include='*.py' -e 'pytest.mark.btrfs' tests | grep -v '^tests/plugins/') && "
             "test -n \"$files\" && "
-            "env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=${testsSource} "
+            "env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=${testsSource} TUMBLEWEED_BTRFS_PROGRAM=${pkgs.btrfs-progs}/bin/btrfs "
             "${pytestPython}/bin/python3 -m pytest -m btrfs -p no:cacheprovider --no-cov --basetemp=/tmp/pt "
         )
         collected = int(machine.succeed(command + "--collect-only -q $files | grep -c '::'").strip())
@@ -341,17 +343,36 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -x /run/current-system/sw/bin/sway")
         machine.screenshot("greeter")
 
-    with subtest("the greeter takes the chosen password (blanks and all) and starts a session"):
-        machine.sleep(3)
-        machine.send_chars("${user}\n", delay=0.2)
-        machine.sleep(3)
-        machine.send_chars(PASSWORD + "\n", delay=0.2)
-        machine.wait_until_succeeds("pgrep -u ${user} -f 'bin/cage|bin/sway'", timeout=90)
-        machine.succeed("loginctl list-sessions --no-legend | grep -q ${user}")
-        machine.screenshot("greeter-session")
-        machine.succeed("pkill -u ${user} -f 'bin/cage|bin/sway' || true")
-        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
+    with subtest("the greeter takes the chosen password (blanks and all); both sessions start from it"):
+        started = set()
 
+        def greeter_login(choose=None):
+            # the greeter's screen keeps old text: type, wait, type
+            machine.sleep(3)
+            if choose is not None:
+                machine.send_key("f3")  # the session list
+                machine.sleep(2)
+                machine.send_key(choose)
+                machine.send_key("ret")
+                machine.sleep(2)
+            machine.send_chars("${user}\n", delay=0.2)
+            machine.sleep(3)
+            machine.send_chars(PASSWORD + "\n", delay=0.2)
+            machine.wait_until_succeeds("pgrep -u ${user} -f 'bin/cage|bin/sway'", timeout=90)
+            machine.sleep(5)
+            kind = "tumbleweed" if machine.execute("pgrep -u ${user} -f bin/cage")[0] == 0 else "sway"
+            machine.succeed("loginctl list-sessions --no-legend | grep -q ${user}")
+            machine.screenshot("greeter-" + kind)
+            machine.succeed("pkill -u ${user} -f 'bin/cage|bin/sway' || true")
+            machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
+            return kind
+
+        started.add(greeter_login())
+        for choose in ("down", "up", "down"):
+            if len(started) == 2:
+                break
+            started.add(greeter_login(choose))
+        t.assertEqual(started, {"tumbleweed", "sway"})
 
     with subtest("VT2 has a login that takes the chosen password and refuses another"):
         # The console's old text stays on the screen, so a prompt is waited for with time, not by
@@ -374,11 +395,6 @@ pkgs.testers.runNixOSTest {
         machine.send_chars("id -un > /tmp/vt2-login\n")
         machine.wait_until_succeeds("test \"$(cat /tmp/vt2-login)\" = ${user}")
         machine.screenshot("vt2")
-
-    with subtest("the fallback session starts"):
-        machine.send_chars("sway\n")
-        machine.wait_until_succeeds("pgrep -u ${user} -x sway", timeout=60)
-        machine.succeed("pkill -u ${user} -x sway")
 
     with subtest("a second boot does not ask for a password again, and the kiosk starts"):
         machine.shutdown()
