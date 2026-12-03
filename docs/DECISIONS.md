@@ -2647,7 +2647,8 @@ the snapshot, not only that the files came back.
 the image, the store, a unit or an argument list**, and nothing of PAM is changed: stock stacks
 everywhere. The user is created locked. `tumbleweed-first-boot.service` runs before greetd
 (`requiredBy`: without a password set the kiosk does not start) on the console (VT1): it asks
-twice for a password of at least 8 characters, writes it with `chpasswd` through a pipe (read
+twice for a password of at least 8 characters (blanks kept; Ctrl-C and Ctrl-D only ask again,
+and a failure restarts the unit), writes it with `chpasswd` through a pipe (read
 into the shell's memory from the terminal, never an argument) and only then writes the marker
 `/var/lib/tumbleweed/first-boot-done`. **If the prompt is interrupted** (power loss, a crash with
 a half-typed password) nothing was written, the marker is absent and the next boot asks again; if
@@ -2768,12 +2769,30 @@ is a program the shell starts), so it is a recorded deviation: `services.tumblew
 adds it to a system that wants it, and the image does not (#178). The deferrals with issues:
 aarch64 and Parallels boot (#177), Piper (#178), the rollback (#179).
 
-(11) *Persistence paths are denied.* The kiosk runs `bash -l` and the user manager reads
-`~/.config/systemd/user`, so a user-approved write grant on `~/.profile`, `~/.bashrc`,
-`~/.config/systemd`, `~/.config/environment.d` or `~/.config/autostart` would run outside the
-sandbox at the next login (even re-start the broker without Landlock). They and the shell
-start-up files are on `HOME_DENY`, with tests. The module refuses a `settings` attribute named like
-a secret and a `key_file` in the store, because the store is world-readable.
+(11) *Hidden entries of the home are denied as a class.* The kiosk runs `bash -l`; the user
+manager reads `~/.config/systemd/user` **and** `~/.local/share/systemd/user` (units, drop-ins);
+the session bus activates services from `~/.local/share/dbus-1/services`; `foot`, Sway, PipeWire
+and `bash` run what their config files say; and `~/.nix-profile/bin` comes before the system on
+`PATH` (a planted `passwd` in a terminal would take the password). A user-approved write grant on
+any of them runs outside the sandbox at the next login or activation (even a drop-in that
+restarts the broker without Landlock: the review reproduced it in the VM). A list of names cannot
+keep up with that, so the rule is a class, in `deny.py` where the decision is made: **no grant,
+read or write, may be or be inside any hidden entry directly in a home (`~/.<anything>`)**, on top
+of the named entries (which stay, for their labels and because the XDG variables can move
+`.config`, `.local/share` and `.local/state` out of `~/.`, where the class does not reach but the
+derived entries do). `~` itself was already refused as the ancestor of those entries. Ordinary
+places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
+tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace
+(D7), and a user who wants a dotfile changed does it in the terminal. Tests: every probe path of
+the review, a stored grant, ordinary places, and the VM test, where a shell that would say yes to
+each is never asked and nothing is granted. Not covered (follow-ups if wanted):
+`~/.local/lib/python*/site-packages` is a hidden entry and so refused; paths outside a home
+(`/etc`, a mount) are the system list's. The module also refuses a `settings` attribute named
+like a secret and a `key_file` in the store (or a link into it: `/nix/`, `/run/current-system`),
+because the store is world-readable. A `btrfs` the broker finds is used only if it and its
+directory are root's alone (a user's `~/.local/bin/btrfs` would run outside the sandbox): refused
+and logged, and the snapshot falls back to a copy; the check is of the file and its directory, not
+of every ancestor.
 
 **Consequences.** There is one real place where the whole security story runs, and CI is told when it
 stops being true. The image is a kiosk with a known default password and no network service: it is a
