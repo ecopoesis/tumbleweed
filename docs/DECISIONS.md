@@ -2650,7 +2650,9 @@ everywhere. The user is created locked. `tumbleweed-first-boot.service` runs bef
 twice for a password of at least 8 characters (blanks kept; Ctrl-C and Ctrl-D only ask again,
 and a failure restarts the unit), writes it with `chpasswd` through a pipe (read
 into the shell's memory from the terminal, never an argument) and only then writes the marker
-`/var/lib/tumbleweed/first-boot-done`. **If the prompt is interrupted** (power loss, a crash with
+`/var/lib/tumbleweed/first-boot-done`. The unit has `TimeoutStartSec=infinity`: a documented exception to "every wait has a timeout"
+(CLAUDE.md), because the wait is for a person typing, and a timeout would end the prompt and leave
+the kiosk unstarted. **If the prompt is interrupted** (power loss, a crash with
 a half-typed password) nothing was written, the marker is absent and the next boot asks again; if
 the power fails after `chpasswd` and before the marker, it asks again and the new answer
 replaces the old, which is harmless. Later boots skip the unit (`ConditionPathExists`) and greetd

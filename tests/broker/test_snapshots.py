@@ -554,3 +554,36 @@ def test_a_btrfs_in_a_place_the_user_owns_is_refused_and_logged(
 
     assert cli._program == "btrfs"  # noqa: SLF001  (unchanged: the child will not find it)
     assert "not root's alone" in caplog.text
+
+
+def test_a_failed_delete_puts_the_snapshot_back_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After `ro false` a delete that fails must not leave the snapshot writable."""
+    from tumbleweed.broker.errors import SnapshotError
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    log = tmp_path / "ran"
+    (tmp_path / "bin").mkdir()
+    program = tmp_path / "bin" / "btrfs"
+    program.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$2" = delete ] && exit 1\nexit 0\n')
+    program.chmod(0o755)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._root_owned", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    (tmp_path / "snapshots").mkdir()
+    directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(SnapshotError):
+            BtrfsCli("btrfs").delete(directory, "kept")
+    finally:
+        os.close(directory)
+
+    calls = [line.split() for line in log.read_text().splitlines()]
+    assert [c[:2] for c in calls] == [
+        ["property", "set"],
+        ["subvolume", "delete"],
+        ["property", "set"],
+    ]
+    assert calls[0][-2:] == ["ro", "false"]
+    assert calls[2][-2:] == ["ro", "true"]

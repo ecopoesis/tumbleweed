@@ -475,7 +475,15 @@ class BtrfsCli:
         # writable first (S27, found by the VM test's review).
         target = f"/proc/self/fd/{directory}/{name}"
         self._run(["property", "set", "-ts", target, "ro", "false"], (directory,))
-        self._run(["subvolume", "delete", target], (directory,))
+        try:
+            self._run(["subvolume", "delete", target], (directory,))
+        except SnapshotError:
+            # Never leave a writable snapshot behind: put it back read-only (best effort).
+            try:
+                self._run(["property", "set", "-ts", target, "ro", "true"], (directory,))
+            except SnapshotError:
+                _log.warning("a snapshot could not be made read-only again after a failed delete")
+            raise
 
 
 _SYSTEM_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"

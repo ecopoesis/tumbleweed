@@ -26,7 +26,7 @@ let
     ]
   );
   user = "tumbleweed";
-  password = "correct horse battery"; # the test's own, chosen at its first boot
+  password = "  spaced pw  "; # the test's own, chosen at its first boot: blanks at both ends are kept
 in
 pkgs.testers.runNixOSTest {
   name = "tumbleweed-kiosk";
@@ -106,6 +106,11 @@ pkgs.testers.runNixOSTest {
         machine.fail("pgrep -u ${user} -f bin/cage")  # the kiosk waits for it
         machine.fail("test -e /var/lib/tumbleweed/first-boot-done")
         t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} L\b")  # locked: not empty (NP), and no password yet
+        # Ctrl-D (end of input) does not end the prompt: it asks again, and is live
+        machine.send_key("ctrl-d")
+        machine.sleep(3)
+        machine.succeed("systemctl is-active tumbleweed-first-boot.service | grep -qx activating")
+        machine.succeed("pgrep -f tumbleweed-first-boot")
         machine.send_chars("short\n")
         machine.send_chars("short\n")
         machine.wait_until_tty_matches("1", "Too short")
@@ -335,6 +340,18 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"grep -q Exec= {sessions}/sway.desktop")
         machine.succeed("test -x /run/current-system/sw/bin/sway")
         machine.screenshot("greeter")
+
+    with subtest("the greeter takes the chosen password (blanks and all) and starts a session"):
+        machine.sleep(3)
+        machine.send_chars("${user}\n", delay=0.2)
+        machine.sleep(3)
+        machine.send_chars(PASSWORD + "\n", delay=0.2)
+        machine.wait_until_succeeds("pgrep -u ${user} -f 'bin/cage|bin/sway'", timeout=90)
+        machine.succeed("loginctl list-sessions --no-legend | grep -q ${user}")
+        machine.screenshot("greeter-session")
+        machine.succeed("pkill -u ${user} -f 'bin/cage|bin/sway' || true")
+        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
+
 
     with subtest("VT2 has a login that takes the chosen password and refuses another"):
         # The console's old text stays on the screen, so a prompt is waited for with time, not by
