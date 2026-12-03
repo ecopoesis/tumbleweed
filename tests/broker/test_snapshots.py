@@ -481,7 +481,7 @@ def test_the_subvolume_root_is_found_by_its_inode_number(
     assert elsewhere is None
 
 
-def fake_btrfs(directory: Path, log: Path) -> Path:
+def fake_btrfs(directory: Path, log: Path) -> Path:  # a user-owned place
     directory.mkdir(exist_ok=True)
     program = directory / "btrfs"
     program.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
@@ -499,6 +499,7 @@ def test_the_btrfs_program_is_looked_up_on_the_brokers_path_and_run_by_its_absol
     log = tmp_path / "ran"
     fake_btrfs(tmp_path / "bin", log)
     monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._root_owned", lambda path: True)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     (tmp_path / "snapshots").mkdir()
     directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
@@ -522,6 +523,7 @@ def test_a_relative_path_entry_is_never_searched_for_the_btrfs_program(
     log = tmp_path / "ran"
     fake_btrfs(tmp_path / "bin", log)
     monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._root_owned", lambda path: True)
     monkeypatch.chdir(tmp_path / "bin")  # a `btrfs` in the current directory, and "." on PATH
     monkeypatch.setenv("PATH", f".:relative:{tmp_path / 'bin'}")
     (tmp_path / "snapshots").mkdir()
@@ -534,3 +536,21 @@ def test_a_relative_path_entry_is_never_searched_for_the_btrfs_program(
     # The absolute entry was used (the relative ones were skipped, the absolute path run).
     assert log.read_text().count("property set") == 1
     assert Path(BtrfsCli("btrfs")._program).is_absolute()  # noqa: SLF001  (what the child is given)
+
+
+def test_a_btrfs_in_a_place_the_user_owns_is_refused_and_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`~/.local/bin/btrfs` would run outside the sandbox as the broker: it is not used (the child
+    then finds none and the snapshot falls back to a copy)."""
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    fake_btrfs(tmp_path / "bin", tmp_path / "ran")  # owned by this user, not root
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+
+    with caplog.at_level("WARNING"):
+        cli = BtrfsCli("btrfs")
+
+    assert cli._program == "btrfs"  # noqa: SLF001  (unchanged: the child will not find it)
+    assert "not root's alone" in caplog.text

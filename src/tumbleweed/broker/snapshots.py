@@ -481,16 +481,30 @@ class BtrfsCli:
 _SYSTEM_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 
+def _root_owned(path: Path) -> bool:
+    """Whether `path` is root's and writable by nobody else (so a user cannot replace it)."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return info.st_uid == 0 and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
 def _absolute_program(program: str) -> str:
     """`program` as an absolute path if it is one or is found in the system's directories or in
-    the absolute entries of `PATH`; otherwise unchanged (and then not found by the child)."""
+    the absolute entries of `PATH` *and the place is root's* (a `btrfs` in `~/.local/bin` is the
+    user's, and the broker would run it outside the sandbox: it is refused, logged, and the
+    snapshot falls back to a copy); otherwise unchanged (and then not found by the child)."""
     if "/" in program:
         return program
     entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if Path(e).is_absolute()]
     for search in (_SYSTEM_PATH, os.pathsep.join(entries)):
         found = shutil.which(program, path=search)
-        if found is not None and Path(found).is_absolute():
+        if found is None or not Path(found).is_absolute():
+            continue
+        if _root_owned(Path(found).parent) and _root_owned(Path(found)):
             return found
+        _log.warning("%s is not root's alone: not used for btrfs snapshots", Path(found).parent)
     return program
 
 
