@@ -363,8 +363,17 @@ pkgs.testers.runNixOSTest {
             kind = "tumbleweed" if machine.execute("pgrep -u ${user} -f bin/cage")[0] == 0 else "sway"
             machine.succeed("loginctl list-sessions --no-legend | grep -q ${user}")
             machine.screenshot("greeter-" + kind)
-            machine.succeed("pkill -u ${user} -f 'bin/cage|bin/sway' || true")
-            machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
+            # End the session through logind: a SIGTERM to Cage waits for the shell it runs, which
+            # is not what is under test here. The processes are printed for the record.
+            print(machine.succeed("ps -u ${user} -o pid,stat,args --no-headers"))
+            session = machine.succeed("loginctl show-user ${user} -p Display --value").strip()
+            t.assertNotEqual(session, "")
+            machine.succeed(f"loginctl terminate-session {session}")
+            try:
+                machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
+            except Exception:
+                print(machine.execute("ps -e -o pid,user,stat,args --no-headers; loginctl list-sessions")[1])
+                raise
             return kind
 
         started.add(greeter_login())
