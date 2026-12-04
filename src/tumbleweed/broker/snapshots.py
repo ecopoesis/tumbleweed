@@ -400,10 +400,9 @@ class BtrfsCli:
 
     def __init__(self, program: str) -> None:
         # The tool runs with a `PATH` of its own (below), which a Nix system's tools are not on, so
-        # a bare name is looked up here and the child is given the absolute path (S27, D33): the
-        # system's directories first (as before this step), then the absolute entries of the
-        # broker's `PATH` (the package's wrapper puts btrfs-progs there, D32). A relative entry
-        # is never searched: it would run what is in the current directory.
+        # the child is given an absolute path (S27, D33 (4)): the wrapper's anchor on Nix, else a
+        # lookup (the system's directories, then the absolute entries of `PATH`; a relative entry
+        # is never searched) accepted only if every part of the resolved way is root's alone.
         self._program = _absolute_program(program)
 
     def is_btrfs(self, fd: int) -> bool:
@@ -533,7 +532,7 @@ def _absolute_program(program: str) -> str:
         if found is None or not Path(found).is_absolute():
             continue
         if _trusted_location(Path(found)):
-            return found
+            return str(Path(found).resolve())  # the path that was checked is the one that runs
         _log.warning("%s is not root's alone: not used for btrfs snapshots", Path(found).parent)
     return program
 

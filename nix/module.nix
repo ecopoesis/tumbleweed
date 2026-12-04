@@ -405,6 +405,9 @@ in
             TimeoutStartSec = "infinity";
             # Whatever ends the prompt without a password set, it asks again (the kiosk waits).
             Restart = "on-failure";
+            # Restarts go straight to the next attempt: the unit never shows as failed, so greetd
+            # (which it is required by) is not failed with it.
+            RestartMode = "direct";
             RestartSec = 1;
           };
         };

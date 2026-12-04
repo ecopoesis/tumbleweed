@@ -195,10 +195,16 @@ pkgs.testers.runNixOSTest {
         ]
         as_user("mkdir -p " + " ".join("~/" + p for p in paths if p != ".bash_logout" and p != ".profile"))
         as_user("touch ~/.bash_logout ~/.profile")
-        found = peer("hidden", *["/home/${user}/" + p for p in paths])
+        control = "Documents/x"  # an ordinary place: the same peer is asked, and the answer is yes
+        as_user("mkdir -p ~/" + control)
+        found = peer("hidden", *["/home/${user}/" + p for p in [*paths, control]])
         print(found)
-        t.assertEqual([r["granted"] for r in found["results"]], [False] * len(paths))
-        t.assertEqual(found["prompts"], [])  # refused before anyone is asked
+        refused, granted = found["results"][:-1], found["results"][-1]
+        t.assertEqual([r["granted"] for r in refused], [False] * len(paths))
+        for r in refused:
+            t.assertIn("protected location", r["message"], r["path"])
+        t.assertTrue(granted["granted"], granted)
+        t.assertEqual([p["path"] for p in found["prompts"]], ["/home/${user}/" + control])  # only the control was asked
 
     with subtest("the kiosk session starts the shell"):
         kiosk_up()

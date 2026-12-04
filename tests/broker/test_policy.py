@@ -1347,8 +1347,9 @@ class TestTheDecision:
         def forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("the decision function must be pure")
 
-        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir", "scandir"):
+        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir"):
             monkeypatch.setattr(os, name, forbidden)
+        # The deny rules list each home once for its hidden links (D33 (11)); nothing else is read.
         decision = decide(tainted, [grant], asking, rules=world.rules, now=NOW)
         decide(tainted, [], request_for_net(tainted), rules=world.rules, now=NOW)
         select_grants(tainted, run_context(), [grant], rules=world.rules, now=NOW)

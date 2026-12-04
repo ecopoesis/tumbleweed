@@ -297,9 +297,18 @@ async def hidden(paths: Sequence[str]) -> dict[str, JsonValue]:
             try:
                 outcome = await client.request_write(task, RunId.new(), path, "a persistence path")
             except BrokerRefused as refused:  # refused outright is a refusal too
-                results.append({"path": path, "granted": False, "refused": refused.reason})
+                results.append(
+                    {
+                        "path": path,
+                        "granted": False,
+                        "refused": refused.reason,
+                        "message": refused.message,
+                    }
+                )
             else:
-                results.append({"path": path, "granted": outcome.granted})
+                results.append(
+                    {"path": path, "granted": outcome.granted, "message": outcome.message}
+                )
         await client.end_task(task)
     return {"results": results, "prompts": shell.prompts()}
 

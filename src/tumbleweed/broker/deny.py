@@ -273,6 +273,7 @@ _XDG: Final = (
 )
 _DATA_VOLUME: Final = ("system", "volumes", "data")  # folded, as the forms hold them
 _MAX_HOMES: Final = 4
+_MAX_SCAN: Final = 4096  # entries of a home listed per check, for the hidden links
 _MAX_EXTRA: Final = 64
 _LABEL_PATTERN: Final = r"[ -~]{1,64}"  # printable ASCII: a label goes into logs and prompts
 
@@ -482,11 +483,62 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_homes")
+    __slots__ = ("_entries", "_home_paths", "_homes")
 
-    def __init__(self, entries: Sequence[DenyEntry], homes: Sequence[tuple[str, ...]] = ()) -> None:
+    def __init__(
+        self,
+        entries: Sequence[DenyEntry],
+        homes: Sequence[tuple[str, ...]] = (),
+        home_paths: Sequence[str] = (),
+    ) -> None:
         self._entries = tuple(entries)
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
+        self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
+
+    def _link_forms(self) -> tuple[DenyForm, ...]:
+        """The resolved forms of the hidden entries of each home that are symbolic links.
+
+        Listed at every check, not at build time, so that a link made after the broker started
+        is caught (dotfile managers link `~/.config` and `~/.local/bin` out of the hidden
+        namespace). One directory listing per home, capped; a dangling link is skipped."""
+        forms: list[DenyForm] = []
+        for home in self._home_paths:
+            try:
+                with os.scandir(home) as listing:
+                    for count, entry in enumerate(listing):
+                        if count >= _MAX_SCAN:
+                            _LOG.warning(
+                                "home %s has more than %d entries: the rest unchecked",
+                                home,
+                                _MAX_SCAN,
+                            )
+                            break
+                        if not entry.name.startswith(".") or not entry.is_symlink():
+                            continue
+                        try:
+                            resolved = ResolvedPath.resolve(entry.path)
+                        except PathError:
+                            continue
+                        forms.append(
+                            DenyForm(resolved.folded, resolved.chain_set, resolved.identity)
+                        )
+            except OSError:
+                continue
+        return tuple(forms)
+
+    def _linked(
+        self,
+        folded: tuple[str, ...],
+        chain: frozenset[FsIdentity],
+        identity: FsIdentity | None,
+    ) -> DenyMatch | None:
+        """The path is, or is inside, the target of a hidden link of a home (it is not an
+        ancestor: the target of `~/.config` may be `~/dotfiles/config`, whose parent is fine)."""
+        for form in self._link_forms():
+            relation = _relation(form, folded, chain, identity)
+            if relation in (DenyRelation.EQUAL, DenyRelation.INSIDE):
+                return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)
+        return None
 
     def _hidden(self, folded: tuple[str, ...]) -> DenyMatch | None:
         for home in self._homes:
@@ -518,7 +570,7 @@ class DenyRules:
             for form in _forms_of("home", home):
                 if form.folded not in homes:
                     homes.append(form.folded)
-        return cls(entries, homes)
+        return cls(entries, homes, context.homes)
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -540,7 +592,8 @@ class DenyRules:
                 relation = _relation(form, path.folded, path.chain_set, path.identity)
                 if relation is not None:
                     return DenyMatch(entry=entry.label, relation=relation)
-        return self._hidden(path.folded)  # a named entry is reported by its own label first
+        # a named entry is reported by its own label first
+        return self._hidden(path.folded) or self._linked(path.folded, path.chain_set, path.identity)
 
     def check_text(self, path: StoredPath) -> DenyMatch | None:
         """Like `check`, for a stored grant path: by folded text only, because a stored record
@@ -551,4 +604,4 @@ class DenyRules:
                 relation = _relation(form, folded, frozenset(), None)
                 if relation is not None:
                     return DenyMatch(entry=entry.label, relation=relation)
-        return self._hidden(folded)
+        return self._hidden(folded) or self._linked(folded, frozenset(), None)

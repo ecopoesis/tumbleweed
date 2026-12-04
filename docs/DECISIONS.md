@@ -2787,7 +2787,13 @@ keep up with that, so the rule is a class, in `deny.py` where the decision is ma
 read or write, may be or be inside any hidden entry directly in a home (`~/.<anything>`)**, on top
 of the named entries (which stay, for their labels and because the XDG variables can move
 `.config`, `.local/share` and `.local/state` out of `~/.`, where the class does not reach but the
-derived entries do). `~` itself was already refused as the ancestor of those entries. Ordinary
+derived entries do). **A hidden entry that is a symbolic link counts as its target**
+(dotfile managers link `~/.config`, `~/.local/bin`, `~/.gitconfig` out of the hidden namespace):
+at every check the rules list each home once (capped at 4096 entries), resolve each hidden link, and
+refuse a request that is or is inside a target, by identity and by text, so a link made after the
+broker started is caught; a stored grant is compared by the targets' text. The target's parent
+(`~/dotfiles`) stays grantable. The one file-system read of the otherwise pure decision is that
+listing. `~` itself was already refused as the ancestor of those entries. Ordinary
 places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
 tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace
 (D7), and a user who wants a dotfile changed does it in the terminal. Tests: every probe path of

@@ -478,7 +478,7 @@ class TestIdentity:
         assert world.rules.check(resolve(f"{data}{world.home}/Documents")) is None
         assert world.rules.check(resolve(f"{data}/Applications")) is None
 
-    def test_checking_does_no_file_system_access(
+    def test_checking_reads_only_the_listing_of_the_home(
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         inside = resolve(world.home / ".ssh" / "id")
@@ -488,7 +488,9 @@ class TestIdentity:
         def forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("a check must not touch the file system")
 
-        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir", "scandir"):
+        # The one access is the listing of each home, for its hidden links (D33 (11)): with no
+        # link in it, nothing is resolved.
+        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir"):
             monkeypatch.setattr(os, name, forbidden)
 
         assert world.rules.check(inside) is not None
@@ -1014,3 +1016,83 @@ class TestHiddenEntriesOfTheHome:
 
     def test_a_hidden_entry_outside_a_home_is_not_the_homes(self, world: World) -> None:
         assert relation_of(world, world.home.parent / ".elsewhere") is None
+
+
+class TestHiddenLinksOfTheHome:
+    """A dotfile manager links `~/.config`, `~/.local/bin` or `~/.gitconfig` out of the hidden
+    namespace: the targets are as protected as the entries (S27, D33 (11))."""
+
+    def link(self, world: World, name: str, target: str) -> Path:
+        real = world.home / target
+        real.mkdir(parents=True, exist_ok=True)
+        (world.home / name).symlink_to(real)
+        return real
+
+    @pytest.mark.parametrize("name", [".config-moved", ".local-bin", ".gitconfig-dir"])
+    def test_a_link_made_after_the_rules_were_built_is_caught(
+        self, world: World, name: str
+    ) -> None:
+        real = self.link(world, name, "dotfiles/" + name.lstrip("."))
+
+        assert relation_of(world, real) == ("hidden entries of the home", EQUAL)
+        assert relation_of(world, real / "nvim") == ("hidden entries of the home", INSIDE)
+
+    def test_the_real_config_directory_as_a_link(self, world: World) -> None:
+        moved = world.home / "dotfiles" / "config"
+        moved.parent.mkdir()
+        (world.home / ".config").rename(moved)
+        (world.home / ".config").symlink_to(moved)
+        rules = DenyRules.build(world.context)
+
+        for rules_checked in (world.rules, rules):
+            match = rules_checked.check(resolve(moved / "nvim"))
+            assert match is not None
+
+    def test_a_link_to_a_file_is_caught(self, world: World) -> None:
+        target = world.home / "dotfiles" / "gitconfig"
+        target.parent.mkdir()
+        target.write_text("x")
+        (world.home / ".gitconfig-file").symlink_to(target)
+
+        assert relation_of(world, target) == ("hidden entries of the home", EQUAL)
+
+    def test_a_stored_grant_by_text_is_refused(self, world: World) -> None:
+        real = self.link(world, ".local-bin", "dotfiles/bin")
+        stored = StoredPath(path=str(real / "tool"), identity=FsIdentity(fsid=1, ino=2))
+
+        assert world.rules.check_text(stored) is not None
+
+    def test_ordinary_places_stay_grantable(self, world: World) -> None:
+        self.link(world, ".local-bin", "dotfiles/bin")
+        (world.home / "dotfiles" / "unrelated").mkdir()
+
+        assert relation_of(world, world.home / "Documents") is None
+        assert relation_of(world, world.home / "dotfiles" / "unrelated") is None
+
+    def test_a_dangling_link_is_skipped(self, world: World) -> None:
+        (world.home / ".dangling").symlink_to(world.home / "nowhere")
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_a_home_that_is_itself_a_link(self, tmp_path: Path) -> None:
+        from tests.broker.support import make_world
+
+        real_base = tmp_path.resolve() / "real"
+        real_base.mkdir()
+        built = make_world(real_base)
+        alias = real_base / "alias"
+        alias.symlink_to(built.home)
+        context = DenyContext(
+            homes=(str(alias),),
+            config_home=str(alias / ".config"),
+            data_home=str(alias / ".local" / "share"),
+            state_home=str(alias / ".local" / "state"),
+            cache_home=str(alias / ".cache"),
+            runtime_dir=built.context.runtime_dir,
+        )
+        rules = DenyRules.build(context)
+        (built.home / ".x").mkdir()
+
+        assert rules.check(resolve(built.home / ".x")) is not None
+        assert rules.check(resolve(alias / ".x")) is not None
+        assert rules.check(resolve(built.home / "Documents")) is None
