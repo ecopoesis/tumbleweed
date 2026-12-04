@@ -130,6 +130,7 @@ EXPECTED_HOME_DENY = (
     ".config/mimeapps.list",
     ".sway",
     ".i3",
+    "bin",
     ".nix-profile",
     ".local/state/nix",
     ".local/share/systemd",

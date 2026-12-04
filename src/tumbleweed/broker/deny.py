@@ -210,6 +210,7 @@ HOME_DENY: Final = (
     ".config/mimeapps.list",
     ".sway",
     ".i3",
+    "bin",  # Debian's ~/.profile puts ~/bin on PATH when it exists: not hidden, so named
     ".nix-profile",
     ".local/state/nix",
     ".local/share/systemd",

@@ -990,6 +990,8 @@ class TestHiddenEntriesOfTheHome:
         ".config/pipewire/pipewire.conf.d",
         ".config/wireplumber",
         ".nix-profile/bin",
+        "bin",  # not hidden: Debian's ~/.profile puts it on PATH (a named entry)
+        "bin/ls",
         ".local/state/nix/profile/bin",  # before the system on PATH: a planted `ls` hijacks bash -l
         ".local/share/applications/x.desktop",
         ".config/mimeapps.list",
@@ -1096,3 +1098,49 @@ class TestHiddenLinksOfTheHome:
         assert rules.check(resolve(built.home / ".x")) is not None
         assert rules.check(resolve(alias / ".x")) is not None
         assert rules.check(resolve(built.home / "Documents")) is None
+
+
+class TestTheHomesOfTheRules:
+    """Every home of the context counts, as written and as the file system resolves it."""
+
+    def context(self, world: World, *homes: Path) -> DenyContext:
+        home = homes[0]
+        return DenyContext(
+            homes=tuple(str(h) for h in homes),
+            config_home=str(home / ".config"),
+            data_home=str(home / ".local" / "share"),
+            state_home=str(home / ".local" / "state"),
+            cache_home=str(home / ".cache"),
+            runtime_dir=world.context.runtime_dir,
+        )
+
+    def test_a_home_reached_through_a_link_is_the_homes_by_either_name(self, world: World) -> None:
+        alias = world.base / "alias"
+        alias.symlink_to(world.home)
+        rules = DenyRules.build(self.context(world, alias))
+        (world.home / ".y").mkdir()
+
+        written = StoredPath(path=str(alias / ".y"), identity=FsIdentity(fsid=1, ino=2))
+        resolved = StoredPath(path=str(world.home / ".y"), identity=FsIdentity(fsid=1, ino=2))
+        assert rules.check_text(written) is not None  # the literal form
+        assert rules.check_text(resolved) is not None  # the resolved form
+        assert rules.check(resolve(world.home / ".y")) is not None
+
+    def test_a_second_home_has_the_same_rules(self, world: World) -> None:
+        other = world.base / "other"
+        (other / "Documents").mkdir(parents=True)
+        (other / ".x").mkdir()
+        rules = DenyRules.build(self.context(world, world.home, other))
+
+        assert rules.check(resolve(other / ".x")) is not None
+        assert rules.check(resolve(other / "Documents")) is None
+        stored = StoredPath(path=str(other / ".x"), identity=FsIdentity(fsid=1, ino=2))
+        assert rules.check_text(stored) is not None
+
+    def test_a_second_homes_hidden_link_is_followed(self, world: World) -> None:
+        other = world.base / "other"
+        (other / "dot" / "cfg").mkdir(parents=True)
+        (other / ".cfg").symlink_to(other / "dot" / "cfg")
+        rules = DenyRules.build(self.context(world, world.home, other))
+
+        assert rules.check(resolve(other / "dot" / "cfg" / "x")) is not None

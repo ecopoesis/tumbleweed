@@ -106,9 +106,13 @@ pkgs.testers.runNixOSTest {
         machine.fail("pgrep -u ${user} -f bin/cage")  # the kiosk waits for it
         machine.fail("test -e /var/lib/tumbleweed/first-boot-done")
         t.assertRegex(machine.succeed("passwd -S ${user}"), r"^${user} L\b")  # locked: not empty (NP), and no password yet
-        # Ctrl-D (end of input) does not end the prompt: it asks again, and is live
-        machine.send_key("ctrl-d")
-        machine.sleep(3)
+        # Ctrl-D (end of input), Ctrl-C, Ctrl-Z and Ctrl-\ do not end the prompt: it asks again
+        pid = machine.succeed("systemctl show -p MainPID --value tumbleweed-first-boot.service").strip()
+        for key in ("ctrl-d", "ctrl-c", "ctrl-z", "ctrl-backslash"):
+            machine.send_key(key)
+            machine.sleep(2)
+        # the same process still asks (a restart would be a new one): the traps hold
+        t.assertEqual(machine.succeed("systemctl show -p MainPID --value tumbleweed-first-boot.service").strip(), pid)
         machine.succeed("test \"$(systemctl show -p ActiveState --value tumbleweed-first-boot.service)\" = activating")
         machine.succeed("pgrep -f tumbleweed-first-boot")
         machine.send_chars("short\n")
@@ -352,9 +356,13 @@ pkgs.testers.runNixOSTest {
     with subtest("the greeter takes the chosen password (blanks and all); both sessions start from it"):
         started = set()
 
+        def greeter_up():
+            machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
+            machine.wait_until_succeeds("loginctl list-sessions --no-legend | grep -q greeter", timeout=30)
+            machine.sleep(2)  # the prompt is drawn on a screen that keeps old text: no text to wait for
+
         def greeter_login(choose=None):
-            # the greeter's screen keeps old text: type, wait, type
-            machine.sleep(3)
+            greeter_up()
             if choose is not None:
                 machine.send_key("f3")  # the session list
                 machine.sleep(2)
@@ -365,12 +373,15 @@ pkgs.testers.runNixOSTest {
             machine.sleep(3)
             machine.send_chars(PASSWORD + "\n", delay=0.2)
             machine.wait_until_succeeds("pgrep -u ${user} -f 'bin/cage|bin/sway'", timeout=90)
-            machine.sleep(5)
             kind = "tumbleweed" if machine.execute("pgrep -u ${user} -f bin/cage")[0] == 0 else "sway"
+            machine.wait_until_succeeds(
+                "pgrep -u ${user} -f " + ("tumbleweed-shell" if kind == "tumbleweed" else "bin/sway"), timeout=60
+            )
             machine.succeed("loginctl list-sessions --no-legend | grep -q ${user}")
             machine.screenshot("greeter-" + kind)
-            # End the session through logind: a SIGTERM to Cage waits for the shell it runs, which
-            # is not what is under test here. The processes are printed for the record.
+            return kind
+
+        def end_through_logind():
             print(machine.succeed("ps -u ${user} -o pid,stat,args --no-headers"))
             session = machine.succeed("loginctl show-user ${user} -p Display --value").strip()
             t.assertNotEqual(session, "")
@@ -380,14 +391,25 @@ pkgs.testers.runNixOSTest {
             except Exception:
                 print(machine.execute("ps -e -o pid,user,stat,args --no-headers; loginctl list-sessions")[1])
                 raise
-            return kind
 
         started.add(greeter_login())
+        end_through_logind()
         for choose in ("down", "up", "down"):
             if len(started) == 2:
                 break
             started.add(greeter_login(choose))
+            end_through_logind()
         t.assertEqual(started, {"tumbleweed", "sway"})
+
+    with subtest("Enter at the greeter's password starts the kiosk, not the session chosen last"):
+        # (the sessions above ended with Sway or the kiosk; the default must be the kiosk)
+        t.assertEqual(greeter_login(), "tumbleweed")
+
+    with subtest("a SIGTERM to Cage ends the session: the greeter is back (the second console's pkill cage)"):
+        machine.succeed("pkill -TERM -x cage")
+        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)
+        machine.fail("pgrep -u ${user} -f 'bin/cage|tumbleweed-shell|foot'")
+        machine.screenshot("after-cage-term")
 
     with subtest("VT2 has a login that takes the chosen password and refuses another"):
         # The console's old text stays on the screen, so a prompt is waited for with time, not by

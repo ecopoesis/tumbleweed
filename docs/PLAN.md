@@ -946,7 +946,7 @@ access.
 - home is btrfs with snapshots enabled.
 
 The test runs in CI on x86_64 with KVM enabled on the runner (udev rule for `/dev/kvm`);
-if KVM is unavailable it runs as a nightly job instead, documented.
+if KVM is unavailable it runs on demand (a manually dispatched job) instead, documented (D33 (9)).
 
 **Depends on.** S26.
 

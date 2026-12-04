@@ -3,6 +3,7 @@
 import os
 import shutil
 import stat
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -614,3 +615,85 @@ def test_a_failed_delete_puts_the_snapshot_back_read_only(
     ]
     assert calls[0][-2:] == ["ro", "false"]
     assert calls[2][-2:] == ["ro", "true"]
+
+
+def _owned_by(
+    uid_of: dict[Path, int], mode_of: dict[Path, int] | None = None
+) -> Callable[[Path], os.stat_result]:
+    """A `stat_of` that says who owns each directory and with what mode (root's, 0o755, unless
+    told): `_trusted_location` is decided by these two numbers, which a test cannot set for real
+    without being root."""
+    modes = mode_of or {}
+
+    def stat_of(path: Path) -> os.stat_result:
+        return os.stat_result(
+            (modes.get(path, 0o40755), 0, 0, 1, uid_of.get(path, 0), 0, 0, 0, 0, 0)
+        )
+
+    return stat_of
+
+
+class TestTheTrustedLocation:
+    @pytest.fixture
+    def program(self, tmp_path: Path) -> Path:
+        (tmp_path / "bin").mkdir()
+        program = tmp_path / "bin" / "btrfs"
+        program.write_text("#!/bin/sh\n")
+        return program.resolve()
+
+    def test_root_alone_all_the_way_is_trusted(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert _trusted_location(program, _owned_by({}))
+
+    def test_a_program_a_user_owns_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({program: 1000}))
+
+    def test_a_directory_a_user_owns_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({program.parent: 1000}))
+
+    def test_an_ancestor_a_user_owns_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({program.parent.parent: 1000}))
+        assert not _trusted_location(program, _owned_by({Path("/"): 1000}))
+
+    @pytest.mark.parametrize("mode", [0o40775, 0o40757, 0o41777])
+    def test_a_group_or_other_writable_directory_is_refused(self, program: Path, mode: int) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({}, {program.parent: mode}))
+
+    def test_a_writable_ancestor_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({}, {program.parent.parent: 0o40777}))
+
+
+def test_a_relative_anchor_is_not_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tumbleweed.broker.snapshots import BTRFS_PROGRAM_ENV, BtrfsCli
+
+    monkeypatch.setenv(BTRFS_PROGRAM_ENV, "relative/bin/btrfs")
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setenv("PATH", str(tmp_path / "none"))
+
+    assert BtrfsCli("btrfs")._program == "btrfs"  # noqa: SLF001  (nothing found, nothing taken)
+
+
+def test_the_systems_directories_are_searched_before_the_brokers_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    system = fake_btrfs(tmp_path / "system", tmp_path / "ran")
+    fake_btrfs(tmp_path / "user", tmp_path / "ran")
+    monkeypatch.delenv("TUMBLEWEED_BTRFS_PROGRAM", raising=False)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "system"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "user"))
+
+    assert BtrfsCli("btrfs")._program == str(system.resolve())  # noqa: SLF001

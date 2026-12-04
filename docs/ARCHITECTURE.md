@@ -1203,6 +1203,15 @@ that prompts is a net producer's tool feeding a task that read files.
   the directory of `$SSH_AUTH_SOCK` when the daemon's environment has one. A systemd user service
   does not have `TMUX_TMPDIR` or `SSH_AUTH_SOCK` from the user's login shell, so there the
   defaults are what protects (`/tmp/tmux-<uid>` and anything under `/tmp`, `$XDG_RUNTIME_DIR`).
+  **Hidden entries of a home are a class** (S27, D33 (11)): no grant, read or write, is or is
+  inside `~/.<anything>`, because everything a login, the session, the user manager, the session
+  bus, a terminal, a compositor or `PATH` runs at the next login lives there, and a list of
+  names cannot keep up (`~/bin`, which Debian's `~/.profile` puts on `PATH`, is a named entry).
+  A hidden entry that is a **symbolic link counts as its target** (dotfile managers link
+  `~/.config` out of the hidden namespace): at every check the rules list the home once (capped)
+  and refuse a request that is or is inside a target, so a link made after the broker started is
+  caught; the target's parent stays grantable. The cost: a tool cannot be given
+  `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.
 - **Path handling.** At decision time the broker canonicalises the path once (absolute,
   `..` and symlinks resolved), checks it against the deny rules, and stores the canonical
   path together with its identity `(statfs f_fsid, st_ino)` (`st_dev` is not stable across

@@ -2644,15 +2644,16 @@ paths), and no lookup is made. **Without that anchor** (Debian and the like) it 
 up in the system's directories and then the *absolute* entries of the broker's `PATH`, never a
 relative one, and uses it only if its resolved path and **every directory above it** are root's and
 writable by nobody else (**defence in depth**; on Nix the lookup always refuses: `/nix/store` is
-group-writable, and on a single-user install it is the user's, where the broker would use copies): it ran the tool with a fixed `PATH` of `/usr/...`, which a Nix system has none
-of, so the backend silently fell back to copies there; the VM test checks the backend that took
-the snapshot, not only that the files came back.
+group-writable, and on a single-user install it is the user's, where the broker would use copies).
+The reason for the absolute path: the tool used to run with a fixed `PATH` of `/usr/...`, which a
+Nix system has none of, so the backend silently fell back to copies there; the VM test now checks
+the backend that took the snapshot, not only that the files came back.
 
 (5) *Login: the password is chosen at the first boot (the user's decision).* **No password is in
 the image, the store, a unit or an argument list**, and nothing of PAM is changed: stock stacks
 everywhere. The user is created locked. `tumbleweed-first-boot.service` runs before greetd
 (`requiredBy`: without a password set the kiosk does not start) on the console (VT1): it asks
-twice for a password of at least 8 characters (blanks kept; Ctrl-C and Ctrl-D only ask again,
+twice for a password of at least 8 characters (blanks kept; Ctrl-C, Ctrl-Z, Ctrl-\\ and Ctrl-D only ask again,
 and a failure restarts the unit), writes it with `chpasswd` through a pipe (read
 into the shell's memory from the terminal, never an argument) and only then writes the marker
 `/var/lib/tumbleweed/first-boot-done`. The unit has `TimeoutStartSec=infinity`: a documented exception to "every wait has a timeout"
@@ -2700,8 +2701,10 @@ on a host with KVM and the `nixos-test` feature; not in `checks`, which `nix fla
 builds). It boots the module in a VM three times (first boot with the prompt, a power loss in it,
 a second boot) and proves, in the PLAN's order: the kiosk session starts the shell; a shell crash
 (`SIGKILL`) yields `foot`; the fallback Sway session and the kiosk are offered (the `.desktop`
-files greetd's greeter reads), Sway starts from the VT2 login, and VT2 takes the chosen password
-and refuses another; the broker service runs as the user, as the only broker, started by the
+files greetd's greeter reads), the greeter takes the chosen password (blanks kept) and starts the kiosk
+by default (Enter), and Sway through the greeter's session choice; VT2 takes the chosen password
+and refuses another; a SIGTERM to Cage (what `pkill cage` from VT2 sends) ends the session and the
+greeter comes back (see (12)); the broker service runs as the user, as the only broker, started by the
 user manager, the shell holding `TUMBLEWEED_BROKER_SPAWN=0`; a sandboxed run succeeds through the
 installed broker; a write run followed by an undo restores the files; home is btrfs, a subvolume,
 with snapper's timeline on and a snapshot made. **The mechanism, not just the outcome:** the undo
@@ -2743,7 +2746,8 @@ the terminal sees the system's `python3` first; the VM test shows it (a terminal
 not the package's interpreter, its `PATH` starts with the system's). The wrapper stays as D32 left
 it.
 
-(9) *CI and how the test is run.* The test is **not run by CI on a pull request**: the hosted
+(9) *CI and how the test is run.* (A manual dispatch runs the `nixos-vm` job only: the other jobs
+are gated off it.) The test is **not run by CI on a pull request**: the hosted
 runners have no KVM this repository can rely on, and a VM test under emulation is too slow to be
 a test (the user's decision). Instead (a) every PR **builds** it without booting: the job
 `kiosk-build` builds `.#kiosk-vm-test.driver` (the script checked by the framework, the node's
@@ -2799,11 +2803,26 @@ tool cannot be given `~/.config/<its own>` to keep settings in; its files go in 
 (D7), and a user who wants a dotfile changed does it in the terminal. Tests: every probe path of
 the review, a stored grant, ordinary places, and the VM test, where a shell that would say yes to
 each is never asked and nothing is granted. Not covered (follow-ups if wanted):
-`~/.local/lib/python*/site-packages` is a hidden entry and so refused; paths outside a home
+`~/.local/lib/python*/site-packages` is a hidden entry and so refused; `~/bin` is **not** hidden
+but Debian's default `~/.profile` puts it on `PATH`, so it is a named entry (`HOME_DENY`);
+`~/Library/LaunchAgents` (macOS login items) is not covered: macOS is not a broker target for the
+kiosk and `Library/` has its own named entries; paths outside a home
 (`/etc`, a mount) are the system list's. The module also refuses a `settings` attribute named
 like a secret and a `key_file` in the store (or a link into it: `/nix/`, `/run/current-system`),
 because the store is world-readable. The `btrfs` program the broker uses is the wrapper's store path on Nix; elsewhere a lookup is
 used only if every part of the resolved way is root's alone (see (4)).
+
+(12) *Ending the kiosk session.* Cage asked to stop (SIGTERM, which is what `pkill cage` sends
+from the second console, the README's way out of a hung shell) waits for its child, and the shell
+waits for the compositor: nothing ends and the screen is black (found in review, reproduced in the
+VM). Cage is therefore not `exec`'d by the session command: the launcher runs it as a child, and
+on TERM or HUP, or when it sees Cage waiting for its child (`/proc/<pid>/wchan` is `do_wait`, which
+Cage reaches only after being asked to stop), it ends the session's processes (parents first, so
+that the session script does not start `foot` against a compositor that is going away; it also
+skips `foot` after status 143 or 129) and then Cage. The VM test SIGTERMs Cage and expects the
+greeter within 30 s. The last resort remains `loginctl terminate-user <user>` (README). The
+greeter's `--cmd` is the kiosk (no `--remember-session`): Enter at the password starts the
+kiosk, never the session chosen last.
 
 **Consequences.** There is one real place where the whole security story runs, and CI is told when it
 stops being true. The image is a kiosk with a password chosen at its first boot and no network service: it is a

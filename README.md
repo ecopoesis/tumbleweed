@@ -633,8 +633,11 @@ It is the password of the greeter and of the second console; the kiosk itself st
 every later boot. If the VM is stopped at the prompt it asks again next time. While the kiosk
 runs, `Ctrl+Alt+F2` is a login console (a terminal one keystroke away if the shell hangs) and
 `Ctrl+Alt+F1` returns to the kiosk; when the shell exits with an error a terminal (`foot`) opens in
-the same session, and when that is closed the greeter offers the Tumbleweed or Sway session. There
-is no sshd and no sudo; the firewall is NixOS's default (closed).
+the same session, and when that is closed the greeter offers the Tumbleweed or Sway session (Enter
+at the password starts the Tumbleweed kiosk). If the shell hangs, log in at `Ctrl+Alt+F2` and run
+`pkill cage` (it ends the session and the greeter returns); the last resort is
+`loginctl terminate-user tumbleweed`. There is no sshd and no sudo; the firewall is NixOS's
+default (closed).
 
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own
 file: open the terminal in the shell and `install -m 0600 /dev/stdin

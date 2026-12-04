@@ -42,7 +42,7 @@ import stat
 import struct
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
@@ -494,18 +494,19 @@ path: the trust anchor on Nix, where "owned by root" proves nothing (any user ca
 store paths). Set by whoever starts the broker, which is the user: the same trust as `PATH`."""
 
 
-def _trusted_location(path: Path) -> bool:
+def _trusted_location(path: Path, stat_of: Callable[[Path], os.stat_result] = Path.stat) -> bool:
     """Whether `path`, once resolved, and every directory above it are root's and writable by
     nobody else, so that no user can replace a link or a directory on the way to it.
 
     **Defence in depth, for hosts without the anchor above** (Debian and the like): a `btrfs` in
     `~/.local/bin` or behind a user's link is refused. On Nix it always refuses (`/nix/store` is
     group-writable, and on a single-user install it is the user's): the wrapper's anchor is what
-    is used there."""
+    is used there. `stat_of` is the owner and mode source, so that a test can say who owns what
+    without being root."""
     try:
         resolved = path.resolve(strict=True)
         for each in (resolved, *resolved.parents):
-            info = each.stat()
+            info = stat_of(each)
             if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 return False
     except OSError:

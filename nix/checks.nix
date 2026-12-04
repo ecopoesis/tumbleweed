@@ -48,7 +48,16 @@ in
     assert kioskImage.boot.growPartition;
     assert kioskImage.fileSystems."/".fsType == "btrfs";
     assert kioskImage.users.users.tumbleweed.extraGroups == [ ]; # no administrator
-    assert kioskImage.users.users.root.hashedPassword == null && kioskImage.users.users.root.password == null;
+    assert builtins.all (
+      account:
+      builtins.all (option: kioskImage.users.users.${account}.${option} == null) [
+        "initialPassword"
+        "initialHashedPassword"
+        "hashedPasswordFile"
+        "hashedPassword"
+        "password"
+      ]
+    ) [ "root" "tumbleweed" ];
     pkgs.runCommand "kiosk-image-root" { } "touch $out";
 
   # The scan itself works: it must fail on a tree with a key and a PEM file in it. Without this a

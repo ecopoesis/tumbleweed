@@ -29,14 +29,19 @@ let
   # The attribute names in `settings`, at any depth, that look like a secret (`key_file` is the
   # one setting that names a key and holds only a path, checked apart).
   secretNamed =
-    attrs:
-    lib.concatMap (
-      name:
-      lib.optional (
-        name != "key_file" && builtins.match ".*(key|token|secret|password).*" (lib.toLower name) != null
-      ) name
-      ++ lib.optionals (lib.isAttrs attrs.${name}) (secretNamed attrs.${name})
-    ) (lib.attrNames attrs);
+    value:
+    if lib.isAttrs value then
+      lib.concatMap (
+        name:
+        lib.optional (
+          name != "key_file" && builtins.match ".*(key|token|secret|password).*" (lib.toLower name) != null
+        ) name
+        ++ secretNamed value.${name}
+      ) (lib.attrNames value)
+    else if lib.isList value then
+      lib.concatMap secretNamed value
+    else
+      [ ];
 
   # Makes the home a subvolume of the user's, the subvolume snapper keeps history of, the one the
   # broker snapshots into, and the user's directories and config. Idempotent: it runs at every
@@ -142,8 +147,8 @@ let
       echo "Tumbleweed: first boot."
       echo "Choose a password for $user (at least $minimum characters). It is asked for at the"
       echo "greeter and on the second console (Ctrl+Alt+F2); the kiosk itself starts without it."
-      # Ctrl-C and Ctrl-Z do not end the prompt: it is how the kiosk is let in.
-      trap "" INT TSTP
+      # Ctrl-C, Ctrl-Z and Ctrl-\ do not end the prompt: it is how the kiosk is let in.
+      trap "" INT TSTP QUIT
       echo
       while :; do
         # `IFS=` keeps blanks in the password; a Ctrl-D (end of input) asks again.
@@ -181,7 +186,9 @@ let
       else
         status=$?
       fi
-      if [ "$status" -ne 0 ]; then
+      # 143 and 129 are the end of the session asked for (the launcher's TERM or HUP): no terminal
+      # against a compositor that is going away.
+      if [ "$status" -ne 0 ] && [ "$status" -ne 143 ] && [ "$status" -ne 129 ]; then
         ${pkgs.util-linux}/bin/logger -t tumbleweed-kiosk \
           "tumbleweed-shell exited with status $status: starting a terminal"
         exec ${pkgs.foot}/bin/foot -- ${loginShell} -l
@@ -190,10 +197,47 @@ let
   };
   # Cage with VT switching (-s), so that VT2's login stays reachable. The login shell gives
   # the session the system's environment (/etc/profile), which a greetd command does not get.
+  # Cage is not exec'd: asked to stop (SIGTERM, `pkill cage` from the second console), Cage waits
+  # for its child, which waits for the compositor, and nothing ends. So the launcher ends the
+  # session's processes first (parents before children, so that the session script does not start
+  # a terminal), then Cage. It does the same if it is told to (TERM, HUP), and when it sees Cage
+  # waiting for its child (`do_wait`), which Cage does only once it has been asked to stop.
   kioskLauncher = pkgs.writeShellScript "tumbleweed-kiosk" ''
     # Cage needs a renderer; a VM without a GPU has only the software one.
     export WLR_RENDERER_ALLOW_SOFTWARE=1
-    exec ${pkgs.cage}/bin/cage -s -- ${kioskSession}/bin/tumbleweed-kiosk-session
+    ${pkgs.cage}/bin/cage -s -- ${kioskSession}/bin/tumbleweed-kiosk-session &
+    cage=$!
+    descendants() {
+      local child
+      for child in $(${pkgs.procps}/bin/pgrep -P "$1"); do
+        echo "$child"
+        descendants "$child"
+      done
+    }
+    end_session() {
+      trap "" TERM HUP
+      kill -TERM $(descendants "$cage") 2>/dev/null || true
+      kill -TERM "$cage" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$cage" 2>/dev/null || break
+        sleep 0.5
+      done
+      kill -KILL "$cage" 2>/dev/null || true
+      exit 0
+    }
+    trap end_session TERM HUP
+    known=""
+    while kill -0 "$cage" 2>/dev/null; do
+      known="$(descendants "$cage")"
+      if [ "$(cat "/proc/$cage/wchan" 2>/dev/null)" = do_wait ]; then
+        end_session
+      fi
+      sleep 1 &
+      wait $! || true
+    done
+    # Cage is gone (a crash): what it started is not left behind in the session.
+    kill -TERM $known 2>/dev/null || true
+    wait "$cage" || true
   '';
   sessionDesktop =
     pkgs.runCommand "tumbleweed-session"
@@ -252,7 +296,7 @@ in
     piper = {
       enable = lib.mkEnableOption ''
         Piper (speech output) in the system and its `piper_path` in the config. Off in the image:
-        Piper pulls in PyTorch, which is most of a 13 GB download (#175). The voice model is a
+        Piper pulls in PyTorch, which is most of a 13 GB download (#178). The voice model is a
         file of the user's: `voice.tts.voice_model`.
       ''
 ;
@@ -425,7 +469,8 @@ in
               "${pkgs.tuigreet}/bin/tuigreet"
               "--time"
               "--sessions ${config.services.displayManager.sessionData.desktops}/share/wayland-sessions"
-              "--remember-session"
+              # Enter at the password starts the kiosk again (not whatever was chosen last).
+              "--cmd '${loginShell} -l ${kioskLauncher}'"
             ];
           };
         };

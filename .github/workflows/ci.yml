@@ -24,6 +24,7 @@ env:
 
 jobs:
   linux:
+    if: github.event_name != 'workflow_dispatch'  # a manual dispatch runs `nixos-vm` only
     name: Linux (full suite in the container)
     runs-on: ubuntu-24.04
     # The image build plus the full suite took 28-29 minutes on main by S22 and grows with every
@@ -62,6 +63,7 @@ jobs:
         run: scripts/test-linux
 
   macos:
+    if: github.event_name != 'workflow_dispatch'  # a manual dispatch runs `nixos-vm` only
     name: macOS (platform-neutral subset, Python ${{ matrix.python }})
     runs-on: macos-15 # Apple Silicon, like the development machines
     timeout-minutes: 30
@@ -129,6 +131,7 @@ jobs:
         run: uv run pytest -m "not gtk and not linux and not btrfs and not live"
 
   nix:
+    if: github.event_name != 'workflow_dispatch'  # a manual dispatch runs `nixos-vm` only
     name: Nix (flake check, aarch64 evaluation, the suite in nix develop)
     runs-on: ubuntu-24.04
     # In parallel with `linux`, which takes about 25 of its 45 minutes (#161). This job is the same
@@ -275,6 +278,7 @@ jobs:
   # node's whole system and the peer are built) and the x86_64 image. Its own job, on its own
   # runner: the `nix` job's disk goes to the 13 GB dev shell, and this closure is another 6-10 GB.
   kiosk-build:
+    if: github.event_name != 'workflow_dispatch'  # a manual dispatch runs `nixos-vm` only
     name: NixOS kiosk (VM test driver and x86_64 image, built, not booted)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
