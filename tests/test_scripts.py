@@ -157,3 +157,26 @@ def test_the_ci_flag_is_passed_through_by_name_not_value(stub_dir: Path) -> None
     run = recorded(stub_dir, "run")
     assert run[run.index("--env") + 1] == "TUMBLEWEED_CI"
     assert "TUMBLEWEED_CI=1" not in run
+
+
+def test_linux_checks_runs_every_marked_test_once_not_twice(tmp_path: Path) -> None:
+    """The smoke step is `tests/smoke` only: the full run already executes every linux/gtk test
+    (under the TUMBLEWEED_CI guard), so a second `-m "linux or gtk"` run only cost ~4 minutes."""
+    log = tmp_path / "uv.log"
+    for name, body in (("bwrap", "exit 0"), ("uv", 'printf "%s\\n" "$*" >> "$UV_LOG"')):
+        tool = tmp_path / name
+        tool.write_text(f"#!/bin/bash\n{body}\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+    result = subprocess.run(  # noqa: S603  (argv list, no shell)
+        [str(ROOT / "scripts" / "linux-checks")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "UV_LOG": str(log)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    pytests = [line for line in log.read_text().splitlines() if line.startswith("run pytest")]
+    assert pytests == ["run pytest --no-cov -v -rP tests/smoke", "run pytest"]

@@ -11,9 +11,12 @@ step "bubblewrap: bwrap --unshare-all --die-with-parent --ro-bind / / true"
 bwrap --unshare-all --die-with-parent --ro-bind / / true
 echo "bwrap OK: created all namespaces as uid $(id -u) and ran a command in them"
 
-# -rP prints what the passing smoke tests printed, e.g. the display the GTK widget was made on.
+# Only the smoke tests, not every linux/gtk test: the full run below executes those once, with
+# the TUMBLEWEED_CI guard, so running them all here too just doubled their ~4 minutes. -rP prints
+# what the passing tests printed, e.g. the display the GTK widget was made on, so the log shows
+# the sandbox and display work before the slow run starts, and a broken one fails fast.
 step "sandbox and display smoke tests (verbose, so the log shows each one ran)"
-uv run pytest --no-cov -v -rP -m "linux or gtk"
+uv run pytest --no-cov -v -rP tests/smoke
 
 step "ruff format --check ."
 uv run ruff format --check .
