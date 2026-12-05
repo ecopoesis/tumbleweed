@@ -2806,8 +2806,14 @@ Every name is read (a few milliseconds for a heavy home: Steam, flatpak and brow
 under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
 names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
 home over a cap or that cannot be read **refuses every request inside it** (fail closed,
-`UNCHECKED_HOME`). The user sees the ordinary "the path is inside a protected location"; the
-reason is in the audit log (the entry `home whose links are unchecked`) and the broker's journal
+`UNCHECKED_HOME`); the names directly in the home count towards the 100,000 too. **Two cases are
+skipped, not refused, because nothing can follow a link there:** a hidden sub-directory the user
+cannot search (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`) and one
+that is a broken FUSE mount (`ENOTCONN`, `EIO`, ...; a real directory, not a link); each is logged
+once naming the directory. A sub-directory with `x` but not `r`, an unreadable home and any other
+error fail closed, and the refusal's reason names the directory (`home unchecked: cannot read
+.searchonly`; the user sees "inside a protected location", the audit log and the journal the rest). The user sees the ordinary "the path is inside a protected location"; the
+reason is in the audit log (the entry `home unchecked: ...`) and the broker's journal
 (`home ... could not be checked for hidden links`). Each decision or selection reads the homes
 once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link deeper than
 that (`~/.config/a/b -> elsewhere`): #180. The one file-system read of the otherwise pure

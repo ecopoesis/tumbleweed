@@ -1187,7 +1187,7 @@ class TestRelocatedXdgHomes:
 class TestAHomeThatCannotBeChecked:
     """The listing of a home for hidden links fails closed (S27 round 4)."""
 
-    UNCHECKED = "home whose links are unchecked"
+    UNCHECKED = "home unchecked: "
 
     def test_a_link_among_many_names_is_still_followed(self, world: World) -> None:
         for number in range(6000):  # past the 4096 an earlier version stopped at
@@ -1202,7 +1202,10 @@ class TestAHomeThatCannotBeChecked:
         for number in range(1100):
             (world.home / f".link{number}").symlink_to(world.home / "Documents")
 
-        assert relation_of(world, world.home / "Photos") == (self.UNCHECKED, INSIDE)
+        found = relation_of(world, world.home / "Photos")
+        assert found is not None
+        assert found[0].startswith(self.UNCHECKED)
+        assert found[1] == INSIDE
         assert relation_of(world, world.home.parent / "elsewhere") is None
 
     def test_a_home_that_cannot_be_listed_refuses_every_request_inside_it(
@@ -1213,11 +1216,13 @@ class TestAHomeThatCannotBeChecked:
 
         monkeypatch.setattr(os, "scandir", refuse)
 
-        assert relation_of(world, world.home / "Documents") == (self.UNCHECKED, INSIDE)
+        found = relation_of(world, world.home / "Documents")
+        assert found is not None
+        assert found[0] == "home unchecked: cannot read the home itself"
         stored = StoredPath(path=str(world.home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
         match = world.rules.check_text(stored)
         assert match is not None
-        assert match.entry == self.UNCHECKED
+        assert match.entry.startswith(self.UNCHECKED)
 
     def test_a_home_that_is_not_there_has_nothing_to_check(self, tmp_path: Path) -> None:
         context = DenyContext(
@@ -1293,10 +1298,9 @@ class TestNestedAndDanglingLinks:
         for number in range(60):
             (world.home / ".config" / f"app{number}").mkdir()
 
-        assert relation_of(world, world.home / "Documents") == (
-            "home whose links are unchecked",
-            INSIDE,
-        )
+        found = relation_of(world, world.home / "Documents")
+        assert found is not None
+        assert found[0] == "home unchecked: too many entries in .config"
 
     def test_a_dangling_link_refuses_its_target_before_it_exists(self, world: World) -> None:
         (world.home / ".config" / "later").symlink_to(world.home / "dotfiles" / "later")
@@ -1364,3 +1368,104 @@ class TestTheAncestorsOfLinkTargets:
         assert form is not None
         assert form.target is not None  # the identity of the target ...
         assert form.chain  # ... and of each directory on the way to it
+
+
+class TestAnUnreadableHiddenDirectory:
+    """One directory the user cannot search (a root's `~/.docker`) must not lock the home; one
+    they can search and cannot list must (S27 round 5)."""
+
+    def test_a_directory_without_search_permission_is_skipped(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        locked = world.home / ".rootish"
+        locked.mkdir()
+        locked.chmod(0o000)
+        try:
+            with caplog.at_level("WARNING"):
+                assert relation_of(world, world.home / "Documents") is None
+            assert ".rootish" in caplog.text  # named, once
+        finally:
+            locked.chmod(0o700)
+
+    def test_a_directory_that_can_be_searched_but_not_listed_refuses_the_home(
+        self, world: World
+    ) -> None:
+        odd = world.home / ".searchonly"
+        odd.mkdir()
+        odd.chmod(0o100)
+        try:
+            found = relation_of(world, world.home / "Documents")
+        finally:
+            odd.chmod(0o700)
+
+        assert found == ("home unchecked: cannot read .searchonly", INSIDE)
+
+    def test_a_broken_fuse_directory_is_skipped(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (world.home / ".gvfs").mkdir()
+        real = os.scandir
+
+        def broken(path: str) -> object:
+            if str(path).endswith(".gvfs"):
+                raise OSError(107, "Transport endpoint is not connected")
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", broken)
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_another_error_in_a_hidden_directory_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (world.home / ".odd").mkdir()
+        real = os.scandir
+
+        def broken(path: str) -> object:
+            if str(path).endswith(".odd"):
+                raise OSError(5 + 100, "something else")
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", broken)
+
+        found = relation_of(world, world.home / "Documents")
+        assert found == ("home unchecked: cannot read .odd", INSIDE)
+
+
+class TestTheLinkFormFallback:
+    """`_link_form` when the link cannot be resolved: the text of its target, or nothing."""
+
+    def test_a_link_to_nowhere_gives_the_text_of_its_target(self, tmp_path: Path) -> None:
+        from tumbleweed.broker.deny import _link_form
+
+        link = tmp_path / ".dangling"
+        link.symlink_to(tmp_path / "missing" / "deep")
+
+        form = _link_form(str(link))
+
+        assert form is not None
+        assert form.folded[-2:] == ("missing", "deep")
+        assert form.target is None
+
+    def test_a_link_loop_does_not_raise(self, tmp_path: Path) -> None:
+        from tumbleweed.broker.deny import _link_form
+
+        link = tmp_path / ".loop"
+        link.symlink_to(link)
+
+        _link_form(str(link))  # a form of the text or None, never an exception
+
+    def test_a_link_that_cannot_be_read_gives_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tumbleweed.broker.deny import _link_form
+
+        link = tmp_path / ".gone"
+        link.symlink_to(link)  # a loop: `resolve` refuses it, so the readlink fallback is used
+
+        def fault(self: Path) -> Path:
+            raise OSError(5, "fault")
+
+        monkeypatch.setattr(Path, "readlink", fault)
+
+        assert _link_form(str(link)) is None

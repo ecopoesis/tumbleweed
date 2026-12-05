@@ -278,7 +278,7 @@ HIDDEN_HOME_ENTRIES: Final = "hidden entries of the home"
 """The label of the class refusal: no grant may be, or be inside, `~/.<anything>`. Every login-,
 session-, bus-, terminal-, compositor- and `PATH`-configuration a user has lives there, and a
 list of names cannot keep up with it (S27, D33 (11)); `~` itself is refused as an ancestor."""
-UNCHECKED_HOME: Final = "home whose links are unchecked"
+UNCHECKED_HOME: Final = "home unchecked"
 """The label of the refusal of every request inside a home that could not be checked for hidden
 links (it could not be listed, or has more names or links than `_MAX_ENTRIES`/`_MAX_LINKS`):
 fail closed."""
@@ -538,25 +538,38 @@ def _link_form(path: str) -> DenyForm | None:
         return None
 
 
+class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error to report)
+    """A directory that could not be scanned: where, and why (an `OSError`, or the budget)."""
+
+    def __init__(self, directory: str, cause: OSError) -> None:
+        super().__init__(f"{directory}: {cause}")
+        self.directory = directory
+        self.cause = cause
+
+
+_FUSE_ERRORS: Final = frozenset({errno.ENOTCONN, errno.EIO, errno.ENODEV, errno.ESTALE})
+_SKIPPED: Final[set[str]] = set()  # the sub-directories skipped (and logged) so far
+
+
 def _scan_directory(
     directory: str, *, hidden_only: bool, forms: list[DenyForm], budget: _Budget
 ) -> list[str]:
     """Collect the forms of the links directly in `directory` (only the hidden names if
     `hidden_only`); the real directories found are returned. A directory that is not there is
-    empty; any other failure, and the budget, raise `OSError`."""
+    empty; any other failure, and the budget, raise `_Unchecked`."""
     directories: list[str] = []
     try:
         with os.scandir(directory) as listing:
             for entry in listing:
                 budget.entries += 1
                 if budget.entries > _MAX_ENTRIES:
-                    raise OSError(errno.E2BIG, "too many names")
+                    raise _Unchecked(directory, OSError(errno.E2BIG, "too many names"))
                 if hidden_only and not entry.name.startswith("."):
                     continue
                 if entry.is_symlink():
                     budget.links += 1
                     if budget.links > _MAX_LINKS:
-                        raise OSError(errno.E2BIG, "too many links")
+                        raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
                     form = _link_form(entry.path)
                     if form is not None:
                         forms.append(form)
@@ -564,7 +577,35 @@ def _scan_directory(
                     directories.append(entry.path)
     except (FileNotFoundError, NotADirectoryError):
         return []
+    except OSError as error:
+        raise _Unchecked(directory, error) from error
     return directories
+
+
+def _scan_sub(directory: str, *, forms: list[DenyForm], budget: _Budget) -> list[str]:
+    """Scan a real hidden sub-directory of a home, skipping the two cases in which there is
+    nothing to refuse, and failing closed (`_Unchecked`) in every other.
+
+    - **No search permission** (`EACCES` and no `x` for this user: a root-owned `0700`
+      `~/.docker` from a `sudo docker login`): no process of this user can follow a link inside
+      it, so none can reach a target through it.
+    - **A broken FUSE mount** (`ENOTCONN`, `EIO`, ...: a stale `~/.gvfs`): a real directory of
+      the mount, not a link (it came from the listing as a directory, `follow_symlinks=False`),
+      so nothing in it leads out of it that a user process could follow either.
+
+    A directory with `x` but not `r` is not skipped: a link inside can be followed by name, and
+    cannot be listed. The home itself never takes this path."""
+    try:
+        return _scan_directory(directory, hidden_only=False, forms=forms, budget=budget)
+    except _Unchecked as failure:
+        cause = failure.cause
+        denied = isinstance(cause, PermissionError) and not os.access(directory, os.X_OK)
+        if not (denied or cause.errno in _FUSE_ERRORS):
+            raise
+        if directory not in _SKIPPED and len(_SKIPPED) < 1024:
+            _SKIPPED.add(directory)
+            _LOG.warning("%s is not listed for hidden links (%s): skipped", directory, cause)
+        return []
 
 
 def _scan_home(home: str, xdg_roots: Sequence[str], forms: list[DenyForm], budget: _Budget) -> None:
@@ -573,13 +614,26 @@ def _scan_home(home: str, xdg_roots: Sequence[str], forms: list[DenyForm], budge
         name = posixpath.basename(hidden)
         if name == ".cache":
             continue
-        children = _scan_directory(hidden, hidden_only=False, forms=forms, budget=budget)
+        children = _scan_sub(hidden, forms=forms, budget=budget)
         if name == ".local":
             for child in children:
                 if posixpath.basename(child) in ("share", "state", "bin"):
-                    _scan_directory(child, hidden_only=False, forms=forms, budget=budget)
+                    _scan_sub(child, forms=forms, budget=budget)
     for root in xdg_roots:
-        _scan_directory(root, hidden_only=False, forms=forms, budget=budget)
+        _scan_sub(root, forms=forms, budget=budget)
+
+
+def _unchecked_label(home: str, failure: _Unchecked) -> str:
+    """The reason a home is refused, naming the directory (relative to the home, printable ASCII,
+    cut to the label's length)."""
+    relative = posixpath.relpath(failure.directory, home)
+    where = "the home itself" if relative == "." else relative
+    if failure.cause.errno == errno.E2BIG:
+        what = f"too many entries in {where}"
+    else:
+        what = f"cannot read {where}"
+    text = "".join(c if " " <= c <= "~" else "?" for c in f"{UNCHECKED_HOME}: {what}")
+    return text[:64]
 
 
 @final
@@ -602,7 +656,9 @@ class DenyRules:
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
         self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
-        self._snapshot: tuple[tuple[DenyForm, ...], tuple[tuple[str, ...], ...]] | None = None
+        self._snapshot: (
+            tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]] | None
+        ) = None
 
     def listed(self) -> Self:
         """These rules with the homes listed **now** and kept: for one decision or selection that
@@ -615,7 +671,7 @@ class DenyRules:
         copy._snapshot = self._link_forms()  # noqa: SLF001  (a copy of our own class)
         return copy
 
-    def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[str, ...], ...]]:
+    def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]]:
         """The forms of the targets of the links that point out of the hidden namespace, and the
         homes that could not be checked (as folded components, written and resolved).
 
@@ -635,15 +691,16 @@ class DenyRules:
         if self._snapshot is not None:
             return self._snapshot
         forms: list[DenyForm] = []
-        unchecked: list[tuple[str, ...]] = []
+        unchecked: list[tuple[tuple[str, ...], str]] = []
         for home in self._home_paths:
             budget = _Budget()
             try:
                 _scan_home(home, self._xdg_roots, forms, budget)
-            except OSError as error:
-                _LOG.warning("home %s could not be checked for hidden links: %s", home, error)
+            except _Unchecked as failure:
+                _LOG.warning("home %s could not be checked for hidden links: %s", home, failure)
+                label = _unchecked_label(home, failure)
                 for form in _forms_of("home", home):
-                    unchecked.append(form.folded)
+                    unchecked.append((form.folded, label))
         return tuple(forms), tuple(unchecked)
 
     def _linked(
@@ -657,9 +714,9 @@ class DenyRules:
         ~/dotfiles/a.txt`: a grant is a tree), or is inside a home whose links could not be
         checked."""
         forms, unchecked = self._link_forms()
-        for scope in unchecked:
+        for scope, label in unchecked:
             if folded[: len(scope)] == scope:
-                return DenyMatch(entry=UNCHECKED_HOME, relation=DenyRelation.INSIDE)
+                return DenyMatch(entry=label, relation=DenyRelation.INSIDE)
         for form in forms:
             relation = _relation(form, folded, chain, identity)
             if relation is not None:
