@@ -640,12 +640,15 @@ at the password starts the Tumbleweed kiosk). If the shell hangs, log in at `Ctr
 default (closed).
 
 **Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
-entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to, nor to
-a folder that contains such a target: if `~/.local/bin/tool` is a link to
-`~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because a grant
-of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even shown;
-the reason is in the broker's journal (`journalctl --user -u tumbleweed-broker`) and its audit log
-(`~/.local/share/tumbleweed/broker/audit.jsonl`, the entry's `reason`).
+entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to (for the
+links it looks at: those in your home, in each hidden directory and in `~/.local/{share,state,bin}`;
+deeper ones are #180), nor to a folder that contains such a target: if `~/.local/bin/tool` is a
+link to `~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because
+a grant of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even
+shown, and the message only says the place is protected. To see which rule it was, read the
+broker's journal (`journalctl --user -u tumbleweed-broker`): it has a line for each such refusal
+naming the rule; the audit log (`~/.local/share/tumbleweed/broker/audit.jsonl`) records the
+refusal as `static_deny`.
 
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own
 file: open the terminal in the shell and `install -m 0600 /dev/stdin

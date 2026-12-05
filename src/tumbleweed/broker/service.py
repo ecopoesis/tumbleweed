@@ -359,6 +359,14 @@ from tumbleweed.ui.spec.values import PortType
 
 _log = logging.getLogger(__name__)
 
+
+def _log_refusal(refusal: Refusal) -> None:
+    """Name the rule of a static-deny refusal in the journal (a rule label, never a path): the
+    model and the user are told only that the place is protected."""
+    if isinstance(refusal, StaticDeny):
+        _log.info("grant refused by the deny rule %s (%s)", refusal.entry, refusal.relation.value)
+
+
 MAX_GRANTS_PER_TASK: Final = 64
 _MAX_ENDED_PER_OWNER: Final = 256
 _MAX_ENDED_WITH_INSTANCES: Final = 32
@@ -2282,6 +2290,7 @@ class BrokerService:
                     message="already covered by a grant",
                 )
             case Deny(reason=refusal):
+                _log_refusal(refusal)
                 return self._denied(request, capability, path_text, refusal.kind, describe(refusal))
             case NeedsPrompt() as needs:
                 tool, tool_name = self._tool_of(live, context)
@@ -2405,6 +2414,7 @@ class BrokerService:
         )
         match issuance:
             case Deny(reason=refusal):
+                _log_refusal(refusal)
                 return self._denied(request, capability, path_text, refusal.kind, describe(refusal))
             case Issued(grant=grant, task=state):
                 scope = _wire_scope(grant)

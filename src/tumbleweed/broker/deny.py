@@ -278,7 +278,7 @@ HIDDEN_HOME_ENTRIES: Final = "hidden entries of the home"
 """The label of the class refusal: no grant may be, or be inside, `~/.<anything>`. Every login-,
 session-, bus-, terminal-, compositor- and `PATH`-configuration a user has lives there, and a
 list of names cannot keep up with it (S27, D33 (11)); `~` itself is refused as an ancestor."""
-UNCHECKED_HOME: Final = "home unchecked"
+UNCHECKED_HOME: Final = "home whose links are unchecked"
 """The label of the refusal of every request inside a home that could not be checked for hidden
 links (it could not be listed, or has more names or links than `_MAX_ENTRIES`/`_MAX_LINKS`):
 fail closed."""
@@ -639,19 +639,6 @@ def _scan_home(home: str, xdg_roots: Sequence[str], forms: list[DenyForm], budge
         _scan_sub(root, forms=forms, budget=budget)
 
 
-def _unchecked_label(home: str, failure: _Unchecked) -> str:
-    """The reason a home is refused, naming the directory (relative to the home, printable ASCII,
-    cut to the label's length)."""
-    relative = posixpath.relpath(failure.directory, home)
-    where = "the home itself" if relative == "." else relative
-    if failure.cause.errno == errno.E2BIG:
-        what = f"too many entries in {where}"
-    else:
-        what = f"cannot read {where}"
-    text = "".join(c if " " <= c <= "~" else "?" for c in f"{UNCHECKED_HOME}: {what}")
-    return text[:64]
-
-
 @final
 class DenyRules:
     """The deny list for one user at one moment. Build with `DenyRules.build`; immutable.
@@ -713,10 +700,14 @@ class DenyRules:
             try:
                 _scan_home(home, self._xdg_roots, forms, budget)
             except _Unchecked as failure:
-                _LOG.warning("home %s could not be checked for hidden links: %s", home, failure)
-                label = _unchecked_label(home, failure)
+                # The directory is named in the journal only: the entry is fixed text (it reaches
+                # the model in the refusal, which names the rule and never a path).
+                if str(failure) not in _SKIPPED:
+                    if len(_SKIPPED) < 1024:
+                        _SKIPPED.add(str(failure))
+                    _LOG.warning("home %s could not be checked for hidden links: %s", home, failure)
                 for form in _forms_of("home", home):
-                    unchecked.append((form.folded, label))
+                    unchecked.append((form.folded, UNCHECKED_HOME))
         return tuple(forms), tuple(unchecked)
 
     def _linked(

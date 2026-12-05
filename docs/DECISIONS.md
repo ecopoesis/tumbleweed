@@ -2813,12 +2813,15 @@ skipped, not refused, because nothing can follow a link there:** a hidden sub-di
 cannot search (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`) and one
 that is a broken FUSE mount (`ENOTCONN`, `EIO`, ...; a real directory, not a link); each is logged
 once naming the directory. A sub-directory that fails with `EACCES` and is neither the user's nor writable by them (root's
-`0750` or `--x`) is skipped as well: no link of the user's can be in it. A sub-directory the user
-owns or can write with `x` but not `r`, an unreadable home and any other
-error fail closed, and the refusal's reason names the directory (`home unchecked: cannot read
-.searchonly`; the user sees "inside a protected location", the audit log and the journal the rest). The user sees the ordinary "the path is inside a protected location"; the
-reason is in the audit log (the entry `home unchecked: ...`) and the broker's journal
-(`home ... could not be checked for hidden links`). Each decision or selection reads the homes
+`0750` or `--x`) is skipped as well: no link of the user's can be in it. **Fail closed:** a
+sub-directory the user owns or can write that can be searched (`x`) but not read (`r--` missing:
+a link inside can be followed by name and cannot be listed), an unreadable home, and any other
+error. **What each place shows:** the model and the user see only the fixed text "the path is
+inside a protected location" (the refusal names the rule, never a path, and an unchecked home's
+entry is the fixed `home whose links are unchecked`); the audit log has the kind of the refusal
+(`reason: static_deny`); the journal has an INFO line with the deny rule's label and relation for
+every static-deny refusal, and, for an unchecked home only, a WARNING that names the directory
+(once per directory). Each decision or selection reads the homes
 once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link deeper than
 that (`~/.config/a/b -> elsewhere`): #180. The one file-system read of the otherwise pure
 decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary

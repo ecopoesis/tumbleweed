@@ -1187,7 +1187,7 @@ class TestRelocatedXdgHomes:
 class TestAHomeThatCannotBeChecked:
     """The listing of a home for hidden links fails closed (S27 round 4)."""
 
-    UNCHECKED = "home unchecked: "
+    UNCHECKED = "home whose links are unchecked"
 
     def test_a_link_among_many_names_is_still_followed(self, world: World) -> None:
         for number in range(6000):  # past the 4096 an earlier version stopped at
@@ -1204,7 +1204,7 @@ class TestAHomeThatCannotBeChecked:
 
         found = relation_of(world, world.home / "Photos")
         assert found is not None
-        assert found[0].startswith(self.UNCHECKED)
+        assert found[0] == self.UNCHECKED
         assert found[1] == INSIDE
         assert relation_of(world, world.home.parent / "elsewhere") is None
 
@@ -1218,11 +1218,11 @@ class TestAHomeThatCannotBeChecked:
 
         found = relation_of(world, world.home / "Documents")
         assert found is not None
-        assert found[0] == "home unchecked: cannot read the home itself"
+        assert found[0] == self.UNCHECKED
         stored = StoredPath(path=str(world.home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
         match = world.rules.check_text(stored)
         assert match is not None
-        assert match.entry.startswith(self.UNCHECKED)
+        assert match.entry == self.UNCHECKED
 
     def test_a_home_that_is_not_there_has_nothing_to_check(self, tmp_path: Path) -> None:
         context = DenyContext(
@@ -1300,7 +1300,7 @@ class TestNestedAndDanglingLinks:
 
         found = relation_of(world, world.home / "Documents")
         assert found is not None
-        assert found[0] == "home unchecked: too many entries in .config"
+        assert found[0] == "home whose links are unchecked"
 
     def test_a_dangling_link_refuses_its_target_before_it_exists(self, world: World) -> None:
         (world.home / ".config" / "later").symlink_to(world.home / "dotfiles" / "later")
@@ -1398,7 +1398,7 @@ class TestAnUnreadableHiddenDirectory:
         finally:
             odd.chmod(0o700)
 
-        assert found == ("home unchecked: cannot read .searchonly", INSIDE)
+        assert found == ("home whose links are unchecked", INSIDE)
 
     def test_a_broken_fuse_directory_is_skipped(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1429,7 +1429,7 @@ class TestAnUnreadableHiddenDirectory:
         monkeypatch.setattr(os, "scandir", broken)
 
         found = relation_of(world, world.home / "Documents")
-        assert found == ("home unchecked: cannot read .odd", INSIDE)
+        assert found == ("home whose links are unchecked", INSIDE)
 
 
 class TestTheLinkFormFallback:
@@ -1520,7 +1520,7 @@ class TestSurvivingMutants:
         monkeypatch.setattr(os, "scandir", denied)  # searchable, owned: `_not_the_users` is False
 
         found = relation_of(world, world.home / "Documents")
-        assert found == ("home unchecked: cannot read .mine", INSIDE)
+        assert found == ("home whose links are unchecked", INSIDE)
 
     def test_a_link_inside_a_relocated_xdg_home_is_followed(self, world: World) -> None:
         moved = world.home / "cfg"
@@ -1565,7 +1565,7 @@ class TestSurvivingMutants:
             stored = StoredPath(path=str(text), identity=FsIdentity(fsid=1, ino=2))
             match = rules.check_text(stored)
             assert match is not None, text
-            assert match.entry.startswith("home unchecked")
+            assert match.entry == "home whose links are unchecked"
 
     def test_the_listed_copy_keeps_its_listing_and_a_fresh_one_sees_new_links(
         self, world: World
@@ -1579,3 +1579,61 @@ class TestSurvivingMutants:
         assert listed.check(resolve(target / "f")) is None  # made after: not in this listing
         assert world.rules.check(resolve(target / "f")) is not None  # a fresh check sees it
         assert world.rules.listed().check(resolve(target / "f")) is not None
+
+
+class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
+    """The entry reaches the model in the refusal text, which names the rule and never a path."""
+
+    def test_the_text_has_no_name_from_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tumbleweed.broker.policy import StaticDeny, describe
+
+        odd = world.home / ".distinctive-secret-dir-name"
+        odd.mkdir()
+        real = os.scandir
+
+        def denied(path: str) -> object:
+            if str(path).endswith("distinctive-secret-dir-name"):
+                raise OSError(5 + 100, "other")
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", denied)
+
+        with caplog.at_level("WARNING"):
+            match = world.rules.check(resolve(world.home / "Documents"))
+
+        assert match is not None
+        text = describe(StaticDeny(entry=match.entry, relation=match.relation))
+        assert "distinctive-secret-dir-name" not in text
+        assert "distinctive-secret-dir-name" in caplog.text  # the journal names it
+
+    def test_a_home_nobody_can_list_refuses_everything_in_it(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def denied(path: object) -> object:
+            raise PermissionError(13, "denied")
+
+        monkeypatch.setattr(os, "scandir", denied)  # a mode-000 home, as far as the scan sees
+        stored = StoredPath(path=str(world.home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
+
+        match = world.rules.check_text(stored)
+
+        assert match is not None
+        assert match.entry == "home whose links are unchecked"
+
+    def test_a_directory_that_is_not_the_users_but_writable_is_not_skipped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from tumbleweed.broker.deny import _not_the_users
+
+        monkeypatch.setattr(os, "lstat", lambda path: SimpleNamespace(st_uid=os.getuid() + 1))
+        monkeypatch.setattr(os, "access", lambda path, mode: True)
+        assert not _not_the_users(
+            "/anywhere"
+        )  # someone else's, but the user can write: a link may be in it
+
+        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        assert _not_the_users("/anywhere")
