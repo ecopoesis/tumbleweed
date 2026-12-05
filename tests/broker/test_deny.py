@@ -1,5 +1,6 @@
 """Tests for `tumbleweed.broker.deny`: the static deny rules and the ancestor rule."""
 
+import errno
 import logging
 import os
 import posixpath
@@ -1212,7 +1213,7 @@ class TestAHomeThatCannotBeChecked:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def refuse(path: object) -> None:
-            raise PermissionError(13, "denied")
+            raise PermissionError(errno.EACCES, "denied")
 
         monkeypatch.setattr(os, "scandir", refuse)
 
@@ -1408,7 +1409,7 @@ class TestAnUnreadableHiddenDirectory:
 
         def broken(path: str) -> object:
             if str(path).endswith(".gvfs"):
-                raise OSError(107, "Transport endpoint is not connected")
+                raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
             return real(path)
 
         monkeypatch.setattr(os, "scandir", broken)
@@ -1423,7 +1424,9 @@ class TestAnUnreadableHiddenDirectory:
 
         def broken(path: str) -> object:
             if str(path).endswith(".odd"):
-                raise OSError(5 + 100, "something else")
+                raise OSError(
+                    errno.ENOSPC, "something else"
+                )  # not EACCES, not a FUSE error, on any platform
             return real(path)
 
         monkeypatch.setattr(os, "scandir", broken)
@@ -1464,7 +1467,7 @@ class TestTheLinkFormFallback:
         link.symlink_to(link)  # a loop: `resolve` refuses it, so the readlink fallback is used
 
         def fault(self: Path) -> Path:
-            raise OSError(5, "fault")
+            raise OSError(errno.EIO, "fault")
 
         monkeypatch.setattr(Path, "readlink", fault)
 
@@ -1498,7 +1501,7 @@ class TestSurvivingMutants:
 
         def denied(path: str) -> object:
             if str(path).endswith(".theirs"):
-                raise PermissionError(13, "denied")
+                raise PermissionError(errno.EACCES, "denied")
             return real(path)
 
         monkeypatch.setattr(os, "scandir", denied)
@@ -1514,7 +1517,7 @@ class TestSurvivingMutants:
 
         def denied(path: str) -> object:
             if str(path).endswith(".mine"):
-                raise PermissionError(13, "denied")
+                raise PermissionError(errno.EACCES, "denied")
             return real(path)
 
         monkeypatch.setattr(os, "scandir", denied)  # searchable, owned: `_not_the_users` is False
@@ -1557,7 +1560,7 @@ class TestSurvivingMutants:
         rules = DenyRules.build(context)
 
         def denied(path: object) -> object:
-            raise PermissionError(13, "denied")
+            raise PermissionError(errno.EACCES, "denied")
 
         monkeypatch.setattr(os, "scandir", denied)
 
@@ -1595,7 +1598,9 @@ class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
 
         def denied(path: str) -> object:
             if str(path).endswith("distinctive-secret-dir-name"):
-                raise OSError(5 + 100, "other")
+                raise OSError(
+                    errno.ENOSPC, "other"
+                )  # not EACCES, not a FUSE error, on any platform
             return real(path)
 
         monkeypatch.setattr(os, "scandir", denied)
@@ -1612,7 +1617,7 @@ class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def denied(path: object) -> object:
-            raise PermissionError(13, "denied")
+            raise PermissionError(errno.EACCES, "denied")
 
         monkeypatch.setattr(os, "scandir", denied)  # a mode-000 home, as far as the scan sees
         stored = StoredPath(path=str(world.home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
