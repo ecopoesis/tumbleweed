@@ -705,3 +705,22 @@ def test_a_program_given_as_a_path_is_used_as_given(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv(BTRFS_PROGRAM_ENV, "/nix/store/anchor/bin/btrfs")  # not consulted for a path
 
     assert BtrfsCli("/opt/tools/btrfs")._program == "/opt/tools/btrfs"  # noqa: SLF001
+
+
+def test_the_program_that_runs_is_the_resolved_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What was checked is what runs: a lookup through a link is run by the link's target."""
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    real = fake_btrfs(tmp_path / "real", tmp_path / "ran")
+    (tmp_path / "linked").symlink_to(tmp_path / "real")
+    monkeypatch.delenv("TUMBLEWEED_BTRFS_PROGRAM", raising=False)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "linked"))
+
+    program = BtrfsCli("btrfs")._program  # noqa: SLF001
+
+    assert program == str(real.resolve())
+    assert "linked" not in program

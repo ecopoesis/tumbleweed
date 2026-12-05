@@ -196,9 +196,11 @@ pkgs.testers.runNixOSTest {
             ".local/state/nix",
             ".profile",
             ".some-tool-nobody-lists",
+            "dotfiles",  # the ancestor of a hidden link's target: ~/.gitconfig below
         ]
         as_user("mkdir -p " + " ".join("~/" + p for p in paths if p != ".bash_logout" and p != ".profile"))
         as_user("touch ~/.bash_logout ~/.profile")
+        as_user("mkdir -p ~/dotfiles && touch ~/dotfiles/x && ln -sfn ~/dotfiles/x ~/.gitconfig")
         control = "Documents/x"  # an ordinary place: the same peer is asked, and the answer is yes
         as_user("mkdir -p ~/" + control)
         found = peer("hidden", *["/home/${user}/" + p for p in [*paths, control]])
@@ -410,6 +412,12 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)
         machine.fail("pgrep -u ${user} -f 'bin/cage|tumbleweed-shell|foot'")
         machine.screenshot("after-cage-term")
+
+    with subtest("a SIGTERM to the launcher alone ends the session too"):
+        t.assertEqual(greeter_login(), "tumbleweed")
+        machine.succeed("pkill -TERM -u ${user} -f '^/nix/store/[^ ]*/bin/bash -l /nix/store/[^ ]*-tumbleweed-kiosk$'")
+        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)
+        machine.wait_until_fails("pgrep -u ${user} -f 'tumbleweed-shell|bin/cage|foot'", timeout=20)
 
     with subtest("a SIGTERM to Cage with a hung (stopped) shell ends the session and leaves no orphan"):
         t.assertEqual(greeter_login(), "tumbleweed")

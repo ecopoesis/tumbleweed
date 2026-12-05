@@ -1310,3 +1310,57 @@ class TestNestedAndDanglingLinks:
             path=str(world.home / "dotfiles" / "later" / "f"), identity=FsIdentity(fsid=1, ino=2)
         )
         assert world.rules.check_text(stored) is not None
+
+
+class TestTheAncestorsOfLinkTargets:
+    """A grant is a tree: one on `~/dotfiles` reaches `~/.gitconfig -> ~/dotfiles/a.txt`, so the
+    ancestors of a target are refused, like a named entry's (S27 round 4)."""
+
+    HIDDEN = "hidden entries of the home"
+
+    def test_the_parent_of_a_file_target_is_refused(self, world: World) -> None:
+        target = world.home / "dotfiles" / "a.txt"
+        target.parent.mkdir()
+        target.write_text("x")
+        (world.home / ".gitconfig-x").symlink_to(target)
+
+        assert relation_of(world, target.parent) == (self.HIDDEN, ANCESTOR)
+        assert relation_of(world, target) == (self.HIDDEN, EQUAL)
+        assert relation_of(world, world.home / "Documents") is None  # a sibling of the parent
+
+    def test_the_parent_of_a_directory_target_is_refused(self, world: World) -> None:
+        target = world.home / "dotfiles" / "config"
+        target.mkdir(parents=True)
+        (world.home / ".cfgdir").symlink_to(target)
+
+        assert relation_of(world, target.parent) == (self.HIDDEN, ANCESTOR)
+        assert relation_of(world, world.home / "Photos") is None
+
+    def test_the_parent_of_a_nested_links_target_is_refused(self, world: World) -> None:
+        target = world.home / "stow" / "nvim"
+        target.mkdir(parents=True)
+        (world.home / ".config" / "nvim").symlink_to(target)
+
+        assert relation_of(world, target.parent) == (self.HIDDEN, ANCESTOR)
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_the_parent_of_a_dangling_links_target_is_refused(self, world: World) -> None:
+        (world.home / ".dang").symlink_to(world.home / "later" / "a.txt")
+        stored = StoredPath(path=str(world.home / "later"), identity=FsIdentity(fsid=1, ino=2))
+
+        match = world.rules.check_text(stored)
+        assert match is not None
+        assert (match.entry, match.relation) == (self.HIDDEN, ANCESTOR)
+
+    def test_a_target_is_matched_by_identity_too(self, world: World) -> None:
+        from tumbleweed.broker.deny import _link_form
+
+        target = world.home / "dotfiles" / "t"
+        target.mkdir(parents=True)
+        (world.home / ".t").symlink_to(target)
+
+        form = _link_form(str(world.home / ".t"))
+
+        assert form is not None
+        assert form.target is not None  # the identity of the target ...
+        assert form.chain  # ... and of each directory on the way to it

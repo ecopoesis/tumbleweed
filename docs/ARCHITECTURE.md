@@ -1212,7 +1212,8 @@ that prompts is a net producer's tool feeding a task that read files.
   check the rules read the names of the home, of each real hidden directory (not `~/.cache`) and
   of `~/.local/{share,state,bin}`, resolve the links, and refuse a request that is or is inside
   a target (a dangling link refuses the text of its target), so a link made after the broker
-  started is caught; the target's parent stays grantable. A home over the caps (100,000 names,
+  started is caught; **the target's ancestors are refused too** (a grant is a tree: one on
+  `~/dotfiles` would reach `~/.gitconfig -> ~/dotfiles/a.txt`), like a named entry's. A home over the caps (100,000 names,
   1024 links) or unreadable refuses every request inside it. A link deeper than that is not
   followed (#180). The cost: a tool cannot be given
   `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.

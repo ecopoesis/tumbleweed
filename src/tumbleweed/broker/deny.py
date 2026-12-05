@@ -222,6 +222,7 @@ HOME_DENY: Final = (
     ".sway",
     ".i3",
     "bin",  # Debian's ~/.profile puts ~/bin on PATH when it exists: not hidden, so named
+    ".local/bin",  # on PATH; the class and the link scan cover it, this one resolves through links
     ".nix-profile",
     ".local/state/nix",
     ".local/share/systemd",
@@ -651,16 +652,17 @@ class DenyRules:
         chain: frozenset[FsIdentity],
         identity: FsIdentity | None,
     ) -> DenyMatch | None:
-        """The path is, or is inside, the target of a hidden link of a home (it is not an
-        ancestor: the target of `~/.config` may be `~/dotfiles/config`, whose parent is fine),
-        or is inside a home whose links could not be checked."""
+        """The path is, is inside or **contains** the target of a hidden link of a home, exactly
+        as for a named entry (a write grant on `~/dotfiles` reaches `~/.gitconfig ->
+        ~/dotfiles/a.txt`: a grant is a tree), or is inside a home whose links could not be
+        checked."""
         forms, unchecked = self._link_forms()
         for scope in unchecked:
             if folded[: len(scope)] == scope:
                 return DenyMatch(entry=UNCHECKED_HOME, relation=DenyRelation.INSIDE)
         for form in forms:
             relation = _relation(form, folded, chain, identity)
-            if relation in (DenyRelation.EQUAL, DenyRelation.INSIDE):
+            if relation is not None:
                 return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)
         return None
 

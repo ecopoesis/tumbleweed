@@ -131,6 +131,7 @@ EXPECTED_HOME_DENY = (
     ".sway",
     ".i3",
     "bin",
+    ".local/bin",
     ".nix-profile",
     ".local/state/nix",
     ".local/share/systemd",

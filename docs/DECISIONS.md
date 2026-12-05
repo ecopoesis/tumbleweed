@@ -2799,8 +2799,10 @@ in the home, in each real hidden directory (not `~/.cache`), in `~/.local/share`
 refuse a request that is or is inside a target, by identity and by text, so a link made after the
 broker started is caught; a stored grant is compared by the targets' text; a **dangling** link
 refuses the text of its target (made absolute against the link, normalised, its existing prefix
-resolved), which a grant could otherwise create. The target's parent (`~/dotfiles`) stays
-grantable. Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
+resolved), which a grant could otherwise create. **The target's ancestors are refused too**, as for a named entry (the review: a write grant on
+`~/dotfiles` reached `~/.gitconfig -> ~/dotfiles/a.txt`, a grant being a tree): the cost is the same
+as for `~`, a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
+Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
 under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
 names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
 home over a cap or that cannot be read **refuses every request inside it** (fail closed,
