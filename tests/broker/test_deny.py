@@ -1182,3 +1182,51 @@ class TestRelocatedXdgHomes:
 
         assert relation_of(world, world.home / ".x") == ("hidden entries of the home", EQUAL)
         assert relation_of(world, world.home / ".x" / "y") == ("hidden entries of the home", INSIDE)
+
+
+class TestAHomeThatCannotBeChecked:
+    """The listing of a home for hidden links fails closed (S27 round 4)."""
+
+    UNCHECKED = "home whose links are unchecked"
+
+    def test_a_link_among_many_names_is_still_followed(self, world: World) -> None:
+        for number in range(6000):  # past the 4096 an earlier version stopped at
+            (world.home / f"file{number:05}").touch()
+        target = world.home / "x" / "cfg"
+        target.mkdir(parents=True)
+        (world.home / ".zzz-last").symlink_to(target)
+
+        assert relation_of(world, target / "nvim") == ("hidden entries of the home", INSIDE)
+
+    def test_more_hidden_links_than_are_resolved_refuse_the_whole_home(self, world: World) -> None:
+        for number in range(70):
+            (world.home / f".link{number}").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Photos") == (self.UNCHECKED, INSIDE)
+        assert relation_of(world, world.home.parent / "elsewhere") is None
+
+    def test_a_home_that_cannot_be_listed_refuses_every_request_inside_it(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refuse(path: object) -> None:
+            raise PermissionError(13, "denied")
+
+        monkeypatch.setattr(os, "scandir", refuse)
+
+        assert relation_of(world, world.home / "Documents") == (self.UNCHECKED, INSIDE)
+        stored = StoredPath(path=str(world.home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
+        match = world.rules.check_text(stored)
+        assert match is not None
+        assert match.entry == self.UNCHECKED
+
+    def test_a_home_that_is_not_there_has_nothing_to_check(self, tmp_path: Path) -> None:
+        context = DenyContext(
+            homes=(str(tmp_path.resolve() / "nobody"),),
+            config_home=str(tmp_path.resolve() / "nobody" / ".config"),
+            data_home=str(tmp_path.resolve() / "nobody" / ".local" / "share"),
+            state_home=str(tmp_path.resolve() / "nobody" / ".local" / "state"),
+            cache_home=str(tmp_path.resolve() / "nobody" / ".cache"),
+        )
+        rules = DenyRules.build(context)
+
+        assert rules.check(resolve(tmp_path.resolve() / "elsewhere")) is None

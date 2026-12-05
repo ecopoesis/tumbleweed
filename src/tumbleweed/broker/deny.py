@@ -28,6 +28,12 @@ and so is one on `~/.aws` after the symlink is replaced by a directory. On macOS
 held under `/System/Volumes/Data`, where the data volume is mounted and from where `/Users` and
 `/private` are the same directories (firmlinks, which are not symlinks).
 
+Cost. `check` and `check_text` are not pure: each lists every home once (`os.scandir`, names
+only; a hidden entry is `stat`ed only if it is a link) to follow the hidden links of the home to
+their targets (`HIDDEN_HOME_ENTRIES`, D33 (11)). That is one `readdir` per home per check: a few
+milliseconds for a home of tens of thousands of entries, and nothing when no link is there. A home
+that cannot be listed, or has more than `_MAX_LINKS` hidden links, refuses every request inside it.
+
 Limits.
 
 - A stored grant has no identities to compare, only text (`DenyRules.check_text`), so the
@@ -42,6 +48,7 @@ Limits.
   exact fold.
 """
 
+import errno
 import logging
 import os
 import platform
@@ -266,6 +273,9 @@ HIDDEN_HOME_ENTRIES: Final = "hidden entries of the home"
 """The label of the class refusal: no grant may be, or be inside, `~/.<anything>`. Every login-,
 session-, bus-, terminal-, compositor- and `PATH`-configuration a user has lives there, and a
 list of names cannot keep up with it (S27, D33 (11)); `~` itself is refused as an ancestor."""
+UNCHECKED_HOME: Final = "home whose links are unchecked"
+"""The label of the refusal of every request inside a home that could not be checked for hidden
+links (it could not be listed, or has more of them than `_MAX_LINKS`): fail closed."""
 _XDG: Final = (
     ("XDG_CONFIG_HOME", ".config"),
     ("XDG_DATA_HOME", ".local/share"),
@@ -274,7 +284,7 @@ _XDG: Final = (
 )
 _DATA_VOLUME: Final = ("system", "volumes", "data")  # folded, as the forms hold them
 _MAX_HOMES: Final = 4
-_MAX_SCAN: Final = 4096  # entries of a home listed per check, for the hidden links
+_MAX_LINKS: Final = 64  # hidden links of a home resolved per check; more: the home is unchecked
 _MAX_EXTRA: Final = 64
 _LABEL_PATTERN: Final = r"[ -~]{1,64}"  # printable ASCII: a label goes into logs and prompts
 
@@ -511,26 +521,30 @@ class DenyRules:
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
 
-    def _link_forms(self) -> tuple[DenyForm, ...]:
-        """The resolved forms of the hidden entries of each home that are symbolic links.
+    def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[str, ...], ...]]:
+        """The resolved forms of the hidden entries of each home that are symbolic links, and
+        the homes that could not be checked (as folded components, written and resolved).
 
         Listed at every check, not at build time, so that a link made after the broker started
         is caught (dotfile managers link `~/.config` and `~/.local/bin` out of the hidden
-        namespace). One directory listing per home, capped; a dangling link is skipped."""
+        namespace). **Every name of a home is read** (one `readdir`; a few milliseconds for tens
+        of thousands of entries, no `stat` per entry), and only the number of links resolved is
+        capped (`_MAX_LINKS`, a resolution is a path walk). A home with more hidden links than
+        that, or that cannot be listed (anything but "it is not there"), is **unchecked: every
+        request inside it is refused** (`UNCHECKED_HOME`), never waved through. A dangling link
+        is skipped: it names nothing."""
         forms: list[DenyForm] = []
+        unchecked: list[tuple[str, ...]] = []
         for home in self._home_paths:
             try:
                 with os.scandir(home) as listing:
-                    for count, entry in enumerate(listing):
-                        if count >= _MAX_SCAN:
-                            _LOG.warning(
-                                "home %s has more than %d entries: the rest unchecked",
-                                home,
-                                _MAX_SCAN,
-                            )
-                            break
+                    links = 0
+                    for entry in listing:
                         if not entry.name.startswith(".") or not entry.is_symlink():
                             continue
+                        links += 1
+                        if links > _MAX_LINKS:
+                            raise OSError(errno.E2BIG, "too many hidden links")
                         try:
                             resolved = ResolvedPath.resolve(entry.path)
                         except PathError:
@@ -538,9 +552,13 @@ class DenyRules:
                         forms.append(
                             DenyForm(resolved.folded, resolved.chain_set, resolved.identity)
                         )
-            except OSError:
-                continue
-        return tuple(forms)
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # no home there: nothing to link out of
+            except OSError as error:
+                _LOG.warning("home %s could not be checked for hidden links: %s", home, error)
+                for form in _forms_of("home", home):
+                    unchecked.append(form.folded)
+        return tuple(forms), tuple(unchecked)
 
     def _linked(
         self,
@@ -549,8 +567,13 @@ class DenyRules:
         identity: FsIdentity | None,
     ) -> DenyMatch | None:
         """The path is, or is inside, the target of a hidden link of a home (it is not an
-        ancestor: the target of `~/.config` may be `~/dotfiles/config`, whose parent is fine)."""
-        for form in self._link_forms():
+        ancestor: the target of `~/.config` may be `~/dotfiles/config`, whose parent is fine),
+        or is inside a home whose links could not be checked."""
+        forms, unchecked = self._link_forms()
+        for scope in unchecked:
+            if folded[: len(scope)] == scope:
+                return DenyMatch(entry=UNCHECKED_HOME, relation=DenyRelation.INSIDE)
+        for form in forms:
             relation = _relation(form, folded, chain, identity)
             if relation in (DenyRelation.EQUAL, DenyRelation.INSIDE):
                 return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)

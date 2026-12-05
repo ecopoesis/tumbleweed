@@ -201,7 +201,8 @@ let
   # for its child, which waits for the compositor, and nothing ends. So the launcher ends the
   # session's processes first (parents before children, so that the session script does not start
   # a terminal), then Cage. It does the same if it is told to (TERM, HUP), and when it sees Cage
-  # waiting for its child (`do_wait`), which Cage does only once it has been asked to stop.
+  # waiting for its child (`do_wait`, three samples in a row), which Cage does only once it has
+  # been asked to stop.
   kioskLauncher = pkgs.writeShellScript "tumbleweed-kiosk" ''
     # Cage needs a renderer; a VM without a GPU has only the software one.
     export WLR_RENDERER_ALLOW_SOFTWARE=1
@@ -226,17 +227,36 @@ let
       exit 0
     }
     trap end_session TERM HUP
+    # What a process started at (field 22 of /proc/PID/stat, after the command name): a pid is the
+    # same process only if this is too, so a pid reused after Cage crashed is never signalled.
+    started() { ${pkgs.gnused}/bin/sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | ${pkgs.coreutils}/bin/cut -d' ' -f20; }
     known=""
+    waiting=0
     while kill -0 "$cage" 2>/dev/null; do
-      known="$(descendants "$cage")"
-      if [ "$(cat "/proc/$cage/wchan" 2>/dev/null)" = do_wait ]; then
+      known=""
+      for child in $(descendants "$cage"); do
+        known="$known $child:$(started "$child")"
+      done
+      # Cage in `do_wait` on three samples in a row (about three seconds) has been asked to stop
+      # and waits for its child for good; a single sample may be Cage reaping a helper (Xwayland)
+      # while it runs well, and must not end a healthy session.
+      if [ "$(${pkgs.coreutils}/bin/cat "/proc/$cage/wchan" 2>/dev/null)" = do_wait ]; then
+        waiting=$((waiting + 1))
+      else
+        waiting=0
+      fi
+      if [ "$waiting" -ge 3 ]; then
         end_session
       fi
       sleep 1 &
       wait $! || true
     done
     # Cage is gone (a crash): what it started is not left behind in the session.
-    kill -TERM $known 2>/dev/null || true
+    for each in $known; do
+      if [ "$(started "''${each%%:*}")" = "''${each#*:}" ]; then
+        kill -TERM "''${each%%:*}" 2>/dev/null || true
+      fi
+    done
     wait "$cage" || true
   '';
   sessionDesktop =
