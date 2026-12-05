@@ -411,6 +411,13 @@ pkgs.testers.runNixOSTest {
         machine.fail("pgrep -u ${user} -f 'bin/cage|tumbleweed-shell|foot'")
         machine.screenshot("after-cage-term")
 
+    with subtest("a SIGTERM to Cage with a hung (stopped) shell ends the session and leaves no orphan"):
+        t.assertEqual(greeter_login(), "tumbleweed")
+        machine.succeed("pkill -STOP -u ${user} -f tumbleweed-shell")
+        machine.succeed("pkill -TERM cage")
+        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)
+        machine.wait_until_fails("pgrep -u ${user} -f 'tumbleweed-shell|bin/cage|foot'", timeout=20)
+
     with subtest("VT2 has a login that takes the chosen password and refuses another"):
         # The console's old text stays on the screen, so a prompt is waited for with time, not by
         # reading the screen again: type, wait, type.

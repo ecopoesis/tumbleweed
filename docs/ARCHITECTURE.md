@@ -1208,9 +1208,13 @@ that prompts is a net producer's tool feeding a task that read files.
   bus, a terminal, a compositor or `PATH` runs at the next login lives there, and a list of
   names cannot keep up (`~/bin`, which Debian's `~/.profile` puts on `PATH`, is a named entry).
   A hidden entry that is a **symbolic link counts as its target** (dotfile managers link
-  `~/.config` out of the hidden namespace): at every check the rules list the home once (capped)
-  and refuse a request that is or is inside a target, so a link made after the broker started is
-  caught; the target's parent stays grantable. The cost: a tool cannot be given
+  `~/.config` out of the hidden namespace, and stow links `~/.config/nvim` inside it): at every
+  check the rules read the names of the home, of each real hidden directory (not `~/.cache`) and
+  of `~/.local/{share,state,bin}`, resolve the links, and refuse a request that is or is inside
+  a target (a dangling link refuses the text of its target), so a link made after the broker
+  started is caught; the target's parent stays grantable. A home over the caps (100,000 names,
+  512 links) or unreadable refuses every request inside it. A link deeper than that is not
+  followed (#180). The cost: a tool cannot be given
   `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.
 - **Path handling.** At decision time the broker canonicalises the path once (absolute,
   `..` and symlinks resolved), checks it against the deny rules, and stores the canonical

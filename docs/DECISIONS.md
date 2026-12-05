@@ -2792,14 +2792,20 @@ read or write, may be or be inside any hidden entry directly in a home (`~/.<any
 of the named entries (which stay, for their labels and because the XDG variables can move
 `.config`, `.local/share` and `.local/state` out of `~/.`, where the class does not reach but the
 derived entries do). **A hidden entry that is a symbolic link counts as its target**
-(dotfile managers link `~/.config`, `~/.local/bin`, `~/.gitconfig` out of the hidden namespace):
-at every check the rules list each home once (capped at 4096 entries), resolve each hidden link, and
+(dotfile managers link `~/.config`, `~/.local/bin`, `~/.gitconfig` out of the hidden namespace;
+stow links `~/.config/nvim` *inside* a real `~/.config`): at every check the rules read the names
+in the home, in each real hidden directory (not `~/.cache`), in `~/.local/share`,
+`~/.local/state` and `~/.local/bin`, and in a relocated XDG home, resolve the links found, and
 refuse a request that is or is inside a target, by identity and by text, so a link made after the
-broker started is caught; a stored grant is compared by the targets' text. The target's parent
-(`~/dotfiles`) stays grantable. Every name of the home is read (a few milliseconds for tens of
-thousands); only the number of links resolved is capped (64), and a home with more, or that cannot
-be listed, **refuses every request inside it** (fail closed, `UNCHECKED_HOME`). The one file-system read of the otherwise pure decision is that
-listing. `~` itself was already refused as the ancestor of those entries. Ordinary
+broker started is caught; a stored grant is compared by the targets' text; a **dangling** link
+refuses the text of its target (made absolute against the link, normalised, its existing prefix
+resolved), which a grant could otherwise create. The target's parent (`~/dotfiles`) stays
+grantable. Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
+under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
+names and 512 links** per home and check; a home over a cap or that cannot be read **refuses
+every request inside it** (fail closed, `UNCHECKED_HOME`). **Not covered:** a link deeper than
+that (`~/.config/a/b -> elsewhere`): #180. The one file-system read of the otherwise pure
+decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary
 places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
 tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace
 (D7), and a user who wants a dotfile changed does it in the terminal. Tests: every probe path of
@@ -2820,7 +2826,10 @@ waits for the compositor: nothing ends and the screen is black (found in review,
 VM). Cage is therefore not `exec`'d by the session command: the launcher runs it as a child, and
 on TERM or HUP, or when it sees Cage waiting for its child on three samples a second apart (`/proc/<pid>/wchan` is
 `do_wait`, which Cage reaches for good only after being asked to stop; one sample may be a reaped
-helper), it ends the session's processes (parents first, so
+helper; the launcher logs a warning once if the kernel gives no symbolic `wchan`, and the
+recovery is then `loginctl terminate-user`), it ends the session's processes (parents first, then `SIGKILL` after a 5 s grace for what is
+still alive, so a hung shell is not left in the old session; a pid is signalled only if its start
+time is the one recorded, so a reused pid is never hit; parents first, so
 that the session script does not start `foot` against a compositor that is going away; it also
 skips `foot` after status 143 or 129) and then Cage. The VM test SIGTERMs Cage and expects the
 greeter within 30 s. The last resort remains `loginctl terminate-user <user>` (README). The

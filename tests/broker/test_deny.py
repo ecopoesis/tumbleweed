@@ -1198,8 +1198,8 @@ class TestAHomeThatCannotBeChecked:
 
         assert relation_of(world, target / "nvim") == ("hidden entries of the home", INSIDE)
 
-    def test_more_hidden_links_than_are_resolved_refuse_the_whole_home(self, world: World) -> None:
-        for number in range(70):
+    def test_more_links_than_are_resolved_refuse_the_whole_home(self, world: World) -> None:
+        for number in range(600):
             (world.home / f".link{number}").symlink_to(world.home / "Documents")
 
         assert relation_of(world, world.home / "Photos") == (self.UNCHECKED, INSIDE)
@@ -1230,3 +1230,83 @@ class TestAHomeThatCannotBeChecked:
         rules = DenyRules.build(context)
 
         assert rules.check(resolve(tmp_path.resolve() / "elsewhere")) is None
+
+
+class TestNestedAndDanglingLinks:
+    """Stow's default layout links *inside* real hidden directories; a link may name a target
+    that does not exist yet (S27 round 4)."""
+
+    HIDDEN = "hidden entries of the home"
+
+    def test_a_link_inside_a_real_hidden_directory_is_followed_by_its_target(
+        self, world: World
+    ) -> None:
+        local = world.home / ".local"
+        local.mkdir(exist_ok=True)
+        target = world.home / "dotfiles" / "local" / "bin"
+        target.mkdir(parents=True)
+        (local / "bin").symlink_to(target)
+
+        assert relation_of(world, target / "tool") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, local / "bin" / "tool") is not None  # by the hidden name
+        assert relation_of(world, world.home / "dotfiles" / "unrelated") is None
+
+    def test_a_config_child_link_is_followed(self, world: World) -> None:
+        nvim = world.home / "dotfiles" / "nvim"
+        nvim.mkdir(parents=True)
+        (world.home / ".config" / "nvim").symlink_to(nvim)
+
+        assert relation_of(world, nvim / "init.lua") == (self.HIDDEN, INSIDE)
+
+    @pytest.mark.parametrize("parent", [".local/share", ".local/state"])
+    def test_a_link_in_the_xdg_data_and_state_directories_is_followed(
+        self, world: World, parent: str
+    ) -> None:
+        target = world.home / "dotfiles" / "x"
+        target.mkdir(parents=True)
+        (world.home / parent).mkdir(parents=True, exist_ok=True)
+        (world.home / parent / "app").symlink_to(target)
+
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_link_three_deep_is_not_followed_yet(self, world: World) -> None:
+        """Documented limit (D33 (11)): this asserts today's behaviour, so a change is noticed."""
+        target = world.home / "dotfiles" / "deep"
+        target.mkdir(parents=True)
+        (world.home / ".config" / "a").mkdir(exist_ok=True)
+        (world.home / ".config" / "a" / "b").symlink_to(target)
+
+        assert relation_of(world, target / "f") is None
+
+    def test_the_cache_is_not_listed(self, world: World) -> None:
+        target = world.home / "dotfiles" / "c"
+        target.mkdir(parents=True)
+        (world.home / ".cache").mkdir(exist_ok=True)
+        (world.home / ".cache" / "app").symlink_to(target)
+
+        assert relation_of(world, target / "f") is None
+
+    def test_too_many_names_in_a_hidden_directory_refuse_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 50)
+        for number in range(60):
+            (world.home / ".config" / f"app{number}").mkdir()
+
+        assert relation_of(world, world.home / "Documents") == (
+            "home whose links are unchecked",
+            INSIDE,
+        )
+
+    def test_a_dangling_link_refuses_its_target_before_it_exists(self, world: World) -> None:
+        (world.home / ".config" / "later").symlink_to(world.home / "dotfiles" / "later")
+        (world.home / ".gitconfig-x").symlink_to("dotfiles/gx")  # relative to the home
+
+        assert relation_of(world, world.home / "dotfiles" / "later") == (self.HIDDEN, EQUAL)
+        assert relation_of(world, world.home / "dotfiles" / "later" / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, world.home / "dotfiles" / "gx") == (self.HIDDEN, EQUAL)
+        assert relation_of(world, world.home / "dotfiles" / "other") is None
+        stored = StoredPath(
+            path=str(world.home / "dotfiles" / "later" / "f"), identity=FsIdentity(fsid=1, ino=2)
+        )
+        assert world.rules.check_text(stored) is not None

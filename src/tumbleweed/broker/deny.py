@@ -28,11 +28,14 @@ and so is one on `~/.aws` after the symlink is replaced by a directory. On macOS
 held under `/System/Volumes/Data`, where the data volume is mounted and from where `/Users` and
 `/private` are the same directories (firmlinks, which are not symlinks).
 
-Cost. `check` and `check_text` are not pure: each lists every home once (`os.scandir`, names
-only; a hidden entry is `stat`ed only if it is a link) to follow the hidden links of the home to
-their targets (`HIDDEN_HOME_ENTRIES`, D33 (11)). That is one `readdir` per home per check: a few
-milliseconds for a home of tens of thousands of entries, and nothing when no link is there. A home
-that cannot be listed, or has more than `_MAX_LINKS` hidden links, refuses every request inside it.
+Cost. `check` and `check_text` are not pure: each reads the names in a few directories of every
+home to follow the links that lead out of the hidden namespace to their targets (`DenyRules.
+_link_forms`, D33 (11)): the home, the direct children of each real hidden directory (not
+`~/.cache`) and of `~/.local/share`, `~/.local/state` and `~/.local/bin`. Names only (`os.scandir`,
+no `stat` per entry); a few milliseconds for a heavy home (Steam, flatpak and browsers under
+`~/.local/share`), and the caps are 100,000 names and 512 links per home and check. A home that
+cannot be read, or is over a cap, refuses every request inside it. A link deeper than the direct
+children of a hidden directory (`~/.config/a/b -> elsewhere`) is not followed.
 
 Limits.
 
@@ -57,6 +60,7 @@ import pwd
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Annotated, Final, Self, final
 
 from pydantic import Field
@@ -275,7 +279,8 @@ session-, bus-, terminal-, compositor- and `PATH`-configuration a user has lives
 list of names cannot keep up with it (S27, D33 (11)); `~` itself is refused as an ancestor."""
 UNCHECKED_HOME: Final = "home whose links are unchecked"
 """The label of the refusal of every request inside a home that could not be checked for hidden
-links (it could not be listed, or has more of them than `_MAX_LINKS`): fail closed."""
+links (it could not be listed, or has more names or links than `_MAX_ENTRIES`/`_MAX_LINKS`):
+fail closed."""
 _XDG: Final = (
     ("XDG_CONFIG_HOME", ".config"),
     ("XDG_DATA_HOME", ".local/share"),
@@ -284,7 +289,8 @@ _XDG: Final = (
 )
 _DATA_VOLUME: Final = ("system", "volumes", "data")  # folded, as the forms hold them
 _MAX_HOMES: Final = 4
-_MAX_LINKS: Final = 64  # hidden links of a home resolved per check; more: the home is unchecked
+_MAX_ENTRIES: Final = 100_000  # names read per home and check, over every directory scanned
+_MAX_LINKS: Final = 512  # links resolved per home and check; past either cap the home is unchecked
 _MAX_EXTRA: Final = 64
 _LABEL_PATTERN: Final = r"[ -~]{1,64}"  # printable ASCII: a label goes into logs and prompts
 
@@ -502,6 +508,79 @@ def _forms_of(label: str, literal: str) -> tuple[DenyForm, ...]:
     return tuple(dict.fromkeys(forms))
 
 
+class _Budget:
+    """What one check of one home may read: names and links (`_MAX_ENTRIES`, `_MAX_LINKS`)."""
+
+    __slots__ = ("entries", "links")
+
+    def __init__(self) -> None:
+        self.entries = 0
+        self.links = 0
+
+
+def _link_form(path: str) -> DenyForm | None:
+    """The form of what the link at `path` points to: resolved (text and identities) if it
+    exists, else by the text of its target (made absolute against the link's directory,
+    normalised, its existing prefix resolved), which a grant could create later."""
+    try:
+        resolved = ResolvedPath.resolve(path)
+    except PathError:
+        pass
+    else:
+        return DenyForm(resolved.folded, resolved.chain_set, resolved.identity)
+    try:
+        target = posixpath.normpath(
+            posixpath.join(posixpath.dirname(path), str(Path(path).readlink()))
+        )
+        return DenyForm(tuple(fold_name(name) for name in components_of(os.path.realpath(target))))
+    except (OSError, InvalidValueError):
+        return None
+
+
+def _scan_directory(
+    directory: str, *, hidden_only: bool, forms: list[DenyForm], budget: _Budget
+) -> list[str]:
+    """Collect the forms of the links directly in `directory` (only the hidden names if
+    `hidden_only`); the real directories found are returned. A directory that is not there is
+    empty; any other failure, and the budget, raise `OSError`."""
+    directories: list[str] = []
+    try:
+        with os.scandir(directory) as listing:
+            for entry in listing:
+                budget.entries += 1
+                if budget.entries > _MAX_ENTRIES:
+                    raise OSError(errno.E2BIG, "too many names")
+                if hidden_only and not entry.name.startswith("."):
+                    continue
+                if entry.is_symlink():
+                    budget.links += 1
+                    if budget.links > _MAX_LINKS:
+                        raise OSError(errno.E2BIG, "too many links")
+                    form = _link_form(entry.path)
+                    if form is not None:
+                        forms.append(form)
+                elif entry.is_dir(follow_symlinks=False):
+                    directories.append(entry.path)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return directories
+
+
+def _scan_home(home: str, xdg_roots: Sequence[str], forms: list[DenyForm], budget: _Budget) -> None:
+    """The scan `DenyRules._link_forms` describes."""
+    for hidden in _scan_directory(home, hidden_only=True, forms=forms, budget=budget):
+        name = posixpath.basename(hidden)
+        if name == ".cache":
+            continue
+        children = _scan_directory(hidden, hidden_only=False, forms=forms, budget=budget)
+        if name == ".local":
+            for child in children:
+                if posixpath.basename(child) in ("share", "state", "bin"):
+                    _scan_directory(child, hidden_only=False, forms=forms, budget=budget)
+    for root in xdg_roots:
+        _scan_directory(root, hidden_only=False, forms=forms, budget=budget)
+
+
 @final
 class DenyRules:
     """The deny list for one user at one moment. Build with `DenyRules.build`; immutable.
@@ -509,51 +588,43 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_home_paths", "_homes")
+    __slots__ = ("_entries", "_home_paths", "_homes", "_xdg_roots")
 
     def __init__(
         self,
         entries: Sequence[DenyEntry],
         homes: Sequence[tuple[str, ...]] = (),
         home_paths: Sequence[str] = (),
+        xdg_roots: Sequence[str] = (),
     ) -> None:
         self._entries = tuple(entries)
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
+        self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
 
     def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[str, ...], ...]]:
-        """The resolved forms of the hidden entries of each home that are symbolic links, and
-        the homes that could not be checked (as folded components, written and resolved).
+        """The forms of the targets of the links that point out of the hidden namespace, and the
+        homes that could not be checked (as folded components, written and resolved).
 
-        Listed at every check, not at build time, so that a link made after the broker started
-        is caught (dotfile managers link `~/.config` and `~/.local/bin` out of the hidden
-        namespace). **Every name of a home is read** (one `readdir`; a few milliseconds for tens
-        of thousands of entries, no `stat` per entry), and only the number of links resolved is
-        capped (`_MAX_LINKS`, a resolution is a path walk). A home with more hidden links than
-        that, or that cannot be listed (anything but "it is not there"), is **unchecked: every
-        request inside it is refused** (`UNCHECKED_HOME`), never waved through. A dangling link
-        is skipped: it names nothing."""
+        Looked at **at every check**, not at build time, so that a link made after the broker
+        started is caught. The places looked at: the hidden entries of a home that are links
+        (`~/.config -> ~/dotfiles/config`), and the **direct children** of each real hidden
+        directory (`~/.local/bin -> ~/dotfiles/local/bin`, `~/.config/nvim -> ~/dotfiles/nvim`,
+        stow's default layout), of `~/.local/share`, `~/.local/state` and `~/.local/bin`, and of
+        a relocated XDG home; `~/.cache` is skipped. **Not covered:** a link deeper than that
+        (`~/.config/a/b -> elsewhere`): follow-up, D33 (11). Every name in those directories is
+        read (names only, no `stat` per entry) and only links are resolved, so the cost is one
+        `readdir` of each: a few milliseconds for a heavy home. A dangling link names a target
+        that does not exist yet: it is refused by the text of its target, which a grant could
+        otherwise create. More than `_MAX_ENTRIES` names or `_MAX_LINKS` links in a home, or a
+        directory that cannot be read (anything but "it is not there"), makes the home
+        **unchecked: every request inside it is refused** (`UNCHECKED_HOME`)."""
         forms: list[DenyForm] = []
         unchecked: list[tuple[str, ...]] = []
         for home in self._home_paths:
+            budget = _Budget()
             try:
-                with os.scandir(home) as listing:
-                    links = 0
-                    for entry in listing:
-                        if not entry.name.startswith(".") or not entry.is_symlink():
-                            continue
-                        links += 1
-                        if links > _MAX_LINKS:
-                            raise OSError(errno.E2BIG, "too many hidden links")
-                        try:
-                            resolved = ResolvedPath.resolve(entry.path)
-                        except PathError:
-                            continue
-                        forms.append(
-                            DenyForm(resolved.folded, resolved.chain_set, resolved.identity)
-                        )
-            except (FileNotFoundError, NotADirectoryError):
-                continue  # no home there: nothing to link out of
+                _scan_home(home, self._xdg_roots, forms, budget)
             except OSError as error:
                 _LOG.warning("home %s could not be checked for hidden links: %s", home, error)
                 for form in _forms_of("home", home):
@@ -609,7 +680,12 @@ class DenyRules:
             for form in _forms_of("home", home):
                 if form.folded not in homes:
                     homes.append(form.folded)
-        return cls(entries, homes, context.homes)
+        roots = [
+            root
+            for root in (context.config_home, context.data_home, context.state_home)
+            if not any(_under_hidden(home, root) for home in context.homes)
+        ]
+        return cls(entries, homes, context.homes, roots)
 
     @property
     def labels(self) -> tuple[str, ...]:

@@ -215,28 +215,75 @@ let
         descendants "$child"
       done
     }
+    # What a process started at (field 22 of /proc/PID/stat, after the command name): a pid is the
+    # same process only if this is too, so a pid reused after Cage crashed is never signalled.
+    started() { ${pkgs.gnused}/bin/sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | ${pkgs.coreutils}/bin/cut -d' ' -f20; }
+    # "pid:start" of each descendant of Cage now.
+    listing() {
+      local child
+      for child in $(descendants "$cage"); do
+        echo "$child:$(started "$child")"
+      done
+    }
+    # Signal the listed processes that are still the same ones.
+    signal_listed() {
+      local each
+      for each in $2; do
+        if [ "$(started "''${each%%:*}")" = "''${each#*:}" ]; then
+          kill "-$1" "''${each%%:*}" 2>/dev/null || true
+        fi
+      done
+    }
+    alive_listed() {
+      local each
+      for each in $1; do
+        if [ "$(started "''${each%%:*}")" = "''${each#*:}" ]; then echo "$each"; fi
+      done
+    }
+    # TERM, a grace period, then KILL for what is left (a stopped shell ignores TERM).
+    end_listed() {
+      signal_listed TERM "$1"
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -z "$(alive_listed "$1")" ] && break
+        sleep 0.5
+      done
+      signal_listed KILL "$1"
+    }
     end_session() {
       trap "" TERM HUP
-      kill -TERM $(descendants "$cage") 2>/dev/null || true
+      listed="$(listing)"
+      # parents first (the order of `descendants`): the session script must not start a terminal
+      signal_listed TERM "$listed"
       kill -TERM "$cage" 2>/dev/null || true
       for _ in 1 2 3 4 5 6 7 8 9 10; do
         kill -0 "$cage" 2>/dev/null || break
         sleep 0.5
       done
       kill -KILL "$cage" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -z "$(alive_listed "$listed")" ] && break
+        sleep 0.5
+      done
+      signal_listed KILL "$listed"
       exit 0
     }
     trap end_session TERM HUP
-    # What a process started at (field 22 of /proc/PID/stat, after the command name): a pid is the
-    # same process only if this is too, so a pid reused after Cage crashed is never signalled.
-    started() { ${pkgs.gnused}/bin/sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | ${pkgs.coreutils}/bin/cut -d' ' -f20; }
+    # The `pkill cage` path below reads /proc/PID/wchan, which is a symbol name only on a kernel
+    # with kallsyms: look at a sleeping process once, and say so if the path is lost.
+    ${pkgs.coreutils}/bin/sleep 3 &
+    probe=$!
+    ${pkgs.coreutils}/bin/sleep 0.3
+    case "$(${pkgs.coreutils}/bin/cat "/proc/$probe/wchan" 2>/dev/null)" in
+      "" | 0 | "?")
+        ${pkgs.util-linux}/bin/logger -t tumbleweed-kiosk -p user.warning \
+          "this kernel gives no wchan: 'pkill cage' will not end a hung session; use 'loginctl terminate-user ${cfg.user}'"
+        ;;
+    esac
+    kill "$probe" 2>/dev/null || true
     known=""
     waiting=0
     while kill -0 "$cage" 2>/dev/null; do
-      known=""
-      for child in $(descendants "$cage"); do
-        known="$known $child:$(started "$child")"
-      done
+      known="$(listing)"
       # Cage in `do_wait` on three samples in a row (about three seconds) has been asked to stop
       # and waits for its child for good; a single sample may be Cage reaping a helper (Xwayland)
       # while it runs well, and must not end a healthy session.
@@ -252,11 +299,7 @@ let
       wait $! || true
     done
     # Cage is gone (a crash): what it started is not left behind in the session.
-    for each in $known; do
-      if [ "$(started "''${each%%:*}")" = "''${each#*:}" ]; then
-        kill -TERM "''${each%%:*}" 2>/dev/null || true
-      fi
-    done
+    end_listed "$known"
     wait "$cage" || true
   '';
   sessionDesktop =
