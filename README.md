@@ -641,8 +641,9 @@ default (closed).
 
 **Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
 entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to, nor to
-a folder that contains such a target: if `~/.local/share/Steam` is a link to `~/Games/Steam`, then
-`~/Games` cannot be granted either (grant `~/Games/Other` instead). The prompt is not even shown;
+a folder that contains such a target: if `~/.local/bin/tool` is a link to
+`~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because a grant
+of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even shown;
 the reason is in the broker's journal (`journalctl --user -u tumbleweed-broker`) and its audit log
 (`~/.local/share/tumbleweed/broker/audit.jsonl`, the entry's `reason`).
 

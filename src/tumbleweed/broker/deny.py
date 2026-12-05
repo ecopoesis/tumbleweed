@@ -520,9 +520,11 @@ class _Budget:
 
 
 def _link_form(path: str) -> DenyForm | None:
-    """The form of what the link at `path` points to: resolved (text and identities) if it
-    exists, else by the text of its target (made absolute against the link's directory,
-    normalised, its existing prefix resolved), which a grant could create later."""
+    """The form of what the link at `path` points to. `ResolvedPath.resolve` follows it, also
+    when the target does not exist yet (text of the target, no identity: a grant could create
+    it later). Only where that refuses (a link loop, too many links, an invalid name) is the
+    link read and its target made absolute against the link's directory and normalised, its
+    existing prefix resolved; if that fails too there is no form."""
     try:
         resolved = ResolvedPath.resolve(path)
     except PathError:
@@ -582,6 +584,14 @@ def _scan_directory(
     return directories
 
 
+def _not_the_users(directory: str) -> bool:
+    """The directory is neither owned by this user nor writable by them."""
+    try:
+        return os.lstat(directory).st_uid != os.getuid() and not os.access(directory, os.W_OK)
+    except OSError:
+        return False
+
+
 def _scan_sub(directory: str, *, forms: list[DenyForm], budget: _Budget) -> list[str]:
     """Scan a real hidden sub-directory of a home, skipping the two cases in which there is
     nothing to refuse, and failing closed (`_Unchecked`) in every other.
@@ -593,13 +603,19 @@ def _scan_sub(directory: str, *, forms: list[DenyForm], budget: _Budget) -> list
       the mount, not a link (it came from the listing as a directory, `follow_symlinks=False`),
       so nothing in it leads out of it that a user process could follow either.
 
-    A directory with `x` but not `r` is not skipped: a link inside can be followed by name, and
-    cannot be listed. The home itself never takes this path."""
+    - **A directory the user neither owns nor can write** (root's `0750` or `--x` directory,
+      a future `~/.snapshots`): no link of the user's can be in it, since making one needs
+      write permission, and a link of someone else's is not the user's to follow out.
+
+    A directory the user owns, or can write, with `x` but not `r` is not skipped: a link inside
+    can be followed by name, and cannot be listed. The home itself never takes this path."""
     try:
         return _scan_directory(directory, hidden_only=False, forms=forms, budget=budget)
     except _Unchecked as failure:
         cause = failure.cause
-        denied = isinstance(cause, PermissionError) and not os.access(directory, os.X_OK)
+        denied = isinstance(cause, PermissionError) and (
+            not os.access(directory, os.X_OK) or _not_the_users(directory)
+        )
         if not (denied or cause.errno in _FUSE_ERRORS):
             raise
         if directory not in _SKIPPED and len(_SKIPPED) < 1024:
@@ -681,7 +697,7 @@ class DenyRules:
         directory (`~/.local/bin -> ~/dotfiles/local/bin`, `~/.config/nvim -> ~/dotfiles/nvim`,
         stow's default layout), of `~/.local/share`, `~/.local/state` and `~/.local/bin`, and of
         a relocated XDG home; `~/.cache` is skipped. **Not covered:** a link deeper than that
-        (`~/.config/a/b -> elsewhere`): follow-up, D33 (11). Every name in those directories is
+        (`~/.config/a/b -> elsewhere`): #180, D33 (11). Every name in those directories is
         read (names only, no `stat` per entry) and only links are resolved, so the cost is one
         `readdir` of each: a few milliseconds for a heavy home. A dangling link names a target
         that does not exist yet: it is refused by the text of its target, which a grant could

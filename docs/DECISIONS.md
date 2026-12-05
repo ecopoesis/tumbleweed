@@ -2801,7 +2801,9 @@ broker started is caught; a stored grant is compared by the targets' text; a **d
 refuses the text of its target (made absolute against the link, normalised, its existing prefix
 resolved), which a grant could otherwise create. **The target's ancestors are refused too**, as for a named entry (the review: a write grant on
 `~/dotfiles` reached `~/.gitconfig -> ~/dotfiles/a.txt`, a grant being a tree): the cost is the same
-as for `~`, a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
+as for `~`: any directory that holds the target of a scanned link is blocked along with its
+ancestors (`~/.local/bin/tool -> ~/code/tool/bin/tool` blocks `~/code/tool/bin`, `~/code/tool`
+and `~/code`), so a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
 Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
 under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
 names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
@@ -2810,7 +2812,9 @@ home over a cap or that cannot be read **refuses every request inside it** (fail
 skipped, not refused, because nothing can follow a link there:** a hidden sub-directory the user
 cannot search (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`) and one
 that is a broken FUSE mount (`ENOTCONN`, `EIO`, ...; a real directory, not a link); each is logged
-once naming the directory. A sub-directory with `x` but not `r`, an unreadable home and any other
+once naming the directory. A sub-directory that fails with `EACCES` and is neither the user's nor writable by them (root's
+`0750` or `--x`) is skipped as well: no link of the user's can be in it. A sub-directory the user
+owns or can write with `x` but not `r`, an unreadable home and any other
 error fail closed, and the refusal's reason names the directory (`home unchecked: cannot read
 .searchonly`; the user sees "inside a protected location", the audit log and the journal the rest). The user sees the ordinary "the path is inside a protected location"; the
 reason is in the audit log (the entry `home unchecked: ...`) and the broker's journal
@@ -2844,7 +2848,9 @@ still alive, so a hung shell is not left in the old session; a pid is signalled 
 time is the one recorded, so a reused pid is never hit; parents first, so
 that the session script does not start `foot` against a compositor that is going away; it also
 skips `foot` after status 143 or 129) and then Cage. The VM test SIGTERMs Cage and expects the
-greeter within 30 s. The last resort remains `loginctl terminate-user <user>` (README). The
+greeter within 30 s. (The launcher's own TERM/HUP trap is defence in depth for the parents-first
+order: the launcher leads the console's foreground process group, so its death hangs Cage up
+anyway, and the subtest that TERMs the launcher alone proves the outcome, not the trap.) The last resort remains `loginctl terminate-user <user>` (README). The
 greeter's `--cmd` is the kiosk (no `--remember-session`): Enter at the password starts the
 kiosk, never the session chosen last.
 

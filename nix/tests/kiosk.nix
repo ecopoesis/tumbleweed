@@ -414,6 +414,8 @@ pkgs.testers.runNixOSTest {
         machine.screenshot("after-cage-term")
 
     with subtest("a SIGTERM to the launcher alone ends the session too"):
+        # This proves the outcome, not the launcher's trap: the launcher leads the console's
+        # foreground process group, so its death hangs Cage up whether or not the trap runs.
         t.assertEqual(greeter_login(), "tumbleweed")
         machine.succeed("pkill -TERM -u ${user} -f '^/nix/store/[^ ]*/bin/bash -l /nix/store/[^ ]*-tumbleweed-kiosk$'")
         machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)

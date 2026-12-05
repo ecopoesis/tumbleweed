@@ -1071,7 +1071,7 @@ class TestHiddenLinksOfTheHome:
         assert relation_of(world, world.home / "Documents") is None
         assert relation_of(world, world.home / "dotfiles" / "unrelated") is None
 
-    def test_a_dangling_link_is_skipped(self, world: World) -> None:
+    def test_a_dangling_link_to_a_missing_name_refuses_only_that_name(self, world: World) -> None:
         (world.home / ".dangling").symlink_to(world.home / "nowhere")
 
         assert relation_of(world, world.home / "Documents") is None
@@ -1485,3 +1485,97 @@ class TestALinkInTheLocalBinDirectory:
         assert relation_of(world, target) is not None
         assert relation_of(world, target.parent) is not None  # its parent contains it
         assert relation_of(world, world.home / "Documents") is None
+
+
+class TestSurvivingMutants:
+    """One small test for each behaviour a mutation run showed unpinned (S27 round 5)."""
+
+    def test_a_directory_the_user_does_not_own_and_cannot_write_is_skipped(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (world.home / ".theirs").mkdir()
+        real = os.scandir
+
+        def denied(path: str) -> object:
+            if str(path).endswith(".theirs"):
+                raise PermissionError(13, "denied")
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", denied)
+        monkeypatch.setattr("tumbleweed.broker.deny._not_the_users", lambda directory: True)
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_a_directory_the_user_owns_and_cannot_list_is_not_skipped(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (world.home / ".mine").mkdir()
+        real = os.scandir
+
+        def denied(path: str) -> object:
+            if str(path).endswith(".mine"):
+                raise PermissionError(13, "denied")
+            return real(path)
+
+        monkeypatch.setattr(os, "scandir", denied)  # searchable, owned: `_not_the_users` is False
+
+        found = relation_of(world, world.home / "Documents")
+        assert found == ("home unchecked: cannot read .mine", INSIDE)
+
+    def test_a_link_inside_a_relocated_xdg_home_is_followed(self, world: World) -> None:
+        moved = world.home / "cfg"
+        (moved / "nvim").mkdir(parents=True)
+        target = world.home / "dotfiles" / "nvim"
+        target.mkdir(parents=True)
+        (moved / "nvim").rmdir()
+        (moved / "nvim").symlink_to(target)
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=str(moved),
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        rules = DenyRules.build(context)
+
+        assert rules.check(resolve(target / "init.lua")) is not None
+
+    def test_a_home_reached_through_a_link_is_refused_by_either_name_when_unchecked(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        alias = world.base / "alias"
+        alias.symlink_to(world.home)
+        context = DenyContext(
+            homes=(str(alias),),
+            config_home=str(alias / ".config"),
+            data_home=str(alias / ".local" / "share"),
+            state_home=str(alias / ".local" / "state"),
+            cache_home=str(alias / ".cache"),
+            runtime_dir=world.context.runtime_dir,
+        )
+        rules = DenyRules.build(context)
+
+        def denied(path: object) -> object:
+            raise PermissionError(13, "denied")
+
+        monkeypatch.setattr(os, "scandir", denied)
+
+        for text in (alias / "Documents", world.home / "Documents"):
+            stored = StoredPath(path=str(text), identity=FsIdentity(fsid=1, ino=2))
+            match = rules.check_text(stored)
+            assert match is not None, text
+            assert match.entry.startswith("home unchecked")
+
+    def test_the_listed_copy_keeps_its_listing_and_a_fresh_one_sees_new_links(
+        self, world: World
+    ) -> None:
+        target = world.home / "dotfiles" / "late"
+        target.mkdir(parents=True)
+        listed = world.rules.listed()
+        (world.home / ".late").symlink_to(target)
+
+        assert listed.listed() is listed  # already listed: the same object, the same listing
+        assert listed.check(resolve(target / "f")) is None  # made after: not in this listing
+        assert world.rules.check(resolve(target / "f")) is not None  # a fresh check sees it
+        assert world.rules.listed().check(resolve(target / "f")) is not None
