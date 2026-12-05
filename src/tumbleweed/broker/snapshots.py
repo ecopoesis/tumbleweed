@@ -37,11 +37,12 @@ import ctypes
 import functools
 import logging
 import os
+import shutil
 import stat
 import struct
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
@@ -398,7 +399,11 @@ class BtrfsCli:
     (`/proc/self/fd/N`), so that no path is looked up twice."""
 
     def __init__(self, program: str) -> None:
-        self._program = program
+        # The tool runs with a `PATH` of its own (below), which a Nix system's tools are not on, so
+        # the child is given an absolute path (S27, D33 (4)): the wrapper's anchor on Nix, else a
+        # lookup (the system's directories, then the absolute entries of `PATH`; a relative entry
+        # is never searched) accepted only if every part of the resolved way is root's alone.
+        self._program = _absolute_program(program)
 
     def is_btrfs(self, fd: int) -> bool:
         if not Path("/proc/self/fd").is_dir():
@@ -464,7 +469,73 @@ class BtrfsCli:
         return os.fstat(fd).st_ino
 
     def delete(self, directory: int, name: str) -> None:
-        self._run(["subvolume", "delete", f"/proc/self/fd/{directory}/{name}"], (directory,))
+        # A read-only subvolume cannot be deleted by its owner (EROFS, whatever the mount's
+        # `user_subvol_rm_allowed`): the snapshots are made read-only, so the owner makes this one
+        # writable first (S27, found by the VM test's review).
+        target = f"/proc/self/fd/{directory}/{name}"
+        self._run(["property", "set", "-ts", target, "ro", "false"], (directory,))
+        try:
+            self._run(["subvolume", "delete", target], (directory,))
+        except SnapshotError:
+            # Never leave a writable snapshot behind: put it back read-only (best effort).
+            try:
+                self._run(["property", "set", "-ts", target, "ro", "true"], (directory,))
+            except SnapshotError:
+                _log.warning("a snapshot could not be made read-only again after a failed delete")
+            raise
+
+
+_SYSTEM_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+BTRFS_PROGRAM_ENV: Final = "TUMBLEWEED_BTRFS_PROGRAM"
+"""The Nix package's wrapper sets this (`--set`, like the runtime manifest) to btrfs-progs' store
+path: the trust anchor on Nix, where "owned by root" proves nothing (any user can add root-owned
+store paths). Set by whoever starts the broker, which is the user: the same trust as `PATH`."""
+
+
+def _trusted_location(path: Path, stat_of: Callable[[Path], os.stat_result] = Path.stat) -> bool:
+    """Whether `path`, once resolved, and every directory above it are root's and writable by
+    nobody else, so that no user can replace a link or a directory on the way to it.
+
+    **Defence in depth, for hosts without the anchor above** (Debian and the like): a `btrfs` in
+    `~/.local/bin` or behind a user's link is refused. On Nix it always refuses (`/nix/store` is
+    group-writable, and on a single-user install it is the user's): the wrapper's anchor is what
+    is used there. `stat_of` is the owner and mode source, so that a test can say who owns what
+    without being root."""
+    try:
+        resolved = path.resolve(strict=True)
+        for each in (resolved, *resolved.parents):
+            info = stat_of(each)
+            if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _absolute_program(program: str) -> str:
+    """The program the child is given, as an absolute path.
+
+    A path is used as given. A bare name is the wrapper's anchor if there is one; otherwise it is
+    looked up (the system's directories, then the *absolute* entries of `PATH`, never a relative
+    one) and used only if every part of the way to it is root's alone (`_trusted_location`);
+    refused, logged and left bare otherwise, so that the child finds none and the snapshot falls
+    back to a copy."""
+    if "/" in program:
+        return program
+    anchor = os.environ.get(BTRFS_PROGRAM_ENV, "")
+    if anchor and Path(anchor).is_absolute():
+        return anchor
+    entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if Path(e).is_absolute()]
+    for search in (_SYSTEM_PATH, os.pathsep.join(entries)):
+        found = shutil.which(program, path=search)
+        if found is None or not Path(found).is_absolute():
+            continue
+        if _trusted_location(Path(found)):
+            return str(Path(found).resolve())  # the path that was checked is the one that runs
+        _log.warning("%s is not root's alone: not used for btrfs snapshots", Path(found).parent)
+    return program
 
 
 @final

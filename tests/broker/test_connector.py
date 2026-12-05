@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.broker.rig import running, scratch_home, short_directory
+from tests.broker.rig import complete_entries, running, scratch_home, short_directory
 from tests.ipc.bounded import run
-from tumbleweed.broker.audit import DaemonStart, TaskStarted, read_entries
+from tumbleweed.broker.audit import DaemonStart, TaskStarted
 from tumbleweed.broker.client import (
     BrokerClient,
     BrokerConnector,
@@ -286,7 +286,7 @@ class TestTheDaemonAsAProcess:
                     assert await process.wait() == 0
                 await terminate(process, wait=timedelta(seconds=5))
 
-                log = read_entries(data / "tumbleweed" / "broker" / "audit.jsonl")
+                log = complete_entries(data / "tumbleweed" / "broker" / "audit.jsonl")
                 (start,) = [e for e in log if isinstance(e, DaemonStart)]
                 assert (start.require_landlock, start.require_scope_limits) == (False, False)
                 assert [e.task for e in log if isinstance(e, TaskStarted)] == [started.task]
@@ -312,7 +312,7 @@ class TestTheDaemonAsAProcess:
                 finally:
                     await terminate(process, wait=timedelta(seconds=10))
 
-                log = read_entries(data / "tumbleweed" / "broker" / "audit.jsonl")
+                log = complete_entries(data / "tumbleweed" / "broker" / "audit.jsonl")
                 (start,) = [e for e in log if isinstance(e, DaemonStart)]
                 assert (start.require_landlock, start.require_scope_limits) == (True, True)
 

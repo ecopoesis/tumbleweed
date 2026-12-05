@@ -21,7 +21,7 @@ from typing import final
 
 from tests.broker.support import World, make_world
 from tests.ipc.paths import unchecked_socket_path as unchecked
-from tumbleweed.broker.audit import AuditEntry, read_entries
+from tumbleweed.broker.audit import AuditEntry, parse_entry
 from tumbleweed.broker.client import BrokerClient
 from tumbleweed.broker.config import BrokerConfig
 from tumbleweed.broker.daemon import BrokerDaemon, start_broker
@@ -212,6 +212,12 @@ class FakeSandbox:
         self.closed = True
 
 
+def complete_entries(path: Path) -> list[AuditEntry]:
+    """The entries of a log the broker may be appending to: complete lines only."""
+    complete = path.read_bytes().rpartition(b"\n")[0]
+    return [parse_entry(line) for line in complete.splitlines() if line]
+
+
 @final
 @dataclass
 class Rig:
@@ -232,7 +238,10 @@ class Rig:
         return self.config.broker_directory / "audit.jsonl"
 
     def audit(self) -> list[AuditEntry]:
-        return read_entries(self.audit_path)
+        # The broker appends from its own thread while a test polls: a line is an entry only once
+        # its newline is written, so a half-written last line is not read (it failed the Nix job
+        # once, in S27's CI run, with "an audit line is not a valid entry").
+        return complete_entries(self.audit_path)
 
     def audit_of[E: AuditEntry](self, kind: type[E]) -> list[E]:
         return [entry for entry in self.audit() if isinstance(entry, kind)]

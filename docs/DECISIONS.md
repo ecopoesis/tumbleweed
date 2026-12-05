@@ -2557,3 +2557,307 @@ independent: a lock change that moves a locked wheel moves the Nix build with it
 reads the lock. A dependency added to `pyproject.toml` must exist in nixpkgs at a version that satisfies
 it, or be a `lockedWheel`; the build fails otherwise (`pythonRuntimeDepsCheck`), which is the point.
 macOS has no outputs: no Nix build of a Linux sandbox runs there (README: the container).
+
+## D33 — NixOS kiosk VM: the broker as the user's systemd service, a btrfs home the user owns, an autologin kiosk with escape hatches, and a VM test that proves the mechanism with a test-only peer (2026-12-02, accepted)
+
+**Context.** S27 is the last step of v1: the target OS (ARCHITECTURE section 11) that boots into the
+shell. Everything it needs exists: the package and the sandbox runtime closure (D32), the btrfs
+snapshot backend (D28), the trusted prompt (S18) and the limits scope that D28 and #73 left to "the
+real target". What was never run for real is the whole: a broker under a user manager with a systemd
+scope, Landlock and seccomp on a kernel that has them, and a btrfs home the user owns. This step runs
+it, and its acceptance is a test.
+
+**Decision.** (1) *The module.* `nixosModules.default` (`nix/module.nix`) defines `services.tumbleweed`:
+`enable`, `user` (the one user the kiosk is for), `package` (the flake's own, with the runtime
+manifest in its wrapper), `settings` (a TOML attribute set), `btrfs` (the layout of (4)), `piper` and `kiosk`
+(the session of (5)). Nothing in it is a setting that weakens a sandbox: there is no option, flag,
+unit, provider or environment variable that makes the broker grant without the user's prompt, run
+without Landlock, or run without enforced limits (a reviewer can grep the module, the package and the
+image for `allow-unenforced-limits`, `no-landlock` and for a way to grant; the VM test asserts that the
+running broker has none of them, (7)).
+
+(2) *The broker is a systemd user service,* `tumbleweed-broker.service`, `wantedBy default.target`, for
+the configured user only (`ConditionUser`). It starts with the user's manager, so it exists before the
+shell does and outlives a shell that crashes. The shell does not start one (#156): the package's wrapper
+sets `TUMBLEWEED_BROKER_SPAWN=0` with `--set-default`; the kiosk session never overrides it, and the
+VM test shows one broker process whose parent is the user manager and the shell's environment holding
+`0`. Its hardening is what a process that makes namespaces for a living can take: `NoNewPrivileges`
+(bubblewrap is not setuid here; the seccomp filter needs it anyway), `UMask=0077`, `LockPersonality`,
+`RestrictSUIDSGID`, `RestrictRealtime`. **Not set, and why:** `ProtectSystem`, `ProtectHome`,
+`PrivateTmp`, `PrivateDevices`, `Protect*`, `RestrictNamespaces`, `CapabilityBoundingSet`,
+`SystemCallFilter` and `MemoryDenyWriteExecute`. A user manager can apply the first group only inside
+a user and mount namespace of its own, which the broker would then be in when it makes the sandbox's
+(nested namespaces and the mounts of `/nix/store` paths are what bubblewrap does, and the broker
+needs the user's real home to decide grants); `RestrictNamespaces` and a syscall filter would stop
+bubblewrap, slirp4netns and `systemd-run`; MDWE breaks libffi closures (ctypes loads libseccomp).
+The kernel and the launcher enforce the sandbox (Landlock, seccomp, namespaces, the scope's cgroup);
+the unit adds no second, weaker copy of them that could fail differently. `systemd-run` is on the
+unit's `PATH` (the package's wrapper has the rest). The unit passes no secret: the key is read by the
+shell from the user's `0600` file (I6), the unit has no `Environment` that holds one, and the broker
+never sees it. `PYTHONUNBUFFERED`/`PYTHONUTF8` are not set (they are ignored under `-I`, #175): the
+broker logs through `logging` to stderr, which is line-buffered, and the journal is UTF-8.
+
+(3) *Config.* `settings` is rendered to TOML and **copied** to `~/.config/tumbleweed/config.toml` if it
+is not there (never over the user's own edits): the config reader refuses a symlink and a file that
+is not the user's (D-config), so a store path cannot be the file. It holds the STT and TTS endpoints
+(`[voice] stt_url`, `[voice.tts]`), the model and the base URL, and **no secret**: a key in the file is
+refused by the reader, and the module offers no option that would put one in the store. The API key
+goes in `~/.config/tumbleweed/api-key` (mode 0600), which the user creates at first use. The Nix
+store, the image, the units and the environment of the shell and the broker never hold it.
+
+(4) *The home is btrfs and the user owns it.* The file system that holds `/home` is btrfs (the
+module asserts it, and that the home is inside it), mounted with `user_subvol_rm_allowed` (the
+module adds it to that mount's options), which lets an unprivileged user delete a subvolume of
+theirs; the option applies to the whole file system. **D28's premise was incomplete:** a *read-only*
+subvolume (every snapshot) is `EROFS` for its owner whatever the mount option (found in review),
+so retention, discards and `delete_all` would all have failed and whole-home snapshots would have
+filled the disk. `BtrfsCli.delete` therefore clears `ro` first (`btrfs property set -ts ... ro
+false`, which the owner may do) and then deletes; the VM test has the broker delete an orphan
+snapshot at its start. `tumbleweed-home.service` (a root oneshot before `systemd-user-sessions`)
+makes `/home/<user>` a **subvolume owned by the user** (converting a plain directory, as an image
+has it, by `cp -a --reflink` into a new subvolume, once), `.snapshots` in it for snapper (root's,
+as snapper requires), and, as the user, `~/.local/share/tumbleweed/btrfs-snapshots`, a subvolume
+with mode 0700 that the broker is started with (`--btrfs-snapshots`, new in this step:
+`SnapshotSettings.btrfs_directory`, which no command line could set before, so the backend had
+never run in a daemon). **The root service never trusts the home.** It runs on a tree the user
+owns, so everything under the home is done *as the user* (`runuser`): a link the user plants
+(`~/.config` -> `/etc`) is then only as powerful as the user (the review's probe turned `/etc`
+into the user's with the first version, which chowned and chmodded through links; the VM test
+plants such links and checks that a root directory stays root's). What root does itself is the
+home subvolume (a sibling in `/home`, a directory root owns) and `.snapshots`, created only if
+nothing is there and never chmodded (snapper refuses one that is not a root-owned subvolume).
+**The conversion is recoverable:** it copies into `<home>.new`, renames the home to `<home>.old`,
+then `.new` into place, then removes `.old`; at its start, a missing home with a `.new` and an
+`.old` finishes the swap (the copy is whole whenever the home is missing) and one with only an
+`.old` puts it back, so a power loss never leaves the next boot to make an empty home and delete
+the old one (the VM test runs both cases, and a fresh one). The image's home is converted at its
+first boot, and the VM test mounts its `/home` before the activation that makes homes
+(`neededForBoot`), so that path runs there too. Layout: the user's home is one subvolume, so a
+broker snapshot is of the whole home (D28's accepted risk), and the snapshot subvolume is
+**inside** it: a snapshot leaves a nested subvolume out, so it does not snapshot itself, and
+`~/.local/share/tumbleweed/` is on the deny list as before. A snapper timeline config for
+`/home/<user>` (hourly, kept by snapper's own limits) is the user's whole-home history, apart
+from the broker's per-run snapshots. `BtrfsCli` is given the `btrfs` program as an absolute path: on Nix the
+package's wrapper sets `TUMBLEWEED_BTRFS_PROGRAM` to btrfs-progs' store path (`--set`, like the
+runtime manifest; "owned by root" proves nothing in the store, where any user can add root-owned
+paths), and no lookup is made. **Without that anchor** (Debian and the like) it looks the program
+up in the system's directories and then the *absolute* entries of the broker's `PATH`, never a
+relative one, and uses it only if its resolved path and **every directory above it** are root's and
+writable by nobody else (**defence in depth**; on Nix the lookup always refuses: `/nix/store` is
+group-writable, and on a single-user install it is the user's, where the broker would use copies).
+The reason for the absolute path: the tool used to run with a fixed `PATH` of `/usr/...`, which a
+Nix system has none of, so the backend silently fell back to copies there; the VM test now checks
+the backend that took the snapshot, not only that the files came back.
+
+(5) *Login: the password is chosen at the first boot (the user's decision).* **No password is in
+the image, the store, a unit or an argument list**, and nothing of PAM is changed: stock stacks
+everywhere. The user is created locked. `tumbleweed-first-boot.service` runs before greetd
+(`requiredBy`: without a password set the kiosk does not start) on the console (VT1): it asks
+twice for a password of at least 8 characters (blanks kept; Ctrl-C, Ctrl-Z, Ctrl-\\ and Ctrl-D only ask again,
+and a failure restarts the unit), writes it with `chpasswd` through a pipe (read
+into the shell's memory from the terminal, never an argument) and only then writes the marker
+`/var/lib/tumbleweed/first-boot-done`. The unit has `TimeoutStartSec=infinity`: a documented exception to "every wait has a timeout"
+(CLAUDE.md), because the wait is for a person typing, and a timeout would end the prompt and leave
+the kiosk unstarted. **If the prompt is interrupted** (power loss, a crash with
+a half-typed password) nothing was written, the marker is absent and the next boot asks again; if
+the power fails after `chpasswd` and before the marker, it asks again and the new answer
+replaces the old, which is harmless. Later boots skip the unit (`ConditionPathExists`) and greetd
+logs the user straight into the kiosk, which needs no password; the greeter (after a session
+ends) and the second console (`getty@tty2`) use the chosen one. (An earlier design with a
+documented default password, expired at the first boot, had to override the PAM account phase of
+`greetd` and of `systemd-user`, because an expired password aborts the autologin and the user's
+manager; it also left the greeter accepting the default unforced. This design has neither.) The
+console is unauthenticated after the first boot by design (autologin); the user has no sudo, root
+is locked, and no network service listens, so a password protects the second console and the
+greeter only.
+
+Session: greetd with an **initial session** that logs the user into the kiosk (Cage, `-s` so that
+VT switching works, running `tumbleweed-kiosk-session`: it starts the broker service if it is not
+up, runs `tumbleweed-shell`, and `exec`s `foot` if the shell exits non-zero, so a crash leaves a
+terminal and the user's own shell; a zero exit ends the session). When a session ends greetd shows
+a text greeter (tuigreet) that offers the Tumbleweed kiosk and the fallback **Sway** session (both
+`wayland-sessions` entries; `programs.sway`). While the kiosk runs, `Ctrl+Alt+F2` is the second
+console and `Ctrl+Alt+F1` is the kiosk again (the VM test does both from inside Cage: the escape
+hatch for a hung shell). PipeWire (with PulseAudio and ALSA compatibility, rtkit) for the
+microphone and speech. **No sshd**; the firewall stays at NixOS's default; the VM test finds no
+listener but the DHCP client (the image's network configuration differs from the test's, and has no
+service either: nothing in the module listens).
+
+(6) *Images.* `packages.<system>.kiosk-image` (`nix/image.nix`) for `x86_64-linux` and
+`aarch64-linux`: a raw GPT disk made by `image.repart` (an appliance image, not rebuilt in place):
+an EFI system partition with systemd-boot and a UKI, and a btrfs root of 20 GiB (sparse; zstd,
+`noatime`, `user_subvol_rm_allowed`) holding the store and the home. **The disk grows by
+resizing the image file and rebooting** (`boot.growPartition`, `autoResize`): there is **no
+administrator account in the image by design** (no wheel, no sudo, root locked); adding one would
+make root available to anyone at the second console. An eval check asserts the image's root has
+the mount option, the growth and no admin (the VM test's node replaces `fileSystems`, so it cannot
+see the image's). x86_64 is built by CI on every PR (`kiosk-build`, which does not boot it) and
+booted by hand under KVM (autologin to the shell, a screenshot); **aarch64 is evaluated, not
+built**, and Parallels is untested: #177. The image's first-boot password prompt is the module's
+(the VM test drives it); the image boots to it on VT1.
+
+(7) *The VM test* (exposed as `packages.x86_64-linux.kiosk-vm-test`; `nix build .#kiosk-vm-test`
+on a host with KVM and the `nixos-test` feature; not in `checks`, which `nix flake check`
+builds). It boots the module in a VM three times (first boot with the prompt, a power loss in it,
+a second boot) and proves, in the PLAN's order: the kiosk session starts the shell; a shell crash
+(`SIGKILL`) yields `foot`; the fallback Sway session and the kiosk are offered (the `.desktop`
+files greetd's greeter reads), the greeter takes the chosen password (blanks kept) and starts the kiosk
+by default (Enter), and Sway through the greeter's session choice; VT2 takes the chosen password
+and refuses another; a SIGTERM to Cage (what `pkill cage` from VT2 sends; Cage's process is `.cage-wrapped`) ends the session and the
+greeter comes back (see (12)); the broker service runs as the user, as the only broker, started by the
+user manager, the shell holding `TUMBLEWEED_BROKER_SPAWN=0`; a sandboxed run succeeds through the
+installed broker; a write run followed by an undo restores the files; home is btrfs, a subvolume,
+with snapper's timeline on and a snapshot made. **The mechanism, not just the outcome:** the undo
+used the btrfs backend (the audit entry says `["btrfs"]` and the saved folder is a read-only
+subvolume in the snapshot subvolume); the broker deletes such a subvolume itself (the orphan
+sweep at its start); the run's limits were enforced (a systemd scope with `MemoryMax`,
+`TasksMax` and `CPUQuota` exists while it runs, a run that forks without end is stopped by
+`TasksMax` with `EAGAIN`, the result's `unenforced` is empty, Landlock is `applied`, the run's
+`/proc/self/status` shows `Seccomp: 2`, and the **sandbox's own** filter denies a Unix socket,
+which the unit's filters do not; `UMask=0077` is inherited, so files a tool writes are 0600
+there and 0644 on a dev host); the running broker has neither `--allow-unenforced-limits` nor
+`--no-landlock`; the user, not root, can create and delete a subvolume in the home. **Who answers
+the prompt.** A write grant goes through the broker's trusted prompt like any other, and nothing
+grants without one: the test has a **test-only peer** (`tests/vm/peer.py`, built into the test
+derivation only, never into the package, the module or the image), a client of the broker as the
+user whose request handler is a shell's: it takes `ShowPrompt`, acknowledges it and answers
+`AnswerPrompt` on **its own connection**, the only one the broker accepts (it denies every prompt
+but the one it expects, so a run that fell back to "go ahead without undo" fails the test). There
+is no flag, option or environment variable in `src/`, the module or the image for a broker that
+grants without a prompt, and the peer is not a user-facing CLI. The same peer drives the one
+sandboxed run through the installed broker that D32 (7) deferred (#174), because no program of the
+package starts a run. The real shell's connection to the broker (it connects on first use, and the
+kiosk has no key, so it asks nothing) and the GTK prompt under Cage are therefore not run in the
+VM; the peer stands in, as decided. **The `btrfs`-marked tests**
+(`tests/broker/test_snapshots_btrfs.py`) run in the VM too, as root (the count run equals the count
+collected): they make their own loopback btrfs (which needs `CAP_SYS_ADMIN`), so "as the user on
+the home" is what the broker run proves instead. CLAUDE.md says so. **They had never run**: the CI
+gate always skips them. The first run failed: `test_a_folder_on_btrfs_is_snapshotted_read_only_and_put_back`
+restored through the descriptor the snapshot had walked, and on btrfs a listing through it missed
+the file made since, so the new file stayed. An undo opens its target again (the broker does), so
+the test now does too; the production path was not wrong, and the VM's write run shows the new
+file removed. The same reuse exists in the undo's rollback after a failed partial restore: #179.
+Also found: the `BtrfsCli` lookup and the read-only delete, (4).
+
+(8) *#174, the terminals.* A terminal of the installed shell gets its `PATH` from the shell, which
+the package's wrapper has prefixed with store paths. On NixOS the terminal is a **login** shell run
+under `env -i`, and `/etc/profile` sets `PATH` and `XDG_DATA_DIRS` from the system's profiles, so
+the terminal sees the system's `python3` first; the VM test shows it (a terminal's `python3` is
+not the package's interpreter, its `PATH` starts with the system's). The wrapper stays as D32 left
+it.
+
+(9) *CI and how the test is run.* (A manual dispatch runs the `nixos-vm` job only: the other jobs
+are gated off it.) The test is **not run by CI on a pull request**: the hosted
+runners have no KVM this repository can rely on, and a VM test under emulation is too slow to be
+a test (the user's decision). Instead (a) every PR **builds** it without booting: the job
+`kiosk-build` builds `.#kiosk-vm-test.driver` (the script checked by the framework, the node's
+whole system, the peer) and `.#kiosk-image` (x86_64) on a runner of its own, with the token removal
+and the pinned install action of the `nix` job and the user-namespace sysctl that repart's build
+needs; the `nix` job evaluates both images and the driver for aarch64; the `checks` include the
+image's eval assertions; (b) the job `nixos-vm` runs it on `workflow_dispatch` only, on a runner
+with `/dev/kvm` (a udev rule makes it usable) and **fails, naming the cause**, where there is none;
+(c) **the author runs it locally under KVM** and reports the result in the PR. For this PR: all
+subtests pass in the container with `--device /dev/kvm` (about ten minutes of VM time over three
+boots, warm store; the numbers are in the PR). To run it: `nix build .#kiosk-vm-test -L` on a
+Linux host with KVM and `system-features = kvm nixos-test`, or the README's container, or
+dispatch the job on a KVM runner. Cold download and the 40-minute budget of `kiosk-build` are not
+measured on a runner.
+
+(10) *Fold-ins and dispositions.* #156 (the shell must not spawn a broker): done, by the wrapper's
+default and the service, and shown by the VM test. #174: the terminal's `PATH` and `python3` are
+the system's because a login shell resets them (shown, with the shell's own `PATH` for contrast);
+the sandboxed run through the installed broker is done. #73 (the real `systemd-run --user --scope`
+path): done, (7), and closed with this evidence. #175: the unit sets no `PYTHON*` variable (what
+`-I` ignores would not matter); the session's `LD_PRELOAD`, `GIO_EXTRA_MODULES`,
+`GST_PLUGIN_PATH` and `GTK_MODULES` are the system's own, from the store, not the module's;
+`toPythonApplication` and the double `GDK_PIXBUF_MODULE_FILE` stay open. #144 (the picker under
+Cage): `xdg-desktop-portal` is in the image and its units report a dependency failure in the
+journal (no `graphical-session.target` in a greetd session), so the picker's portal path is
+unverified; the shell's picker is in-process GTK. #129 (hands-free capture): PipeWire is in the
+image, the capture is not exercised in the VM (no audio device). D29 (9)'s per-workspace quota
+("S27 may add"): not added. **Piper:** PLAN's "Piper on the host" cannot work as written (Piper
+is a program the shell starts), so it is a recorded deviation: `services.tumbleweed.piper.enable`
+adds it to a system that wants it, and the image does not (#178). The deferrals with issues:
+aarch64 and Parallels boot (#177), Piper (#178), the rollback (#179).
+
+(11) *Hidden entries of the home are denied as a class.* The kiosk runs `bash -l`; the user
+manager reads `~/.config/systemd/user` **and** `~/.local/share/systemd/user` (units, drop-ins);
+the session bus activates services from `~/.local/share/dbus-1/services`; `foot`, Sway, PipeWire
+and `bash` run what their config files say; and `~/.nix-profile/bin` comes before the system on
+`PATH` (a planted `passwd` in a terminal would take the password). A user-approved write grant on
+any of them runs outside the sandbox at the next login or activation (even a drop-in that
+restarts the broker without Landlock: the review reproduced it in the VM). A list of names cannot
+keep up with that, so the rule is a class, in `deny.py` where the decision is made: **no grant,
+read or write, may be or be inside any hidden entry directly in a home (`~/.<anything>`)**, on top
+of the named entries (which stay, for their labels and because the XDG variables can move
+`.config`, `.local/share` and `.local/state` out of `~/.`, where the class does not reach but the
+derived entries do). **A hidden entry that is a symbolic link counts as its target**
+(dotfile managers link `~/.config`, `~/.local/bin`, `~/.gitconfig` out of the hidden namespace;
+stow links `~/.config/nvim` *inside* a real `~/.config`): at every check the rules read the names
+in the home, in each real hidden directory (not `~/.cache`), in `~/.local/share`,
+`~/.local/state` and `~/.local/bin`, and in a relocated XDG home, resolve the links found, and
+refuse a request that is or is inside a target, by identity and by text, so a link made after the
+broker started is caught; a stored grant is compared by the targets' text; a **dangling** link
+refuses the text of its target (made absolute against the link, normalised, its existing prefix
+resolved), which a grant could otherwise create. **The target's ancestors are refused too**, as for a named entry (the review: a write grant on
+`~/dotfiles` reached `~/.gitconfig -> ~/dotfiles/a.txt`, a grant being a tree): the cost is the same
+as for `~`: any directory that holds the target of a scanned link is blocked along with its
+ancestors (`~/.local/bin/tool -> ~/code/tool/bin/tool` blocks `~/code/tool/bin`, `~/code/tool`
+and `~/code`), so a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
+Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
+under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
+names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
+home over a cap or that cannot be read **refuses every request inside it** (fail closed,
+`UNCHECKED_HOME`); the names directly in the home count towards the 100,000 too. **Two cases are
+skipped, not refused, because nothing can follow a link there:** a hidden sub-directory the user
+cannot search (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`) and one
+that is a broken FUSE mount (`ENOTCONN`, `EIO`, ...; a real directory, not a link); each is logged
+once naming the directory. A sub-directory that fails with `EACCES` and is neither the user's nor writable by them (root's
+`0750` or `--x`) is skipped as well: no link of the user's can be in it. **Fail closed:** a
+sub-directory the user owns or can write that can be searched (`x`) but not read (`r--` missing:
+a link inside can be followed by name and cannot be listed), an unreadable home, and any other
+error. **What each place shows:** the model and the user see only the fixed text "the path is
+inside a protected location" (the refusal names the rule, never a path, and an unchecked home's
+entry is the fixed `home whose links are unchecked`); the audit log has the kind of the refusal
+(`reason: static_deny`); the journal has an INFO line with the deny rule's label and relation for
+every static-deny refusal, and, for an unchecked home only, a WARNING that names the directory
+(once per directory). Each decision or selection reads the homes
+once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link deeper than
+that (`~/.config/a/b -> elsewhere`): #180. The one file-system read of the otherwise pure
+decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary
+places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
+tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace
+(D7), and a user who wants a dotfile changed does it in the terminal. Tests: every probe path of
+the review, a stored grant, ordinary places, and the VM test, where a shell that would say yes to
+each is never asked and nothing is granted. Not covered (follow-ups if wanted):
+`~/.local/lib/python*/site-packages` is a hidden entry and so refused; `~/bin` is **not** hidden
+but Debian's default `~/.profile` puts it on `PATH`, so it is a named entry (`HOME_DENY`);
+a **relocated** config, data or state home (`XDG_*_HOME` outside a hidden entry) is itself a deny entry, with what is in it (the class does not reach it); `~/Library/LaunchAgents` (macOS login items) is not covered: macOS is not a broker target for the
+kiosk and `Library/` has its own named entries; paths outside a home
+(`/etc`, a mount) are the system list's. The module also refuses a `settings` attribute named
+like a secret and a `key_file` in the store (or a link into it: `/nix/`, `/run/current-system`),
+because the store is world-readable. The `btrfs` program the broker uses is the wrapper's store path on Nix; elsewhere a lookup is
+used only if every part of the resolved way is root's alone (see (4)).
+
+(12) *Ending the kiosk session.* Cage asked to stop (SIGTERM, which is what `pkill cage` sends
+from the second console, the README's way out of a hung shell) waits for its child, and the shell
+waits for the compositor: nothing ends and the screen is black (found in review, reproduced in the
+VM). Cage is therefore not `exec`'d by the session command: the launcher runs it as a child, and
+on TERM or HUP, or when it sees Cage waiting for its child on three samples a second apart (`/proc/<pid>/wchan` is
+`do_wait`, which Cage reaches for good only after being asked to stop; one sample may be a reaped
+helper; the launcher logs a warning once if the kernel gives no symbolic `wchan`, and the
+recovery is then `loginctl terminate-user`), it ends the session's processes (parents first, then `SIGKILL` after a 5 s grace for what is
+still alive, so a hung shell is not left in the old session; a pid is signalled only if its start
+time is the one recorded, so a reused pid is never hit; parents first, so
+that the session script does not start `foot` against a compositor that is going away; it also
+skips `foot` after status 143 or 129) and then Cage. The VM test SIGTERMs Cage and expects the
+greeter within 30 s. (The launcher's own TERM/HUP trap is defence in depth for the parents-first
+order: the launcher leads the console's foreground process group, so its death hangs Cage up
+anyway, and the subtest that TERMs the launcher alone proves the outcome, not the trap.) The last resort remains `loginctl terminate-user <user>` (README). The
+greeter's `--cmd` is the kiosk (no `--remember-session`): Enter at the password starts the
+kiosk, never the session chosen last.
+
+**Consequences.** There is one real place where the whole security story runs, and CI is told when it
+stops being true. The image is a kiosk with a password chosen at its first boot and no network service: it is a
+development and demo VM, not a hardened appliance (the user can open a terminal by design, I1). The
+real-hardware bring-up (drivers, secure boot) is out of scope (PLAN backlog).

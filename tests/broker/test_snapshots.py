@@ -3,6 +3,7 @@
 import os
 import shutil
 import stat
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -479,3 +480,247 @@ def test_the_subvolume_root_is_found_by_its_inode_number(
     os.close(fd)
     assert depth == 1
     assert elsewhere is None
+
+
+def fake_btrfs(directory: Path, log: Path) -> Path:  # a user-owned place
+    directory.mkdir(exist_ok=True)
+    program = directory / "btrfs"
+    program.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    program.chmod(0o755)
+    return program
+
+
+def test_the_btrfs_program_is_looked_up_on_the_brokers_path_and_run_by_its_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool is run with a fixed `PATH` that a Nix system's tools are not on (S27, D33): a bare
+    name found on the broker's own `PATH` is what the child is started with."""
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    log = tmp_path / "ran"
+    fake_btrfs(tmp_path / "bin", log)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    (tmp_path / "snapshots").mkdir()
+    directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        BtrfsCli("btrfs").delete(directory, "gone")
+    finally:
+        os.close(directory)
+
+    # A read-only subvolume cannot be deleted by its owner: it is made writable first.
+    first, second = log.read_text().splitlines()
+    assert first.startswith("property set -ts /proc/self/fd/")
+    assert first.endswith("/gone ro false")
+    assert second.startswith("subvolume delete /proc/self/fd/")
+
+
+def test_a_relative_path_entry_is_never_searched_for_the_btrfs_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    log = tmp_path / "ran"
+    fake_btrfs(tmp_path / "bin", log)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.chdir(tmp_path / "bin")  # a `btrfs` in the current directory, and "." on PATH
+    monkeypatch.setenv("PATH", f".:relative:{tmp_path / 'bin'}")
+    (tmp_path / "snapshots").mkdir()
+    directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        BtrfsCli("btrfs").delete(directory, "gone")
+    finally:
+        os.close(directory)
+
+    # The absolute entry was used (the relative ones were skipped, the absolute path run).
+    assert log.read_text().count("property set") == 1
+    assert Path(BtrfsCli("btrfs")._program).is_absolute()  # noqa: SLF001  (what the child is given)
+
+
+def test_the_wrappers_anchor_is_used_without_a_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tumbleweed.broker.snapshots import BTRFS_PROGRAM_ENV, BtrfsCli
+
+    fake_btrfs(tmp_path / "bin", tmp_path / "ran")  # on PATH too: the anchor wins
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setenv(BTRFS_PROGRAM_ENV, "/nix/store/anchor/bin/btrfs")
+
+    assert BtrfsCli("btrfs")._program == "/nix/store/anchor/bin/btrfs"  # noqa: SLF001
+
+
+def test_a_link_into_a_users_place_is_refused_too(tmp_path: Path) -> None:
+    """Every part of the resolved way counts: root's own link to a user's directory is not safe."""
+    from tumbleweed.broker.snapshots import _trusted_location
+
+    real = tmp_path / "real"
+    real.mkdir()
+    target = real / "btrfs"
+    target.write_text("#!/bin/sh\n")
+    link = tmp_path / "link"
+    link.symlink_to(target)
+
+    assert not _trusted_location(link)
+    assert not _trusted_location(tmp_path / "missing")
+
+
+def test_a_btrfs_in_a_place_the_user_owns_is_refused_and_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`~/.local/bin/btrfs` would run outside the sandbox as the broker: it is not used (the child
+    then finds none and the snapshot falls back to a copy)."""
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    fake_btrfs(tmp_path / "bin", tmp_path / "ran")  # owned by this user, not root
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+
+    with caplog.at_level("WARNING"):
+        cli = BtrfsCli("btrfs")
+
+    assert cli._program == "btrfs"  # noqa: SLF001  (unchanged: the child will not find it)
+    assert "not root's alone" in caplog.text
+
+
+def test_a_failed_delete_puts_the_snapshot_back_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After `ro false` a delete that fails must not leave the snapshot writable."""
+    from tumbleweed.broker.errors import SnapshotError
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    log = tmp_path / "ran"
+    (tmp_path / "bin").mkdir()
+    program = tmp_path / "bin" / "btrfs"
+    program.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$2" = delete ] && exit 1\nexit 0\n')
+    program.chmod(0o755)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    (tmp_path / "snapshots").mkdir()
+    directory = os.open(tmp_path / "snapshots", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(SnapshotError):
+            BtrfsCli("btrfs").delete(directory, "kept")
+    finally:
+        os.close(directory)
+
+    calls = [line.split() for line in log.read_text().splitlines()]
+    assert [c[:2] for c in calls] == [
+        ["property", "set"],
+        ["subvolume", "delete"],
+        ["property", "set"],
+    ]
+    assert calls[0][-2:] == ["ro", "false"]
+    assert calls[2][-2:] == ["ro", "true"]
+
+
+def _owned_by(
+    uid_of: dict[Path, int], mode_of: dict[Path, int] | None = None
+) -> Callable[[Path], os.stat_result]:
+    """A `stat_of` that says who owns each directory and with what mode (root's, 0o755, unless
+    told): `_trusted_location` is decided by these two numbers, which a test cannot set for real
+    without being root."""
+    modes = mode_of or {}
+
+    def stat_of(path: Path) -> os.stat_result:
+        return os.stat_result(
+            (modes.get(path, 0o40755), 0, 0, 1, uid_of.get(path, 0), 0, 0, 0, 0, 0)
+        )
+
+    return stat_of
+
+
+class TestTheTrustedLocation:
+    @pytest.fixture
+    def program(self, tmp_path: Path) -> Path:
+        (tmp_path / "bin").mkdir()
+        program = tmp_path / "bin" / "btrfs"
+        program.write_text("#!/bin/sh\n")
+        return program.resolve()
+
+    def test_root_alone_all_the_way_is_trusted(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert _trusted_location(program, _owned_by({}))
+
+    def test_a_program_a_user_owns_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({program: 1000}))
+
+    def test_a_directory_a_user_owns_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({program.parent: 1000}))
+
+    def test_an_ancestor_a_user_owns_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({program.parent.parent: 1000}))
+        assert not _trusted_location(program, _owned_by({Path("/"): 1000}))
+
+    @pytest.mark.parametrize("mode", [0o40775, 0o40757, 0o41777])
+    def test_a_group_or_other_writable_directory_is_refused(self, program: Path, mode: int) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({}, {program.parent: mode}))
+
+    def test_a_writable_ancestor_is_refused(self, program: Path) -> None:
+        from tumbleweed.broker.snapshots import _trusted_location
+
+        assert not _trusted_location(program, _owned_by({}, {program.parent.parent: 0o40777}))
+
+
+def test_a_relative_anchor_is_not_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tumbleweed.broker.snapshots import BTRFS_PROGRAM_ENV, BtrfsCli
+
+    monkeypatch.setenv(BTRFS_PROGRAM_ENV, "relative/bin/btrfs")
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setenv("PATH", str(tmp_path / "none"))
+
+    assert BtrfsCli("btrfs")._program == "btrfs"  # noqa: SLF001  (nothing found, nothing taken)
+
+
+def test_the_systems_directories_are_searched_before_the_brokers_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    system = fake_btrfs(tmp_path / "system", tmp_path / "ran")
+    fake_btrfs(tmp_path / "user", tmp_path / "ran")
+    monkeypatch.delenv("TUMBLEWEED_BTRFS_PROGRAM", raising=False)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "system"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "user"))
+
+    assert BtrfsCli("btrfs")._program == str(system.resolve())  # noqa: SLF001
+
+
+def test_a_program_given_as_a_path_is_used_as_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tumbleweed.broker.snapshots import BTRFS_PROGRAM_ENV, BtrfsCli
+
+    monkeypatch.setenv(BTRFS_PROGRAM_ENV, "/nix/store/anchor/bin/btrfs")  # not consulted for a path
+
+    assert BtrfsCli("/opt/tools/btrfs")._program == "/opt/tools/btrfs"  # noqa: SLF001
+
+
+def test_the_program_that_runs_is_the_resolved_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What was checked is what runs: a lookup through a link is run by the link's target."""
+    from tumbleweed.broker.snapshots import BtrfsCli
+
+    real = fake_btrfs(tmp_path / "real", tmp_path / "ran")
+    (tmp_path / "linked").symlink_to(tmp_path / "real")
+    monkeypatch.delenv("TUMBLEWEED_BTRFS_PROGRAM", raising=False)
+    monkeypatch.setattr("tumbleweed.broker.snapshots._SYSTEM_PATH", str(tmp_path / "none"))
+    monkeypatch.setattr("tumbleweed.broker.snapshots._trusted_location", lambda path: True)
+    monkeypatch.setenv("PATH", str(tmp_path / "linked"))
+
+    program = BtrfsCli("btrfs")._program  # noqa: SLF001
+
+    assert program == str(real.resolve())
+    assert "linked" not in program

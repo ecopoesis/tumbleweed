@@ -1203,6 +1203,20 @@ that prompts is a net producer's tool feeding a task that read files.
   the directory of `$SSH_AUTH_SOCK` when the daemon's environment has one. A systemd user service
   does not have `TMUX_TMPDIR` or `SSH_AUTH_SOCK` from the user's login shell, so there the
   defaults are what protects (`/tmp/tmux-<uid>` and anything under `/tmp`, `$XDG_RUNTIME_DIR`).
+  **Hidden entries of a home are a class** (S27, D33 (11)): no grant, read or write, is or is
+  inside `~/.<anything>`, because everything a login, the session, the user manager, the session
+  bus, a terminal, a compositor or `PATH` runs at the next login lives there, and a list of
+  names cannot keep up (`~/bin`, which Debian's `~/.profile` puts on `PATH`, is a named entry).
+  A hidden entry that is a **symbolic link counts as its target** (dotfile managers link
+  `~/.config` out of the hidden namespace, and stow links `~/.config/nvim` inside it): at every
+  check the rules read the names of the home, of each real hidden directory (not `~/.cache`) and
+  of `~/.local/{share,state,bin}`, resolve the links, and refuse a request that is or is inside
+  a target (a dangling link refuses the text of its target), so a link made after the broker
+  started is caught; **the target's ancestors are refused too** (a grant is a tree: one on
+  `~/dotfiles` would reach `~/.gitconfig -> ~/dotfiles/a.txt`), like a named entry's. A home over the caps (100,000 names,
+  1024 links) or unreadable refuses every request inside it. A link deeper than that is not
+  followed (#180). The cost: a tool cannot be given
+  `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.
 - **Path handling.** At decision time the broker canonicalises the path once (absolute,
   `..` and symlinks resolved), checks it against the deny rules, and stores the canonical
   path together with its identity `(statfs f_fsid, st_ino)` (`st_dev` is not stable across
@@ -1765,8 +1779,9 @@ Layering rules, enforced by import-linter contracts in `pyproject.toml`:
   can never pass by skipping. The guard exempts exactly one skip: the one the `btrfs` gate
   raises during setup. A loopback btrfs needs root, which CI containers lack, so in CI that
   gate always fires: a `linux` + `btrfs` test never runs in CI, the `btrfs` marker is reserved
-  for tests of the btrfs backend, and the backend is instead exercised end to end in the S27
-  NixOS VM test. Any other skip of such a test still fails the run. Live tests never run in CI
+  for tests of the btrfs backend, and the backend is instead run in the S27 NixOS VM test, which
+  runs the `btrfs`-marked tests as root and drives a write run and its undo through the installed
+  broker on a btrfs home. Any other skip of such a test still fails the run. Live tests never run in CI
   either: `TUMBLEWEED_LIVE` is refused when `TUMBLEWEED_CI` is set, and under the guard a
   `live` test may not also be marked `gtk` or `linux`, so none is ever a guarded test. Landlock
   tests are required in CI (Ubuntu kernel); on Docker Desktop's kernel, which has none (#44), they
@@ -1787,6 +1802,11 @@ Layering rules, enforced by import-linter contracts in `pyproject.toml`:
   `TUMBLEWEED_CI` guard as the Linux job, on the runner's own kernel and `/usr`. The package's
   source is an allowlist and `nix flake check` fails if a secret-named file is in it, because the
   Nix store is world-readable (I-secrets: CLAUDE.md).
-- **Target**: NixOS (aarch64 and x86_64) booting into Cage running `tumbleweed-shell`, with a
-  fallback Sway session, a VT2 login, and btrfs home snapshots, as a VM image for
-  UTM/Parallels (S26–S27).
+- **Target** (S27, D33): NixOS (aarch64 and x86_64), `services.tumbleweed` (`nix/module.nix`): the
+  broker as the user's systemd service, greetd logging the user into Cage running
+  `tumbleweed-shell` (`foot` if it exits non-zero), a Sway fallback session, a VT2 login, PipeWire,
+  and a btrfs home that is a subvolume the user owns (snapper timeline; a subvolume for the
+  broker's snapshots), as a VM image for UTM/Parallels (`nix/image.nix`). A NixOS VM test
+  (`nix/tests/kiosk.nix`, CI job `nixos-vm`) boots it and proves the acceptance list and the
+  mechanism behind it (the btrfs backend, the systemd scope, Landlock and seccomp), with a
+  test-only peer (`tests/vm/peer.py`) for the shell's side of the prompt.

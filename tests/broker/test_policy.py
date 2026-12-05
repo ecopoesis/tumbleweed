@@ -159,7 +159,11 @@ class TestDenyBeatsGrant:
         assert [(s.grant, s.reason) for s in selection.skipped] == [
             (grant.id, SkipReason.STATIC_DENY)
         ]
-        assert isinstance(decision, NeedsPrompt)  # not an Allow; a new, narrower grant is possible
+        # Not an Allow, and since S27 no narrower grant is possible either: a hidden entry of the
+        # home is refused as a class, `.config/other` included (D33 (11)).
+        reason = refusal_of(decision)
+        assert isinstance(reason, StaticDeny)
+        assert reason.entry == "hidden entries of the home"
 
     def test_a_grant_made_before_the_list_grew_is_withdrawn_when_it_grows(
         self, world: World, task: TaskState
@@ -1343,8 +1347,9 @@ class TestTheDecision:
         def forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("the decision function must be pure")
 
-        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir", "scandir"):
+        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir"):
             monkeypatch.setattr(os, name, forbidden)
+        # The deny rules list each home once for its hidden links (D33 (11)); nothing else is read.
         decision = decide(tainted, [grant], asking, rules=world.rules, now=NOW)
         decide(tainted, [], request_for_net(tainted), rules=world.rules, now=NOW)
         select_grants(tainted, run_context(), [grant], rules=world.rules, now=NOW)
@@ -1901,3 +1906,54 @@ class TestAllowNamesTheTarget:
 
         assert raised.value.fault is PathFault.IDENTITY_MISMATCH
         assert unchecked == b"swapped"  # without `expect` nothing would have noticed
+
+
+class TestTheFileSystemCostOfADecisionDoesNotGrowWithTheGrants:
+    """Each stored grant is re-checked by text, and the deny rules read the homes for hidden
+    links: a task with 64 grants must not read them 64 times (it timed out a CI request). Every
+    file-system call of a decision is counted, not only `scandir`: one decision costs the same
+    with 1 grant as with 64."""
+
+    CALLS = ("scandir", "lstat", "stat", "readlink", "access", "open", "fstat", "listdir")
+
+    def calls_during(self, call: object) -> dict[str, int]:
+        counts = dict.fromkeys(self.CALLS, 0)
+        with pytest.MonkeyPatch.context() as patch:  # undone at the end: one count per call
+            for name in self.CALLS:
+                real = getattr(os, name)
+
+                def counting(
+                    *args: object, _name: str = name, _real: object = real, **kwargs: object
+                ) -> object:
+                    counts[_name] += 1
+                    return _real(*args, **kwargs)  # type: ignore[operator]  # a test double
+
+                patch.setattr(os, name, counting)
+            assert callable(call)
+            call()
+        return counts
+
+    def test_many_grants_cost_the_same_file_system_calls_as_one(
+        self, world: World, task: TaskState
+    ) -> None:
+        grants: list[Grant] = []
+        for number in range(64):
+            directory = world.home / f"d{number}"
+            directory.mkdir()
+            grant, task = issued(world, task, directory)
+            grants.append(grant)
+        asking = request(task.task, world.home / "d0" / "x")
+
+        def decide_with(held: list[Grant]) -> object:
+            return lambda: decide(task, held, asking, rules=world.rules, now=NOW)
+
+        one = self.calls_during(decide_with(grants[:1]))
+        many = self.calls_during(decide_with(grants))
+
+        assert one["scandir"] > 0
+        assert many == one
+
+        def select_with() -> object:
+            return lambda: select_grants(task, run_context(), grants, rules=world.rules, now=NOW)
+
+        assert self.calls_during(select_with()) == one

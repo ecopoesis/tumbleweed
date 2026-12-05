@@ -282,6 +282,31 @@ class TestTheDaemonsConfiguration:
         assert config.runtime == RuntimeSpec.merged_usr()
         assert config.sandbox_path == "/usr/bin:/bin"
 
+    def test_the_btrfs_snapshot_subvolume_reaches_the_configuration(self, tmp_path: Path) -> None:
+        subvolume = tmp_path / "btrfs-snapshots"
+        arguments = _parser().parse_args(["--btrfs-snapshots", str(subvolume)])
+
+        config = build_config(arguments, self.environment(tmp_path), tmp_path / "sockets")
+
+        assert config.snapshots.btrfs_directory == subvolume
+        # and a sandbox is denied it, like the rest of the broker's data
+        assert any(entry.path == str(subvolume) for entry in config.deny_context({}).extra)
+
+    def test_without_the_option_there_is_no_btrfs_directory(self, tmp_path: Path) -> None:
+        config = build_config(
+            _parser().parse_args([]), self.environment(tmp_path), tmp_path / "sockets"
+        )
+
+        assert config.snapshots.btrfs_directory is None
+
+    def test_a_relative_btrfs_directory_is_refused(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            _parser().parse_args(["--btrfs-snapshots", "relative/dir"])
+
+        assert "absolute" in capsys.readouterr().err
+
     def test_the_runtimes_path_and_mounts_reach_the_configuration(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

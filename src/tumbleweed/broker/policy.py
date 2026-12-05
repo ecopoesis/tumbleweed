@@ -390,6 +390,7 @@ def select_grants(
     (`TASK_ENDED`). Everything is returned in order of issue.
     """
     _require_aware(now, "now")
+    rules = rules.listed()  # the homes are read once for everything checked below
     ordered = sorted(grants, key=lambda grant: (grant.issued_at, grant.id))
     reasons: dict[int, SkipReason | None] = {}
     taint = task.taint
@@ -525,6 +526,7 @@ def decide(
     is spent only if nothing else would do, then the earliest issued.
     """
     _require_aware(now, "now")
+    rules = rules.listed()  # the homes are read once for everything checked below
     refusal = _common_refusal(task, request, rules)
     if refusal is not None:
         return Deny(reason=refusal)
@@ -583,6 +585,7 @@ def issue_grant(
     net-tainted by issuing.
     """
     _require_aware(now, "now")
+    rules = rules.listed()  # the homes are read once for everything checked below
     if expires_at is not None:
         _require_aware(expires_at, "expires_at")
     refusal = _common_refusal(task, request, rules)

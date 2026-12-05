@@ -84,8 +84,9 @@ All of these must pass before a commit is pushed. CI runs the same commands.
   mocks. No test hits the network unless marked `live` (never run in CI).
 - Markers: `gtk` (needs a display; runs under the headless compositor in the container),
   `linux` (needs Linux kernel features: bwrap, Landlock, seccomp), `btrfs` (needs a btrfs
-  mount; covered by the S27 VM test), `live` (real services; skipped unless
-  `TUMBLEWEED_LIVE=1`, which is refused under `TUMBLEWEED_CI`). Tests that cannot run on the
+  mount; run, as root with their own loopback btrfs, by the S27 VM test, `nix build
+  .#kiosk-vm-test`), `live` (real services; skipped unless `TUMBLEWEED_LIVE=1`, which is
+  refused under `TUMBLEWEED_CI`). Tests that cannot run on the
   current host skip with an explicit reason; they never pass vacuously. With
   `TUMBLEWEED_CI=1` (set in CI), a skipped or xfailed `gtk` or `linux` test fails the run (an
   xfail needs `xfail_allowed_in_ci(reason="#<issue>")`), and so does a module skipped as a

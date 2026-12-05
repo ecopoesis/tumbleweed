@@ -22,7 +22,6 @@ from tumbleweed.broker.audit import (
     TaskEnded,
     TaskEndReason,
     TaskStarted,
-    read_entries,
 )
 from tumbleweed.broker.capabilities import NetFull
 from tumbleweed.broker.client import BrokerClient, BrokerRefused
@@ -73,7 +72,7 @@ async def use_up_few_for_real(rig: Rig, client: BrokerClient, task: TaskId, coun
 
 
 def valid_log(rig: Rig) -> list[object]:
-    return list(read_entries(rig.audit_path))  # every line parses as an entry
+    return list(rig.audit())  # complete lines only: the broker appends from its own thread
 
 
 class TestAfterManyUsedUpGrants:

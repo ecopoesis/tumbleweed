@@ -4,6 +4,8 @@
   pkgs,
   runtime,
   src,
+  testsSource,
+  kioskImage,
   self,
   package,
 }:
@@ -31,6 +33,32 @@ in
     [ "$(ls -A ${src})" = "$expected" ] || { echo "unexpected top-level entries:"; ls -A ${src}; exit 1; }
     touch $out
   '';
+
+  # What the VM test copies to the store (pyproject.toml and tests/) holds nothing the scan names.
+  tests-source-is-clean = pkgs.runCommand "tests-source-is-clean" { } ''
+    ${scan} ${testsSource} all
+    touch $out
+  '';
+
+  # What the VM test cannot see, because the test node replaces `fileSystems` (qemu-vm): the
+  # image's root has the option that lets the broker delete its snapshots, and grows with the disk.
+  kiosk-image-root =
+    assert builtins.elem "user_subvol_rm_allowed" kioskImage.fileSystems."/".options;
+    assert kioskImage.fileSystems."/".autoResize;
+    assert kioskImage.boot.growPartition;
+    assert kioskImage.fileSystems."/".fsType == "btrfs";
+    assert kioskImage.users.users.tumbleweed.extraGroups == [ ]; # no administrator
+    assert builtins.all (
+      account:
+      builtins.all (option: kioskImage.users.users.${account}.${option} == null) [
+        "initialPassword"
+        "initialHashedPassword"
+        "hashedPasswordFile"
+        "hashedPassword"
+        "password"
+      ]
+    ) [ "root" "tumbleweed" ];
+    pkgs.runCommand "kiosk-image-root" { } "touch $out";
 
   # The scan itself works: it must fail on a tree with a key and a PEM file in it. Without this a
   # scan that matched nothing would pass forever.

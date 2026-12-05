@@ -231,7 +231,10 @@ class TestTheCapOnGrants:
                 last = rig.audit_of(GrantDecision)[-1]
                 assert (last.outcome, last.reason) == ("denied", "grant_cap")
 
-        run(scenario)
+        # 65 sequential grant requests, each building the deny rules (every named entry is
+        # resolved): close to the default 20 s on the macOS 3.12 runner. The per-request cost is
+        # measured in PR #176 (S27 added 26 named entries: +17%, constant in the grants held).
+        run(scenario, deadline=60)
 
     def test_grants_that_are_used_up_do_not_count_against_the_cap(
         self, monkeypatch: pytest.MonkeyPatch

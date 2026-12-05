@@ -71,7 +71,14 @@ def test_a_folder_on_btrfs_is_snapshotted_read_only_and_put_back(volume: Path) -
             targets=taken,
         )
 
-        manager.restore(made, [opened])
+        # An undo opens the target again (by its stored identity), it does not reuse the descriptor
+        # the snapshot walked: on btrfs a directory listing through it misses what was made since.
+        # This test ran for the first time in S27's VM, which is how that was found.
+        again = stored(folder).open()
+        try:
+            manager.restore(made, [again])
+        finally:
+            again.close()
 
         assert (folder / "a.txt").read_text() == "alpha"
         assert (folder / "d" / "b.txt").read_text() == "beta"
