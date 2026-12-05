@@ -1144,3 +1144,41 @@ class TestTheHomesOfTheRules:
         rules = DenyRules.build(self.context(world, world.home, other))
 
         assert rules.check(resolve(other / "dot" / "cfg" / "x")) is not None
+
+
+class TestRelocatedXdgHomes:
+    """A config, data or state home moved out of the hidden entries is itself an entry (D33 (11))"""
+
+    def moved(self, world: World, **moved: Path) -> DenyRules:
+        home = world.home
+        context = DenyContext(
+            homes=(str(home),),
+            config_home=str(moved.get("config", home / ".config")),
+            data_home=str(moved.get("data", home / ".local" / "share")),
+            state_home=str(moved.get("state", home / ".local" / "state")),
+            cache_home=str(home / ".cache"),
+            runtime_dir=world.context.runtime_dir,
+        )
+        return DenyRules.build(context)
+
+    @pytest.mark.parametrize("which", ["config", "data", "state"])
+    def test_a_relocated_home_and_what_is_in_it_are_refused(self, world: World, which: str) -> None:
+        place = world.home / "cfg" / which
+        (place / "git").mkdir(parents=True)
+        rules = self.moved(world, **{which: place})
+
+        for path in (place, place / "git", place / "git" / "config"):
+            match = rules.check(resolve(path))
+            assert match is not None, path
+        assert rules.check(resolve(world.home / "Documents")) is None
+
+    def test_the_default_places_add_no_entry(self, world: World) -> None:
+        labels = {definition.label for definition in deny_entries(world.context)}
+
+        assert not {"$XDG_CONFIG_HOME", "$XDG_DATA_HOME", "$XDG_STATE_HOME"} & labels
+
+    def test_the_relation_of_a_hidden_entry_and_of_what_is_in_it(self, world: World) -> None:
+        (world.home / ".x" / "y").mkdir(parents=True)
+
+        assert relation_of(world, world.home / ".x") == ("hidden entries of the home", EQUAL)
+        assert relation_of(world, world.home / ".x" / "y") == ("hidden entries of the home", INSIDE)

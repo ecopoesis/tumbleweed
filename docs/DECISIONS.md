@@ -2805,7 +2805,7 @@ the review, a stored grant, ordinary places, and the VM test, where a shell that
 each is never asked and nothing is granted. Not covered (follow-ups if wanted):
 `~/.local/lib/python*/site-packages` is a hidden entry and so refused; `~/bin` is **not** hidden
 but Debian's default `~/.profile` puts it on `PATH`, so it is a named entry (`HOME_DENY`);
-`~/Library/LaunchAgents` (macOS login items) is not covered: macOS is not a broker target for the
+a **relocated** config, data or state home (`XDG_*_HOME` outside a hidden entry) is itself a deny entry, with what is in it (the class does not reach it); `~/Library/LaunchAgents` (macOS login items) is not covered: macOS is not a broker target for the
 kiosk and `Library/` has its own named entries; paths outside a home
 (`/etc`, a mount) are the system list's. The module also refuses a `settings` attribute named
 like a secret and a `key_file` in the store (or a link into it: `/nix/`, `/run/current-system`),

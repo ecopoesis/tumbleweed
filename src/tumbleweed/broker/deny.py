@@ -388,6 +388,12 @@ def _under(root: str, relative: str) -> str:
     return posixpath.join(root, relative)
 
 
+def _under_hidden(home: str, path: str) -> bool:
+    """Whether `path` is a hidden entry of `home`, or inside one (the class covers it)."""
+    relative = posixpath.relpath(path, home)
+    return not relative.startswith("..") and relative.startswith(".")
+
+
 def deny_entries(context: DenyContext) -> Iterator[DenyDefinition]:
     """Every entry of the deny list for `context`, in the order they are checked.
 
@@ -409,6 +415,15 @@ def deny_entries(context: DenyContext) -> Iterator[DenyDefinition]:
             if relative.startswith(prefix):
                 rest = relative.removeprefix(prefix)
                 yield DenyDefinition(f"${variable}/{rest}", _under(root, rest))
+    # A relocated config, data or state home outside the hidden entries of a home is not reached
+    # by the class (`HIDDEN_HOME_ENTRIES`): it is an entry itself (D33 (11)).
+    for variable, root in (
+        ("XDG_CONFIG_HOME", context.config_home),
+        ("XDG_DATA_HOME", context.data_home),
+        ("XDG_STATE_HOME", context.state_home),
+    ):
+        if not any(_under_hidden(home, root) for home in context.homes):
+            yield DenyDefinition(f"${variable}", root)
     if context.runtime_dir is not None:
         yield DenyDefinition("$XDG_RUNTIME_DIR", context.runtime_dir)
     for path in SYSTEM_DENY:

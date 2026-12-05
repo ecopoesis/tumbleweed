@@ -697,3 +697,11 @@ def test_the_systems_directories_are_searched_before_the_brokers_path(
     monkeypatch.setenv("PATH", str(tmp_path / "user"))
 
     assert BtrfsCli("btrfs")._program == str(system.resolve())  # noqa: SLF001
+
+
+def test_a_program_given_as_a_path_is_used_as_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tumbleweed.broker.snapshots import BTRFS_PROGRAM_ENV, BtrfsCli
+
+    monkeypatch.setenv(BTRFS_PROGRAM_ENV, "/nix/store/anchor/bin/btrfs")  # not consulted for a path
+
+    assert BtrfsCli("/opt/tools/btrfs")._program == "/opt/tools/btrfs"  # noqa: SLF001
