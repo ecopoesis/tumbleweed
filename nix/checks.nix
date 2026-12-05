@@ -6,10 +6,20 @@
   src,
   testsSource,
   kioskImage,
+  kioskSystem,
   self,
   package,
 }:
 let
+  lib = pkgs.lib;
+  # The assertions of the kiosk system with `settings` extended by `extra` (evaluated, not built).
+  failedWith =
+    extra:
+    builtins.filter (assertion: !assertion.assertion) (
+      (kioskSystem.extendModules {
+        modules = [ { services.tumbleweed.settings = extra; } ];
+      }).config.assertions
+    );
   scan = import ./secret-scan.nix { inherit pkgs; };
   names = import ./secret-names.nix { inherit (pkgs) lib; };
 in
@@ -96,6 +106,19 @@ in
       "README.md"
     ]);
     pkgs.runCommand "secret-names-follow-gitignore" { } "touch $out";
+
+  # `secretNamed` looks inside lists: a list of tables holding a secret-named key fails the
+  # evaluation of the module (S27 review, #181), and the same list with an innocent key does not.
+  # Evaluated, not built: the assertions fail the evaluation of the check.
+  settings-lists-are-searched-for-secrets =
+    assert builtins.any (assertion: lib.hasInfix "api_token" assertion.message) (failedWith {
+      extra.entries = [ { api_token = "x"; } ];
+    });
+    assert builtins.any (assertion: lib.hasInfix "password" assertion.message) (failedWith {
+      extra.entries = [ { inner = [ { password = "x"; } ]; } ];
+    });
+    assert failedWith { extra.entries = [ { colour = "green"; } ]; } == [ ];
+    pkgs.runCommand "settings-lists-are-searched-for-secrets" { } "touch $out";
 
   # The sandbox runtime: Python with Pillow and numpy starts as the sandbox starts it (`-I`:
   # no environment, no current directory), and its closure is only that.

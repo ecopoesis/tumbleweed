@@ -2808,14 +2808,23 @@ Every name is read (a few milliseconds for a heavy home: Steam, flatpak and brow
 under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
 names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
 home over a cap or that cannot be read **refuses every request inside it** (fail closed,
-`UNCHECKED_HOME`); the names directly in the home count towards the 100,000 too. **Two cases are
-skipped, not refused, because nothing can follow a link there:** a hidden sub-directory the user
-cannot search (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`) and one
-that is a broken FUSE mount (`ENOTCONN`, `EIO`, ...; a real directory, not a link); each is logged
-once naming the directory. A sub-directory that fails with `EACCES` and is neither the user's nor writable by them (root's
-`0750` or `--x`) is skipped as well: no link of the user's can be in it. **Fail closed:** a
-sub-directory the user owns or can write that can be searched (`x`) but not read (`r--` missing:
-a link inside can be followed by name and cannot be listed), an unreadable home, and any other
+`UNCHECKED_HOME`); the names directly in the home count towards the 100,000 too. **Three cases are
+skipped, not refused, and every one is of a directory the user does NOT own:** a hidden
+sub-directory that cannot be searched (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo
+docker login`), one that is neither writable by the user (root's `0750` or `--x`: no link of the
+user's can be in it), and one that is a broken FUSE mount (`ENOTCONN`, `EIO`, `ESTALE`, `ENODEV`:
+a mount of another user's, e.g. `allow_other`). Only the owner can change such a directory, so no
+link inside it can become live behind the check. Ownership is `stat`ed through a link (a relocated
+XDG home that is a link is judged by what it leads to). Each skip is logged once per
+`DenyRules` object, naming the directory, and logged again if the home recovers and fails again
+(1024 messages at most). **A directory the user owns is never skipped** (issue #181): a mode `000`
+directory, a mount of their own failing with `EIO`, or one that is dead (`ENOTCONN`: it cannot be
+`stat`ed, so no owner can be shown) refuses the whole home, because `chmod` or a remount makes a
+link inside live again, one the skip had not followed. The cost: a user's own locked or broken
+directory blocks grants anywhere in that home until it is fixed (`chmod u+rwx`, `fusermount -u`),
+and the journal's WARNING names it. **Fail closed:** any
+sub-directory the user owns, or can write, that cannot be listed (also with `x`, `r` missing: a
+link inside can be followed by name and cannot be listed), an unreadable home, and any other
 error. **What each place shows:** the model and the user see only the fixed text "the path is
 inside a protected location" (the refusal names the rule, never a path, and an unchecked home's
 entry is the fixed `home whose links are unchecked`); the audit log has the kind of the refusal

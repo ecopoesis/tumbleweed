@@ -550,7 +550,7 @@ class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error
 
 
 _FUSE_ERRORS: Final = frozenset({errno.ENOTCONN, errno.EIO, errno.ENODEV, errno.ESTALE})
-_SKIPPED: Final[set[str]] = set()  # the sub-directories skipped (and logged) so far
+_MAX_LOGGED: Final = 1024  # what one `DenyRules` remembers having logged
 
 
 def _scan_directory(
@@ -584,59 +584,80 @@ def _scan_directory(
     return directories
 
 
-def _not_the_users(directory: str) -> bool:
-    """The directory is neither owned by this user nor writable by them."""
+def _not_owned(directory: str) -> bool:
+    """The directory (what a link at that path points to, if it is one) belongs to another user.
+    A directory that cannot be examined (`ENOTCONN` of a dead FUSE mount, say) is taken to be
+    the user's: the caller then fails closed."""
     try:
-        return os.lstat(directory).st_uid != os.getuid() and not os.access(directory, os.W_OK)
+        return Path(directory).stat().st_uid != os.getuid()
     except OSError:
         return False
 
 
-def _scan_sub(directory: str, *, forms: list[DenyForm], budget: _Budget) -> list[str]:
-    """Scan a real hidden sub-directory of a home, skipping the two cases in which there is
-    nothing to refuse, and failing closed (`_Unchecked`) in every other.
+def _not_the_users(directory: str) -> bool:
+    """The directory is neither owned by this user nor writable by them."""
+    return _not_owned(directory) and not os.access(directory, os.W_OK)
 
-    - **No search permission** (`EACCES` and no `x` for this user: a root-owned `0700`
-      `~/.docker` from a `sudo docker login`): no process of this user can follow a link inside
-      it, so none can reach a target through it.
-    - **A broken FUSE mount** (`ENOTCONN`, `EIO`, ...: a stale `~/.gvfs`): a real directory of
-      the mount, not a link (it came from the listing as a directory, `follow_symlinks=False`),
-      so nothing in it leads out of it that a user process could follow either.
 
-    - **A directory the user neither owns nor can write** (root's `0750` or `--x` directory,
-      a future `~/.snapshots`): no link of the user's can be in it, since making one needs
-      write permission, and a link of someone else's is not the user's to follow out.
+def _scan_sub(
+    directory: str, *, forms: list[DenyForm], budget: _Budget, skipped: list[str]
+) -> list[str]:
+    """Scan a real hidden sub-directory of a home, skipping the cases in which there is nothing
+    to refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory
+    **the user does not own**; one they own that cannot be searched or listed (a mode `000`, a
+    FUSE mount of their own failing with `EIO`) refuses the home, because they can restore it
+    (`chmod`, a remount) and a link inside, not followed while it was skipped, is live again.
 
-    A directory the user owns, or can write, with `x` but not `r` is not skipped: a link inside
-    can be followed by name, and cannot be listed. The home itself never takes this path."""
+    - **Not the user's and not searchable** (`EACCES` and no `x` for this user: a root-owned
+      `0700` `~/.docker` from a `sudo docker login`): no process of this user can follow a link
+      inside it, and only its owner can change that.
+    - **Not the user's and not writable by them** (root's `0750` or `--x` directory, a future
+      `~/.snapshots`): no link of the user's can be in it, since making one needs write
+      permission, and a link of someone else's is not the user's to follow out.
+    - **Not the user's and a broken FUSE mount** (`ENOTCONN`, `EIO`, ...: a mount made by
+      another user, e.g. with `allow_other`): not a link (it came from the listing as a
+      directory, `follow_symlinks=False`), and only its owner can remount it. A mount of the
+      user's own fails closed, `ENOTCONN` too (and a dead mount cannot be `stat`ed to show who
+      owns it, so it is taken to be the user's): `fusermount -u` clears it.
+
+    A directory the user owns or can write, with `x` but not `r`, is not skipped either: a link
+    inside can be followed by name, and cannot be listed. The home itself never takes this
+    path. Each skip is appended to `skipped` (the caller logs it, once)."""
     try:
         return _scan_directory(directory, hidden_only=False, forms=forms, budget=budget)
     except _Unchecked as failure:
         cause = failure.cause
-        denied = isinstance(cause, PermissionError) and (
-            not os.access(directory, os.X_OK) or _not_the_users(directory)
-        )
-        if not (denied or cause.errno in _FUSE_ERRORS):
+        if isinstance(cause, PermissionError):
+            denied = _not_the_users(directory) or (
+                _not_owned(directory) and not os.access(directory, os.X_OK)
+            )
+        else:
+            denied = cause.errno in _FUSE_ERRORS and _not_owned(directory)
+        if not denied:
             raise
-        if directory not in _SKIPPED and len(_SKIPPED) < 1024:
-            _SKIPPED.add(directory)
-            _LOG.warning("%s is not listed for hidden links (%s): skipped", directory, cause)
+        skipped.append(f"{directory} is not listed for hidden links ({cause}): skipped")
         return []
 
 
-def _scan_home(home: str, xdg_roots: Sequence[str], forms: list[DenyForm], budget: _Budget) -> None:
+def _scan_home(
+    home: str,
+    xdg_roots: Sequence[str],
+    forms: list[DenyForm],
+    budget: _Budget,
+    skipped: list[str],
+) -> None:
     """The scan `DenyRules._link_forms` describes."""
     for hidden in _scan_directory(home, hidden_only=True, forms=forms, budget=budget):
         name = posixpath.basename(hidden)
         if name == ".cache":
             continue
-        children = _scan_sub(hidden, forms=forms, budget=budget)
+        children = _scan_sub(hidden, forms=forms, budget=budget, skipped=skipped)
         if name == ".local":
             for child in children:
                 if posixpath.basename(child) in ("share", "state", "bin"):
-                    _scan_sub(child, forms=forms, budget=budget)
+                    _scan_sub(child, forms=forms, budget=budget, skipped=skipped)
     for root in xdg_roots:
-        _scan_sub(root, forms=forms, budget=budget)
+        _scan_sub(root, forms=forms, budget=budget, skipped=skipped)
 
 
 @final
@@ -646,7 +667,7 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_home_paths", "_homes", "_snapshot", "_xdg_roots")
+    __slots__ = ("_entries", "_home_paths", "_homes", "_logged", "_snapshot", "_xdg_roots")
 
     def __init__(
         self,
@@ -659,6 +680,9 @@ class DenyRules:
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
         self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
+        # What was logged and not yet recovered, as (home, message): one line per problem until
+        # the home is clean again (shared by the copies `listed()` makes, one per request).
+        self._logged: set[tuple[str, str]] = set()
         self._snapshot: (
             tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]] | None
         ) = None
@@ -671,7 +695,8 @@ class DenyRules:
         if self._snapshot is not None:
             return self
         copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots)
-        copy._snapshot = self._link_forms()  # noqa: SLF001  (a copy of our own class)
+        copy._logged = self._logged  # noqa: SLF001
+        copy._snapshot = copy._link_forms()  # noqa: SLF001  (a copy of our own class)
         return copy
 
     def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]]:
@@ -697,18 +722,27 @@ class DenyRules:
         unchecked: list[tuple[tuple[str, ...], str]] = []
         for home in self._home_paths:
             budget = _Budget()
+            messages: list[str] = []
             try:
-                _scan_home(home, self._xdg_roots, forms, budget)
+                _scan_home(home, self._xdg_roots, forms, budget, messages)
             except _Unchecked as failure:
                 # The directory is named in the journal only: the entry is fixed text (it reaches
                 # the model in the refusal, which names the rule and never a path).
-                if str(failure) not in _SKIPPED:
-                    if len(_SKIPPED) < 1024:
-                        _SKIPPED.add(str(failure))
-                    _LOG.warning("home %s could not be checked for hidden links: %s", home, failure)
+                messages.append(f"home {home} could not be checked for hidden links: {failure}")
                 for form in _forms_of("home", home):
                     unchecked.append((form.folded, UNCHECKED_HOME))
+            self._log_once(home, messages)
         return tuple(forms), tuple(unchecked)
+
+    def _log_once(self, home: str, messages: list[str]) -> None:
+        """Log what is new in `messages` for `home`, and forget what no longer happens there, so
+        a home that recovers and fails again is logged again."""
+        current = {(home, message) for message in messages}
+        self._logged -= {key for key in self._logged if key[0] == home and key not in current}
+        for key in current - self._logged:
+            if len(self._logged) < _MAX_LOGGED:
+                self._logged.add(key)
+                _LOG.warning("%s", key[1])
 
     def _linked(
         self,
