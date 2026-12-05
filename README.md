@@ -639,6 +639,13 @@ at the password starts the Tumbleweed kiosk). If the shell hangs, log in at `Ctr
 `loginctl terminate-user tumbleweed`. There is no sshd and no sudo; the firewall is NixOS's
 default (closed).
 
+**Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
+entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to, nor to
+a folder that contains such a target: if `~/.local/share/Steam` is a link to `~/Games/Steam`, then
+`~/Games` cannot be granted either (grant `~/Games/Other` instead). The prompt is not even shown;
+the reason is in the broker's journal (`journalctl --user -u tumbleweed-broker`) and its audit log
+(`~/.local/share/tumbleweed/broker/audit.jsonl`, the entry's `reason`).
+
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own
 file: open the terminal in the shell and `install -m 0600 /dev/stdin
 ~/.config/tumbleweed/api-key`, paste the key, press `Ctrl+D`): it never goes in the Nix store, the

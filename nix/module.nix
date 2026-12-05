@@ -298,7 +298,9 @@ let
       sleep 1 &
       wait $! || true
     done
-    # Cage is gone (a crash): what it started is not left behind in the session.
+    # Cage is gone (a crash): what it started is not left behind in the session. A TERM now must
+    # not cut this short (end_session would list nothing: Cage's children are orphans by now).
+    trap "" TERM HUP
     end_listed "$known"
     wait "$cage" || true
   '';

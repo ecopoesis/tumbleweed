@@ -1469,3 +1469,19 @@ class TestTheLinkFormFallback:
         monkeypatch.setattr(Path, "readlink", fault)
 
         assert _link_form(str(link)) is None
+
+
+class TestALinkInTheLocalBinDirectory:
+    def test_a_link_in_local_bin_to_an_outside_target_is_refused_with_its_parent(
+        self, world: World
+    ) -> None:
+        local = world.home / ".local"
+        (local / "bin").mkdir(parents=True, exist_ok=True)
+        target = world.home / "tools" / "bin" / "x"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\n")
+        (local / "bin" / "x").symlink_to(target)  # directly in ~/.local/bin, a real directory
+
+        assert relation_of(world, target) is not None
+        assert relation_of(world, target.parent) is not None  # its parent contains it
+        assert relation_of(world, world.home / "Documents") is None

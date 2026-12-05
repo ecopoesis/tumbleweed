@@ -423,7 +423,9 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(greeter_login(), "tumbleweed")
         machine.succeed("pkill -STOP -u ${user} -f tumbleweed-shell")
         machine.succeed("pkill -TERM cage")
-        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)
+        # the launcher waits three samples, then 5 s of grace for a stopped shell: 60 s is for
+        # a slow runner (17 s on a fast one)
+        machine.wait_until_succeeds("pgrep -x tuigreet", timeout=60)
         machine.wait_until_fails("pgrep -u ${user} -f 'tumbleweed-shell|bin/cage|foot'", timeout=20)
 
     with subtest("VT2 has a login that takes the chosen password and refuses another"):
