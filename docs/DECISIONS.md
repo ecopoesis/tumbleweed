@@ -2796,7 +2796,9 @@ derived entries do). **A hidden entry that is a symbolic link counts as its targ
 at every check the rules list each home once (capped at 4096 entries), resolve each hidden link, and
 refuse a request that is or is inside a target, by identity and by text, so a link made after the
 broker started is caught; a stored grant is compared by the targets' text. The target's parent
-(`~/dotfiles`) stays grantable. The one file-system read of the otherwise pure decision is that
+(`~/dotfiles`) stays grantable. Every name of the home is read (a few milliseconds for tens of
+thousands); only the number of links resolved is capped (64), and a home with more, or that cannot
+be listed, **refuses every request inside it** (fail closed, `UNCHECKED_HOME`). The one file-system read of the otherwise pure decision is that
 listing. `~` itself was already refused as the ancestor of those entries. Ordinary
 places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
 tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace
@@ -2816,8 +2818,9 @@ used only if every part of the resolved way is root's alone (see (4)).
 from the second console, the README's way out of a hung shell) waits for its child, and the shell
 waits for the compositor: nothing ends and the screen is black (found in review, reproduced in the
 VM). Cage is therefore not `exec`'d by the session command: the launcher runs it as a child, and
-on TERM or HUP, or when it sees Cage waiting for its child (`/proc/<pid>/wchan` is `do_wait`, which
-Cage reaches only after being asked to stop), it ends the session's processes (parents first, so
+on TERM or HUP, or when it sees Cage waiting for its child on three samples a second apart (`/proc/<pid>/wchan` is
+`do_wait`, which Cage reaches for good only after being asked to stop; one sample may be a reaped
+helper), it ends the session's processes (parents first, so
 that the session script does not start `foot` against a compositor that is going away; it also
 skips `foot` after status 143 or 129) and then Cage. The VM test SIGTERMs Cage and expects the
 greeter within 30 s. The last resort remains `loginctl terminate-user <user>` (README). The
