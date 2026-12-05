@@ -406,7 +406,7 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(greeter_login(), "tumbleweed")
 
     with subtest("a SIGTERM to Cage ends the session: the greeter is back (the second console's pkill cage)"):
-        machine.succeed("pkill -TERM -x cage")
+        machine.succeed("pkill -TERM cage")
         machine.wait_until_succeeds("pgrep -x tuigreet", timeout=30)
         machine.fail("pgrep -u ${user} -f 'bin/cage|tumbleweed-shell|foot'")
         machine.screenshot("after-cage-term")

@@ -2703,7 +2703,7 @@ a second boot) and proves, in the PLAN's order: the kiosk session starts the she
 (`SIGKILL`) yields `foot`; the fallback Sway session and the kiosk are offered (the `.desktop`
 files greetd's greeter reads), the greeter takes the chosen password (blanks kept) and starts the kiosk
 by default (Enter), and Sway through the greeter's session choice; VT2 takes the chosen password
-and refuses another; a SIGTERM to Cage (what `pkill cage` from VT2 sends) ends the session and the
+and refuses another; a SIGTERM to Cage (what `pkill cage` from VT2 sends; Cage's process is `.cage-wrapped`) ends the session and the
 greeter comes back (see (12)); the broker service runs as the user, as the only broker, started by the
 user manager, the shell holding `TUMBLEWEED_BROKER_SPAWN=0`; a sandboxed run succeeds through the
 installed broker; a write run followed by an undo restores the files; home is btrfs, a subvolume,
