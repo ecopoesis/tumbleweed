@@ -1908,26 +1908,33 @@ class TestAllowNamesTheTarget:
         assert unchecked == b"swapped"  # without `expect` nothing would have noticed
 
 
-class TestTheHomesAreListedOncePerDecision:
+class TestTheFileSystemCostOfADecisionDoesNotGrowWithTheGrants:
     """Each stored grant is re-checked by text, and the deny rules read the homes for hidden
-    links: a task with 64 grants must not read them 64 times (it timed out a CI request)."""
+    links: a task with 64 grants must not read them 64 times (it timed out a CI request). Every
+    file-system call of a decision is counted, not only `scandir`: one decision costs the same
+    with 1 grant as with 64."""
 
-    def scandirs_during(self, monkeypatch: pytest.MonkeyPatch, call: object) -> int:
-        count = 0
-        real = os.scandir
+    CALLS = ("scandir", "lstat", "stat", "readlink", "access", "open", "fstat", "listdir")
 
-        def counting(path: object) -> object:
-            nonlocal count
-            count += 1
-            return real(path)  # type: ignore[call-overload]  # a test double of os.scandir
+    def calls_during(self, call: object) -> dict[str, int]:
+        counts = dict.fromkeys(self.CALLS, 0)
+        with pytest.MonkeyPatch.context() as patch:  # undone at the end: one count per call
+            for name in self.CALLS:
+                real = getattr(os, name)
 
-        monkeypatch.setattr(os, "scandir", counting)
-        assert callable(call)
-        call()
-        return count
+                def counting(
+                    *args: object, _name: str = name, _real: object = real, **kwargs: object
+                ) -> object:
+                    counts[_name] += 1
+                    return _real(*args, **kwargs)  # type: ignore[operator]  # a test double
 
-    def test_many_grants_cost_the_same_listing_as_one(
-        self, world: World, task: TaskState, monkeypatch: pytest.MonkeyPatch
+                patch.setattr(os, name, counting)
+            assert callable(call)
+            call()
+        return counts
+
+    def test_many_grants_cost_the_same_file_system_calls_as_one(
+        self, world: World, task: TaskState
     ) -> None:
         grants: list[Grant] = []
         for number in range(64):
@@ -1940,13 +1947,13 @@ class TestTheHomesAreListedOncePerDecision:
         def decide_with(held: list[Grant]) -> object:
             return lambda: decide(task, held, asking, rules=world.rules, now=NOW)
 
-        one = self.scandirs_during(monkeypatch, decide_with(grants[:1]))
-        many = self.scandirs_during(monkeypatch, decide_with(grants))
+        one = self.calls_during(decide_with(grants[:1]))
+        many = self.calls_during(decide_with(grants))
 
-        assert one > 0
+        assert one["scandir"] > 0
         assert many == one
 
         def select_with() -> object:
             return lambda: select_grants(task, run_context(), grants, rules=world.rules, now=NOW)
 
-        assert self.scandirs_during(monkeypatch, select_with()) == one
+        assert self.calls_during(select_with()) == one
