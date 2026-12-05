@@ -33,7 +33,7 @@ home to follow the links that lead out of the hidden namespace to their targets 
 _link_forms`, D33 (11)): the home, the direct children of each real hidden directory (not
 `~/.cache`) and of `~/.local/share`, `~/.local/state` and `~/.local/bin`. Names only (`os.scandir`,
 no `stat` per entry); a few milliseconds for a heavy home (Steam, flatpak and browsers under
-`~/.local/share`), and the caps are 100,000 names and 512 links per home and check. A home that
+`~/.local/share`), and the caps are 100,000 names and 1024 links per home and check. A home that
 cannot be read, or is over a cap, refuses every request inside it. A link deeper than the direct
 children of a hidden directory (`~/.config/a/b -> elsewhere`) is not followed.
 
@@ -290,7 +290,7 @@ _XDG: Final = (
 _DATA_VOLUME: Final = ("system", "volumes", "data")  # folded, as the forms hold them
 _MAX_HOMES: Final = 4
 _MAX_ENTRIES: Final = 100_000  # names read per home and check, over every directory scanned
-_MAX_LINKS: Final = 512  # links resolved per home and check; past either cap the home is unchecked
+_MAX_LINKS: Final = 1024  # links resolved per home and check; past either cap the home is unchecked
 _MAX_EXTRA: Final = 64
 _LABEL_PATTERN: Final = r"[ -~]{1,64}"  # printable ASCII: a label goes into logs and prompts
 
@@ -588,7 +588,7 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_home_paths", "_homes", "_xdg_roots")
+    __slots__ = ("_entries", "_home_paths", "_homes", "_snapshot", "_xdg_roots")
 
     def __init__(
         self,
@@ -601,6 +601,18 @@ class DenyRules:
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
         self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
+        self._snapshot: tuple[tuple[DenyForm, ...], tuple[tuple[str, ...], ...]] | None = None
+
+    def listed(self) -> Self:
+        """These rules with the homes listed **now** and kept: for one decision or selection that
+        checks many paths (a task holds up to 64 grants, each re-checked), so that each home is
+        read once, not once per path. A fresh `listed()` per request still sees a link made after
+        the rules were built; this object must not be kept across requests."""
+        if self._snapshot is not None:
+            return self
+        copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots)
+        copy._snapshot = self._link_forms()  # noqa: SLF001  (a copy of our own class)
+        return copy
 
     def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[str, ...], ...]]:
         """The forms of the targets of the links that point out of the hidden namespace, and the
@@ -619,6 +631,8 @@ class DenyRules:
         otherwise create. More than `_MAX_ENTRIES` names or `_MAX_LINKS` links in a home, or a
         directory that cannot be read (anything but "it is not there"), makes the home
         **unchecked: every request inside it is refused** (`UNCHECKED_HOME`)."""
+        if self._snapshot is not None:
+            return self._snapshot
         forms: list[DenyForm] = []
         unchecked: list[tuple[str, ...]] = []
         for home in self._home_paths:

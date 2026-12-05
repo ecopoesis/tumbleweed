@@ -2802,8 +2802,12 @@ refuses the text of its target (made absolute against the link, normalised, its 
 resolved), which a grant could otherwise create. The target's parent (`~/dotfiles`) stays
 grantable. Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
 under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
-names and 512 links** per home and check; a home over a cap or that cannot be read **refuses
-every request inside it** (fail closed, `UNCHECKED_HOME`). **Not covered:** a link deeper than
+names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
+home over a cap or that cannot be read **refuses every request inside it** (fail closed,
+`UNCHECKED_HOME`). The user sees the ordinary "the path is inside a protected location"; the
+reason is in the audit log (the entry `home whose links are unchecked`) and the broker's journal
+(`home ... could not be checked for hidden links`). Each decision or selection reads the homes
+once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link deeper than
 that (`~/.config/a/b -> elsewhere`): #180. The one file-system read of the otherwise pure
 decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary
 places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a

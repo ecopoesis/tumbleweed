@@ -1199,7 +1199,7 @@ class TestAHomeThatCannotBeChecked:
         assert relation_of(world, target / "nvim") == ("hidden entries of the home", INSIDE)
 
     def test_more_links_than_are_resolved_refuse_the_whole_home(self, world: World) -> None:
-        for number in range(600):
+        for number in range(1100):
             (world.home / f".link{number}").symlink_to(world.home / "Documents")
 
         assert relation_of(world, world.home / "Photos") == (self.UNCHECKED, INSIDE)

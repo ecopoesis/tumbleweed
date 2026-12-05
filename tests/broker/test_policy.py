@@ -1906,3 +1906,47 @@ class TestAllowNamesTheTarget:
 
         assert raised.value.fault is PathFault.IDENTITY_MISMATCH
         assert unchecked == b"swapped"  # without `expect` nothing would have noticed
+
+
+class TestTheHomesAreListedOncePerDecision:
+    """Each stored grant is re-checked by text, and the deny rules read the homes for hidden
+    links: a task with 64 grants must not read them 64 times (it timed out a CI request)."""
+
+    def scandirs_during(self, monkeypatch: pytest.MonkeyPatch, call: object) -> int:
+        count = 0
+        real = os.scandir
+
+        def counting(path: object) -> object:
+            nonlocal count
+            count += 1
+            return real(path)  # type: ignore[call-overload]  # a test double of os.scandir
+
+        monkeypatch.setattr(os, "scandir", counting)
+        assert callable(call)
+        call()
+        return count
+
+    def test_many_grants_cost_the_same_listing_as_one(
+        self, world: World, task: TaskState, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        grants: list[Grant] = []
+        for number in range(64):
+            directory = world.home / f"d{number}"
+            directory.mkdir()
+            grant, task = issued(world, task, directory)
+            grants.append(grant)
+        asking = request(task.task, world.home / "d0" / "x")
+
+        def decide_with(held: list[Grant]) -> object:
+            return lambda: decide(task, held, asking, rules=world.rules, now=NOW)
+
+        one = self.scandirs_during(monkeypatch, decide_with(grants[:1]))
+        many = self.scandirs_during(monkeypatch, decide_with(grants))
+
+        assert one > 0
+        assert many == one
+
+        def select_with() -> object:
+            return lambda: select_grants(task, run_context(), grants, rules=world.rules, now=NOW)
+
+        assert self.scandirs_during(monkeypatch, select_with()) == one
