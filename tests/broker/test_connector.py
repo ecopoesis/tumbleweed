@@ -146,6 +146,7 @@ class TestTheHeartbeat:
         async def scenario() -> None:
             async with running() as rig:
                 pings = 0
+                third = asyncio.Event()
                 real_call = None
                 client = await BrokerClient.connect(
                     rig.socket, heartbeat=timedelta(milliseconds=50)
@@ -156,11 +157,15 @@ class TestTheHeartbeat:
                 async def counting(*args: object, **kwargs: object) -> object:
                     nonlocal pings
                     pings += 1
+                    if pings >= 3:
+                        third.set()
                     return await real_call(*args, **kwargs)  # type: ignore[arg-type]  # forwards its arguments
 
                 client.connection.call = counting  # type: ignore[method-assign,assignment]  # a seam to count
 
-                await asyncio.sleep(0.4)
+                # Wait for the condition, not a fixed window: a loaded host stretches the sleeps.
+                async with asyncio.timeout(30):
+                    await third.wait()
 
                 assert pings >= 3
                 assert not client.is_closed
