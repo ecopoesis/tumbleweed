@@ -356,24 +356,48 @@ def _validate_table(
         model.model_validate_json(json.dumps(table))
     except ValidationError as exc:
         raise ValueError(_reason(_problems(exc, model, path, {}), source)) from None
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{str(exc)[:100]} (in {source})") from None
+    except (TypeError, ValueError):
+        raise ValueError(_UNUSABLE_VALUE.format(source=source)) from None
 
 
-_TOML_NAMES = re.compile(
-    r"^(?:Cannot declare|Cannot mutate immutable namespace|Cannot redefine namespace"
-    r"|Duplicate inline table key) .*?(?P<where> \(at (?:line \d+, column \d+|end of document)\))$",
-    re.DOTALL,
+# The parser messages known to quote nothing of the input. Others (some quote a key or table name,
+# which may be a pasted secret; some quote a character) are replaced by a generic one: a new
+# Python version's new message must not leak until someone has looked at it.
+_TOML_QUOTES_NOTHING: Final = (
+    "Invalid statement",
+    "Expected newline or end of document after a statement",
+    "Expected ']' at the end of a table declaration",
+    "Expected ']]' at the end of an array declaration",
+    "Expected '=' after a key in a key/value pair",
+    "Invalid initial character for a key part",
+    "Unclosed array",
+    "Unclosed inline table",
+    "Unescaped '\\' in a string",
+    "Invalid hex value",
+    "Escaped character is not a Unicode scalar value",
+    "Unterminated string",
+    "Invalid date or datetime",
+    "Invalid value",
+    "Cannot overwrite a value",
 )
+_TOML_POSITION = r"\(at (?:line \d+, column \d+|end of document)\)"
+_TOML_SAFE = re.compile(
+    "^(?P<msg>"
+    + "|".join(re.escape(m) for m in _TOML_QUOTES_NOTHING)
+    + f") (?P<where>{_TOML_POSITION})$"
+)
+_TOML_WHERE = re.compile(rf" (?P<where>{_TOML_POSITION})$")
 
 
 def _toml_reason(exc: tomllib.TOMLDecodeError) -> str:
-    """The parser's message, except that where it quotes a key or table name (which may be a
-    pasted secret) it says so without the name."""
+    """The parser's message if it is on the list of those that quote nothing of the input, else
+    "a syntax error" and the position (digits only)."""
     text = str(exc)
-    if match := _TOML_NAMES.match(text):
-        return f"a key or table is declared twice or redefined{match['where']}"
-    return text[:200]
+    if match := _TOML_SAFE.match(text):
+        return f"{match['msg']} {match['where']}"
+    if match := _TOML_WHERE.search(text):
+        return f"a syntax error {match['where']}"
+    return "a syntax error"
 
 
 def parse_config(text: str, environ: Mapping[str, str], *, source: str) -> TumbleweedConfig:

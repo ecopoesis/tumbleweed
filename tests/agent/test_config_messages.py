@@ -5,6 +5,7 @@ The names a message may hold are the model's own fields; everything else is "an 
 [table]". The secret-looking name here is what #207 is about."""
 
 import logging
+import tomllib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -129,26 +130,72 @@ class TestNoKeyNameIsEchoed:
 
 class TestTomlParserMessages:
     @pytest.mark.parametrize(
-        "text",
+        ("text", "raw"),
         [
-            f"[agent.{CANARY}]\n[agent.{CANARY}]\n",
-            f"[agent]\n{CANARY} = 1\n[agent.{CANARY}.x]\n",
-            f"[agent]\nx = {{ {CANARY} = 1, {CANARY} = 2 }}\n",
-            f"[agent]\n{CANARY} = 1\n{CANARY} = 2\n",
-            f"[agent]\nx = 1\n[agent.x.{CANARY}]\n",
+            (f"[agent.{CANARY}]\n[agent.{CANARY}]\n", "Cannot declare"),
+            (f"[agent]\nx = {{ {CANARY} = 1, {CANARY} = 2 }}\n", "Duplicate inline table key"),
+            (
+                f'[agent]\n"{CANARY}" = {{a=1}}\n"{CANARY}".b = 1\n',
+                "Cannot mutate immutable namespace",
+            ),
+            (
+                f'[agent."{CANARY}"]\na=1\n[agent]\n"{CANARY}".b = 1\n',
+                "Cannot redefine namespace",
+            ),
         ],
     )
-    def test_a_repeated_name_is_not_quoted_back(self, text: str) -> None:
-        # Mutant: `str(exc)`, which tomllib fills with "Cannot declare ('agent', '<name>') twice".
+    def test_a_message_that_quotes_a_name_is_not_passed_on(self, text: str, raw: str) -> None:
+        # Mutant: passing the parser's text through, or a list that misses one of its messages.
+        # The raw message is checked too, so a case cannot slide to a harmless parser message.
+        with pytest.raises(tomllib.TOMLDecodeError) as parsed:
+            tomllib.loads(text)
+        assert str(parsed.value).startswith(raw)
+        assert CANARY in str(parsed.value)
+
         message = refused(text)
 
         assert "not valid TOML" in message
         assert CANARY not in message
-        assert "(at line" in message  # the position is kept: that is what finds the mistake
+        assert "a syntax error (at line " in message  # the position is kept: it finds the mistake
 
-    def test_other_parser_messages_are_kept(self) -> None:
-        # Mutant: a blanket replacement of every parser message.
-        assert "Expected '='" in refused("this is not toml\n")
+    def test_a_message_not_on_the_list_is_replaced_whatever_it_says(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Mutant: a block list again (an unknown, new parser message would pass through).
+        def loads(text: str) -> dict[str, object]:
+            raise tomllib.TOMLDecodeError(
+                f"Brand new complaint about {CANARY} (at line 3, column 4)"
+            )
+
+        monkeypatch.setattr(tomllib, "loads", loads)
+
+        message = refused("")
+
+        assert CANARY not in message
+        assert "Brand new" not in message
+        assert "a syntax error (at line 3, column 4)" in message
+
+    def test_a_message_without_a_position_is_replaced_too(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def loads(text: str) -> dict[str, object]:
+            raise tomllib.TOMLDecodeError(f"complaint about {CANARY}")
+
+        monkeypatch.setattr(tomllib, "loads", loads)
+
+        assert CANARY not in refused("")
+
+    @pytest.mark.parametrize(
+        ("text", "kept"),
+        [
+            ("this is not toml\n", "Expected '=' after a key in a key/value pair (at line 1"),
+            ("[agent\n", "Expected ']' at the end of a table declaration"),
+            ("[agent]\nx = \n", "Invalid value"),
+            ("[agent]\nx = 1\nx = 2\n", "Cannot overwrite a value"),
+        ],
+    )
+    def test_the_listed_messages_are_kept(self, text: str, kept: str) -> None:
+        assert kept in refused(text)
 
 
 class TestWhereAProblemIs:
