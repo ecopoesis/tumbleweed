@@ -31,14 +31,15 @@ held under `/System/Volumes/Data`, where the data volume is mounted and from whe
 Cost. `check` and `check_text` are not pure: each reads the names in the directories of every
 home that can hold a link out of the hidden namespace (`DenyRules._link_forms`, D33 (11)): the
 home, and each real hidden directory (not `~/.cache`; of `~/.local` only `share`, `state` and
-`bin`) down to `_MAX_DEPTH` (4) levels, so `~/.config/a/b/c/d` is looked at and
-`~/.config/a/b/c/d/e` is not. Names only (`os.scandir` of a directory opened once, no `stat` per
-entry): a decision costs 24 ms on a developer home (5,000 names; 21 ms at three levels) and
-59 ms on a fake heavy one (16,000 names: 200 apps in `~/.config`, Steam, a cargo registry; 42 ms at
-three levels), and the caps are 100,000 names and 4096 links per home and check. A home that
-cannot be read, or is over a cap, refuses every request inside it. A link deeper than that is not
-followed. The name cap counts every name read, regular files at the deepest level too: it bounds
-the `readdir` work, and the deepest level is where most names are.
+`bin`) down to `_MAX_DEPTH` (4) levels, and to `_DEEP_DEPTH` (8) below those through narrow
+directories only (`~/.config/nvim/pack/x/start/plugin`; `_walk`). Names only (`os.scandir` of a
+directory opened once, no `stat` per entry): a decision costs 29 ms on a developer home (5,000
+names, 3,000 of them below level 4; 25 ms before #203) and 59 ms on a fake heavy one (16,000 names:
+200 apps in `~/.config`, Steam, a cargo registry), and the caps are 100,000 names and 4096 links
+per home and check (20,000 and 1,024 more below level 4, which stop that walk and refuse nothing).
+A home that cannot be read, or is over a cap of levels 1 to 4, refuses every request inside
+it. A link deeper than that is not followed. The name cap counts every name read, regular files at
+the deepest level too: it bounds the `readdir` work, and the deepest level is where most names are.
 
 Limits.
 
@@ -56,6 +57,7 @@ Limits.
 
 import contextlib
 import errno
+import itertools
 import logging
 import os
 import platform
@@ -63,7 +65,7 @@ import posixpath
 import pwd
 import stat
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -519,11 +521,28 @@ def _forms_of(label: str, literal: str) -> tuple[DenyForm, ...]:
 class _Budget:
     """What one check of one home may read: names and links (`_MAX_ENTRIES`, `_MAX_LINKS`)."""
 
-    __slots__ = ("entries", "links")
+    __slots__ = (
+        "app_entries",
+        "app_stopped",
+        "deep_entries",
+        "deep_links",
+        "entries",
+        "links",
+        "stopped",
+    )
 
     def __init__(self) -> None:
         self.entries = 0
         self.links = 0
+        # Levels below `_MAX_DEPTH` are counted apart, so that they can never push a home over the
+        # caps above, which refuse it: running out of these stops the deep walk only.
+        self.deep_entries = 0
+        self.deep_links = 0
+        self.stopped = False
+        # ... and a tree that is big in itself (`node_modules` under `~/.config/tool`) may use only
+        # its own share, the one of the directory at level 2, so it cannot starve the rest
+        self.app_entries = 0
+        self.app_stopped = False
 
 
 def _link_form(path: str) -> DenyForm | None:
@@ -568,7 +587,18 @@ _MAX_LOGGED: Final = 1024  # problems a `SkipLog` remembers having logged, in al
 
 _DIRECTORY: Final = os.O_DIRECTORY | os.O_CLOEXEC
 _O_PATH: Final = getattr(os, "O_PATH", None)  # Linux: a descriptor that needs no permission
-_MAX_DEPTH: Final = 4  # levels below each hidden directory whose names are read (see _link_forms)
+_MAX_DEPTH: Final = 4  # levels below each hidden directory always read (see _link_forms)
+# Below `_MAX_DEPTH`, to `_DEEP_DEPTH` levels, nothing is entered under a directory (from level
+# `_GATE_FROM` on) with more than `_MAX_FANOUT` real subdirectories. `_MAX_DEEP_ENTRIES` names and
+# `_MAX_DEEP_LINKS` links are read there per home and check (`_MAX_DEEP_APP` names in each
+# directory at level 2), then that walk stops, in that directory or in the home (it refuses
+# nothing: D33 (11)).
+_DEEP_DEPTH: Final = 8
+_MAX_FANOUT: Final = 24
+_GATE_FROM: Final = 3  # the first level whose width closes the deep walk below it (`_walk`)
+_MAX_DEEP_ENTRIES: Final = 20_000
+_MAX_DEEP_APP: Final = 4_000
+_MAX_DEEP_LINKS: Final = 1024
 
 
 class _Dir(NamedTuple):
@@ -850,8 +880,23 @@ def _open_anchor(
     return None
 
 
+class _DeepStop(Exception):  # noqa: N818  (a condition of a scan, not an error to report)
+    """The names or links read past `_MAX_DEPTH` reached their own cap in `directory`: of the
+    home, or only of the directory at level 2 that holds it (`app`)."""
+
+    def __init__(self, directory: str, what: str, *, app: bool = False) -> None:
+        super().__init__(f"{directory!r}: too many {what} below level {_MAX_DEPTH}")
+        self.app = app
+
+
 def _list_directory(
-    anchor: _Dir, directory: str, *, hidden_only: bool, forms: _Forms, budget: _Budget
+    anchor: _Dir,
+    directory: str,
+    *,
+    hidden_only: bool,
+    forms: _Forms,
+    budget: _Budget,
+    deep: bool = False,
 ) -> list[str]:
     """Collect the forms of the links directly in the open directory (only the hidden names if
     `hidden_only`); the names of the real directories found are returned. A directory that is
@@ -861,16 +906,45 @@ def _list_directory(
         raise _Unchecked(directory, PermissionError(errno.EACCES, "cannot be read"))
     try:
         with os.scandir(anchor.fd) as listing:  # `fd` is set when `listable`
-            for entry in listing:
-                budget.entries += 1
-                if budget.entries > _MAX_ENTRIES:
-                    raise _Unchecked(directory, OSError(errno.E2BIG, "too many names"))
+            if deep:
+                # All or nothing: what a directory below `_MAX_DEPTH` contributes does not depend
+                # on the order the file system lists it in (`_descend` goes in name order), so
+                # a decision with a warm cache and one with a cold cache see the same.
+                found = list(
+                    itertools.islice(
+                        listing,
+                        min(
+                            _MAX_DEEP_ENTRIES - budget.deep_entries,
+                            _MAX_DEEP_APP - budget.app_entries,
+                        )
+                        + 1,
+                    )
+                )
+                links = sum(each.is_symlink() for each in found)
+                if budget.app_entries + len(found) > _MAX_DEEP_APP:
+                    raise _DeepStop(directory, "names", app=True)
+                if budget.deep_entries + len(found) > _MAX_DEEP_ENTRIES:
+                    raise _DeepStop(directory, "names")
+                if budget.deep_links + links > _MAX_DEEP_LINKS:
+                    raise _DeepStop(directory, "links")
+                budget.deep_entries += len(found)
+                budget.app_entries += len(found)
+                budget.deep_links += links
+                entries: Iterable[os.DirEntry[str]] = found
+            else:
+                entries = listing
+            for entry in entries:
+                if not deep:
+                    budget.entries += 1
+                    if budget.entries > _MAX_ENTRIES:
+                        raise _Unchecked(directory, OSError(errno.E2BIG, "too many names"))
                 if hidden_only and not entry.name.startswith("."):
                     continue
                 if entry.is_symlink():
-                    budget.links += 1
-                    if budget.links > _MAX_LINKS:
-                        raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
+                    if not deep:
+                        budget.links += 1
+                        if budget.links > _MAX_LINKS:
+                            raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
                     link = posixpath.join(directory, entry.name)
                     forms.add_link(link)
                 elif entry.is_dir(follow_symlinks=False):
@@ -899,7 +973,13 @@ def _not_the_users(anchor: _Dir) -> bool:
 
 
 def _scan_sub(
-    anchor: _Dir, directory: str, *, forms: _Forms, budget: _Budget, skipped: list[str]
+    anchor: _Dir,
+    directory: str,
+    *,
+    forms: _Forms,
+    budget: _Budget,
+    skipped: list[str],
+    deep: bool = False,
 ) -> list[str]:
     """List an open real directory below a home, skipping the cases in which there is nothing to
     refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory **the
@@ -923,7 +1003,9 @@ def _scan_sub(
     either: a link inside can be followed by name, and cannot be listed. Each skip is appended to
     `skipped` (the caller logs it, once)."""
     try:
-        return _list_directory(anchor, directory, hidden_only=False, forms=forms, budget=budget)
+        return _list_directory(
+            anchor, directory, hidden_only=False, forms=forms, budget=budget, deep=deep
+        )
     except _Unchecked as failure:
         cause = failure.cause
         if isinstance(cause, PermissionError):
@@ -939,60 +1021,110 @@ def _scan_sub(
 def _walk(
     anchor: _Dir,
     directory: str,
-    levels: int,
+    level: int,
     *,
     forms: _Forms,
     budget: _Budget,
     skipped: list[str],
     skip: frozenset[str] = frozenset(),
+    narrow: bool = True,
 ) -> None:
-    """Scan the open directory, then each real directory in it, `levels` levels in all: with 1,
-    only the names directly in it. The paths in `skip` are not walked."""
-    names = _scan_sub(anchor, directory, forms=forms, budget=budget, skipped=skipped)
-    if levels > 1:
-        _descend(
-            anchor,
-            directory,
-            names,
-            levels - 1,
-            forms=forms,
-            budget=budget,
-            skipped=skipped,
-            record_swaps=True,
-            skip=skip,
-        )
+    """Scan the open directory, which is at `level` (1: the names directly in the hidden
+    directory), then each real directory in it. Down to `_MAX_DEPTH` every directory is entered
+    and any failure refuses the home. Below that (to `_DEEP_DEPTH`) a directory is entered only
+    if no directory above it from level `_GATE_FROM` on has more than `_MAX_FANOUT` real
+    subdirectories (`narrow`; the names of a directory are read whatever it has), and a failure
+    there, or the deep caps, stops the deep walk and refuses nothing: what is found stays, and so
+    does everything above (D33 (11)). The paths in `skip` are not walked."""
+    deep = level > _MAX_DEPTH
+    if deep:
+        try:
+            names = _scan_sub(
+                anchor, directory, forms=forms, budget=budget, skipped=skipped, deep=True
+            )
+        except _DeepStop as stop:
+            if stop.app:
+                budget.app_stopped = True
+            else:
+                budget.stopped = True
+            skipped.append(f"{stop}: the walk below level {_MAX_DEPTH} stopped there")
+            return
+        except _Unchecked as failure:  # only above could be refused; here it is not looked at
+            skipped.append(
+                f"{directory!r} is not listed for hidden links ({failure.cause}): skipped"
+            )
+            return
+    else:
+        names = _scan_sub(anchor, directory, forms=forms, budget=budget, skipped=skipped)
+    if level >= _GATE_FROM and len(names) > _MAX_FANOUT:
+        narrow = False
+    if level >= _DEEP_DEPTH or (level >= _MAX_DEPTH and not narrow):
+        return
+    _descend(
+        anchor,
+        directory,
+        names,
+        level + 1,
+        forms=forms,
+        budget=budget,
+        skipped=skipped,
+        record_swaps=True,
+        skip=skip,
+        narrow=narrow,
+    )
 
 
 def _descend(
     anchor: _Dir,
     directory: str,
     names: Sequence[str],
-    levels: int,
+    level: int,
     *,
     forms: _Forms,
     budget: _Budget,
     skipped: list[str],
     record_swaps: bool,
     skip: frozenset[str] = frozenset(),
+    narrow: bool = True,
 ) -> None:
     """`_walk` each of `names`, real directories of the open `directory`, opened from its
-    descriptor without following a link."""
-    for name in names:
+    descriptor without following a link, in sorted order (what is read before the deep caps stop
+    the walk does not depend on the order the file system lists in)."""
+    for name in sorted(names):
+        if level > _MAX_DEPTH and (budget.stopped or budget.app_stopped):
+            return
+        if level == 2:  # a directory directly in a hidden one: the unit of the deep share
+            budget.app_entries, budget.app_stopped = 0, False
         path = posixpath.join(directory, name)
         if path in skip:
             continue
-        child = _open_anchor(
-            anchor.fd,
-            name,
-            path,
-            follow=False,
-            forms=forms if record_swaps else None,
-            skipped=skipped,
-        )
+        try:
+            child = _open_anchor(
+                anchor.fd,
+                name,
+                path,
+                follow=False,
+                forms=forms if record_swaps else None,
+                skipped=skipped,
+            )
+        except _Unchecked as failure:
+            if level <= _MAX_DEPTH:
+                raise
+            skipped.append(f"{path!r} is not listed for hidden links ({failure.cause}): skipped")
+            continue
         if child is None:
             continue
         try:
-            _walk(child, path, levels, forms=forms, budget=budget, skipped=skipped, skip=skip)
+            _walk(
+                child,
+                path,
+                level,
+                forms=forms,
+                budget=budget,
+                skipped=skipped,
+                skip=skip,
+                narrow=narrow,
+            )
         finally:
             child.close()
 
@@ -1016,7 +1148,7 @@ def _scan_hidden(
         return
     try:
         if name != ".local":
-            _walk(anchor, path, _MAX_DEPTH, forms=forms, budget=budget, skipped=skipped)
+            _walk(anchor, path, 1, forms=forms, budget=budget, skipped=skipped)
             return
         before = len(skipped)
         names = _scan_sub(anchor, path, forms=forms, budget=budget, skipped=skipped)
@@ -1030,7 +1162,7 @@ def _scan_hidden(
             anchor,
             path,
             [each for each in names if each in _LOCAL_CHILDREN],
-            _MAX_DEPTH,
+            1,
             forms=forms,
             budget=budget,
             skipped=skipped,
@@ -1063,7 +1195,7 @@ def _scan_home(
         if anchor is None:
             continue
         try:
-            _walk(anchor, root, _MAX_DEPTH, forms=forms, budget=budget, skipped=skipped)
+            _walk(anchor, root, 1, forms=forms, budget=budget, skipped=skipped)
         finally:
             anchor.close()
 
@@ -1151,8 +1283,11 @@ class DenyRules:
         levels (`~/.config/a/b -> ~/dotfiles/a/b`, as stow makes with a folded package), of
         `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
         relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
-        `~/.local`. **Not covered:** a link more than `_MAX_DEPTH` levels below one of those
-        (`~/.config/a/b/c/d/e`; `~/.config/nvim/pack/x/start/plugin` is the first that is common).
+        `~/.local`. Below `_MAX_DEPTH` a directory is entered only if no directory above it from
+        level `_GATE_FROM` has more than `_MAX_FANOUT` real subdirectories, and the caps there
+        (`_MAX_DEEP_ENTRIES`, `_MAX_DEEP_APP`, `_MAX_DEEP_LINKS`) stop that walk and refuse
+        nothing. **Not covered:** a link more than `_DEEP_DEPTH` levels below one of those, or
+        below a wide directory past level 4, or where the deep walk stopped (D33 (11)).
         Every directory is opened once, without following a link (a directory swapped for a link
         since it was listed is recorded as a link, never scanned through: #187); every name in
         it is read (names only, no `stat` per entry) and only links are resolved, so the cost is
