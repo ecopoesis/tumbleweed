@@ -148,8 +148,9 @@ class PromptInterface(Protocol):
     def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
         """The reply of `run` in `task` is over: end the prompts asked of `owner` for it (the
         waiting `ask` returns `Denied(request_cancelled)`, the shell is told to take each down) and
-        refuse the answers that come late, also for one asked just after. Returns how many were
-        waiting. Never touches another owner's prompts or another task's (#189)."""
+        refuse the answers that come late; a prompt asked just after is denied as
+        `cancelled_unshown`. Returns how many were waiting. Never touches another owner's prompts or
+        another task's (#189)."""
         ...
 
     def task_ended(self, owner: Owner, task: TaskId, /) -> int:

@@ -13,7 +13,8 @@ task, and waits for the `AnswerPrompt` the shell sends back. What makes the answ
 - **A reply that ended takes its prompts with it** (`cancel`, #189, D35): the agent says the run is
   over, the waiting `ask` is answered `Denied(request_cancelled)`, the shell is told to close the
   prompt, and an `AnswerPrompt` that comes after finds nothing. The run is remembered for a while,
-  so a prompt asked just after the cancel (its request was still being checked) is denied too.
+  so a prompt asked just after the cancel (its request was still being checked) is denied too, as
+  `Denied(cancelled_unshown)`. Every reason is a `DenialReason`.
 
 The shell does the rest of I5: how it is shown and who can answer. (The rate limit is the
 service's: `BrokerService._rate_limited`.) Nothing here knows about GTK or voice. A same-user
