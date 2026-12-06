@@ -230,6 +230,33 @@ class TestWhenItFires:
 
         run(scenario)
 
+    def test_a_connection_remembers_a_bounded_number_and_forgets_the_oldest_first(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def scenario() -> None:
+            monkeypatch.setattr(service, "MAX_SESSION_NOTICES", 1)
+            sink = Recording()
+            async with running(notices=sink) as rig:
+                client = await rig.client()
+                task_a, a = await opened_tool(client)
+                await grant_for_tool(rig, client, task_a, a)
+                task_b, b = await opened_tool(client)
+                await grant_for_tool(rig, client, task_b, b)
+                later = (await client.start_task()).task
+                a_again = await client.open_tool(later, a.summary.tool)
+
+                await run_tool(client, task_a, origin_of(a, trigger="model"))
+                await run_tool(client, task_b, origin_of(b, trigger="model"))  # evicts a's key
+                await run_tool(client, later, origin_of(a_again, trigger="model"))
+
+                assert [tool for _o, _t, tool, _r, _n in sink.told] == [
+                    a.summary.tool,
+                    b.summary.tool,
+                    a.summary.tool,
+                ]
+
+        run(scenario)
+
     def test_a_task_remembers_a_bounded_number_of_what_it_told(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
