@@ -32,6 +32,7 @@ import errno
 import json
 import logging
 import os
+import re
 import stat
 import tomllib
 from collections.abc import Mapping, MutableMapping
@@ -49,6 +50,11 @@ from tumbleweed.voice.config import TtsConfig, VadConfig, VoiceConfig, WakeConfi
 
 logger = logging.getLogger(__name__)
 
+_TOO_DEEP: Final = "The config is nested too deeply (in {source})."
+_UNUSABLE_VALUE: Final = (
+    "A config value has a type that cannot be used, such as a date (in {source})."
+)
+
 DEFAULT_MODEL: Final = ModelName("claude-sonnet-5-5")
 DEFAULT_BASE_URL: Final = "https://api.anthropic.com"
 MAX_CONFIG_BYTES: Final = ByteCount(64 * 1024)
@@ -58,6 +64,16 @@ SECRET_ENV_VARIABLES: Final = (KEY_ENV_VARIABLE, "ANTHROPIC_AUTH_TOKEN")
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _MAX_URL_CHARS = 2048
 _MAX_PROBLEMS = 5
+_TOP_LEVEL_TABLES: Final = ("agent", "voice")
+_ENV_AGENT_SETTINGS: Final[Mapping[tuple[str, ...], str]] = {
+    ("agent", "responder"): "TUMBLEWEED_RESPONDER",
+    ("agent", "base_url"): "TUMBLEWEED_BASE_URL",
+    ("agent", "key_file"): "TUMBLEWEED_KEY_FILE",
+    ("agent", "models", "chat"): "TUMBLEWEED_MODEL",
+}
+_ENV_VOICE_SETTINGS: Final[Mapping[tuple[str, ...], str]] = {
+    ("voice", "stt_url"): "TUMBLEWEED_STT_URL"
+}
 
 
 type Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -264,13 +280,141 @@ def _env_overrides(environ: Mapping[str, str]) -> dict[str, object]:
     return agent
 
 
-def _problems(error: ValidationError) -> str:
-    # Locations and our own messages only: the input values may hold a secret pasted in by mistake.
-    items = error.errors(include_input=False, include_url=False, include_context=False)
-    return "; ".join(
-        f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
-        for item in items[:_MAX_PROBLEMS]
-    )[:500]
+def _submodel(annotation: object) -> type[BaseModel] | None:
+    return (
+        annotation if isinstance(annotation, type) and issubclass(annotation, BaseModel) else None
+    )
+
+
+def _problems(
+    error: ValidationError,
+    model: type[BaseModel],
+    table: tuple[str, ...],
+    env: Mapping[tuple[str, ...], str],
+) -> list[tuple[str, bool]]:
+    """The problems of `error` as (text, set by the environment) pairs. `table` is where `model`
+    sits in the file. Only our own text goes in: a value may hold a secret pasted in by mistake,
+    and so may a key name, so a name is printed only if it is a field of the model at that level
+    (or a list index). Anything else is "an unknown key in [table]", with the table's own
+    fields listed instead, which is what a typo needs."""
+    found: dict[tuple[str, bool], None] = {}
+    for item in error.errors(include_input=False, include_url=False, include_context=False)[
+        :_MAX_PROBLEMS
+    ]:
+        path = list(table)
+        current: type[BaseModel] | None = model
+        unknown = False
+        for part in item["loc"]:
+            if isinstance(part, int):
+                path.append(str(part))
+                current = None
+            elif current is not None and part in current.model_fields:
+                path.append(part)
+                current = _submodel(current.model_fields[part].annotation)
+            else:
+                unknown = True
+                break
+        if unknown:
+            known = ", ".join(_known_keys(current, path))
+            where = f"in [{'.'.join(path)}]" if path else "at the top level"
+            text = f"an unknown key {where}" + (f" (known keys: {known})" if known else "")
+            found[(text, False)] = None
+            continue
+        variable = next((v for k, v in env.items() if tuple(path[: len(k)]) == k), None)
+        where = ".".join(path)
+        if variable is None:
+            found[(f"{where}: {item['msg']}", False)] = None
+        else:
+            found[(f"{where} (set by {variable}): {item['msg']}", True)] = None
+    return list(found)
+
+
+def _known_keys(model: type[BaseModel] | None, path: list[str]) -> list[str]:
+    if not path:
+        return list(_TOP_LEVEL_TABLES)
+    if model is None:
+        return []
+    # The `*_problem` fields are ours, filled in by the loader: not something to write.
+    return [name for name in model.model_fields if not name.endswith("_problem")]
+
+
+def _reason(problems: list[tuple[str, bool]], source: str) -> str:
+    """The problems, then where they are: the file for the file's, the environment for the
+    environment's (a bad override is not the file's fault)."""
+    parts = []
+    if from_file := [text for text, from_env in problems if not from_env]:
+        parts.append(f"{'; '.join(from_file)[:500]} (in {source})")
+    if from_env := [text for text, from_env in problems if from_env]:
+        parts.append(f"{'; '.join(from_env)[:500]} (in the environment)")
+    return "; ".join(parts)
+
+
+def _validate_table(
+    model: type[BaseModel], table: dict[str, object], path: tuple[str, ...], source: str
+) -> None:
+    """Raises `ValueError` with a reason that holds no key name or value of the user's."""
+    try:
+        model.model_validate_json(json.dumps(table))
+    except ValidationError as exc:
+        raise ValueError(_reason(_problems(exc, model, path, {}), source)) from None
+    except (TypeError, ValueError):
+        raise ValueError(_UNUSABLE_VALUE.format(source=source)) from None
+
+
+# The parser messages known to quote nothing of the input. Others (some quote a key or table name,
+# which may be a pasted secret; some quote a character) are replaced by a generic one: a new
+# Python version's new message must not leak until someone has looked at it.
+_TOML_QUOTES_NOTHING: Final = (
+    "Invalid statement",
+    "Expected newline or end of document after a statement",
+    "Expected ']' at the end of a table declaration",
+    "Expected ']]' at the end of an array declaration",
+    "Expected '=' after a key in a key/value pair",
+    "Invalid initial character for a key part",
+    "Unclosed array",
+    "Unclosed inline table",
+    "Unescaped '\\' in a string",
+    "Invalid hex value",
+    "Escaped character is not a Unicode scalar value",
+    "Unterminated string",
+    "Invalid date or datetime",
+    "Invalid value",
+    "Cannot overwrite a value",
+)
+_TOML_POSITION = r"\(at (?:line \d+, column \d+|end of document)\)"
+_TOML_SAFE = re.compile(
+    "^(?P<msg>"
+    + "|".join(re.escape(m) for m in _TOML_QUOTES_NOTHING)
+    + f") (?P<where>{_TOML_POSITION})$"
+)
+_TOML_WHERE = re.compile(rf" (?P<where>{_TOML_POSITION})$")
+
+
+_TOML_DEFINED_TWICE: Final = (
+    "Cannot declare ",
+    "Cannot redefine namespace ",
+    "Cannot mutate immutable namespace ",
+    "Duplicate inline table key ",
+)
+_TOML_BAD_CHARACTER: Final = ("Illegal character ", "Found invalid character ")
+
+
+def _toml_reason(exc: tomllib.TOMLDecodeError) -> str:
+    """The parser's message if it is on the list of those that quote nothing of the input; our
+    own words for the ones that quote a name or a character (only their opening words are used);
+    else "a syntax error". The position (digits only) is kept."""
+    text = str(exc)
+    if match := _TOML_SAFE.match(text):
+        return f"{match['msg']} {match['where']}"
+    if text.startswith(_TOML_DEFINED_TWICE):
+        what = "a table or key is defined twice"
+    elif text.startswith(_TOML_BAD_CHARACTER):
+        what = "a character not allowed here (often an unclosed quote)"
+    else:
+        what = "a syntax error"
+    if match := _TOML_WHERE.search(text):
+        return f"{what} {match['where']}"
+    return what
 
 
 def parse_config(text: str, environ: Mapping[str, str], *, source: str) -> TumbleweedConfig:
@@ -284,12 +428,18 @@ def parse_config(text: str, environ: Mapping[str, str], *, source: str) -> Tumbl
             agent[key] = value
         data.pop("voice", None)  # read apart: `parse_voice_config`
         return TumbleweedConfig.model_validate_json(json.dumps(data))
+    except RecursionError:
+        raise ConfigError(_TOO_DEEP.format(source=source)) from None
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"The config is not valid TOML: {str(exc)[:200]} (in {source})") from None
+        raise ConfigError(
+            f"The config is not valid TOML: {_toml_reason(exc)} (in {source})"
+        ) from None
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ValidationError):
-            raise ConfigError(f"Invalid configuration: {_problems(exc)} (in {source})") from None
-        raise ConfigError(f"The config holds a value that cannot be used (in {source}).") from None
+            env = {k: v for k, v in _ENV_AGENT_SETTINGS.items() if environ.get(v)}
+            reason = _reason(_problems(exc, TumbleweedConfig, (), env), source)
+            raise ConfigError(f"Invalid configuration: {reason}") from None
+        raise ConfigError(_UNUSABLE_VALUE.format(source=source)) from None
 
 
 def _config_text(environ: Mapping[str, str]) -> tuple[str, str]:
@@ -317,11 +467,10 @@ def _tts_table(table: object, source: str) -> tuple[dict[str, object], Literal["
     details, never a value, go to the log; the user is told in fixed text by the factory)."""
     try:
         if not isinstance(table, dict):
-            raise ValueError("not a table")
-        TtsConfig.model_validate_json(json.dumps(table))
-    except (TypeError, ValueError) as exc:
-        detail = _problems(exc) if isinstance(exc, ValidationError) else str(exc)[:100]
-        logger.warning("speech output is off: invalid [voice.tts] in %s: %s", source, detail)
+            raise ValueError(f"not a table (in {source})")
+        _validate_table(TtsConfig, table, ("voice", "tts"), source)
+    except ValueError as exc:
+        logger.warning("speech output is off: invalid [voice.tts]: %s", exc)
         return {"enabled": False}, "invalid"
     return table, None
 
@@ -334,14 +483,11 @@ def _hands_free_tables(
     details, never a value, go to the log; the user is told in fixed text by the factory."""
     try:
         if not isinstance(vad, dict) or not isinstance(wake, dict):
-            raise ValueError("not a table")
-        VadConfig.model_validate_json(json.dumps(vad))
-        WakeConfig.model_validate_json(json.dumps(wake))
-    except (TypeError, ValueError) as exc:
-        detail = _problems(exc) if isinstance(exc, ValidationError) else str(exc)[:100]
-        logger.warning(
-            "hands-free is off: invalid [voice.vad] or [voice.wake] in %s: %s", source, detail
-        )
+            raise ValueError(f"not a table (in {source})")
+        _validate_table(VadConfig, vad, ("voice", "vad"), source)
+        _validate_table(WakeConfig, wake, ("voice", "wake"), source)
+    except ValueError as exc:
+        logger.warning("hands-free is off: invalid [voice.vad] or [voice.wake]: %s", exc)
         return {}, {"enabled": False}, "invalid"
     return vad, wake, None
 
@@ -371,14 +517,18 @@ def parse_voice_config(text: str, environ: Mapping[str, str], *, source: str) ->
             voice.pop("vad", {}), voice.pop("wake", {}), source
         )
         return VoiceConfig.model_validate_json(json.dumps(voice))
+    except RecursionError:
+        raise ConfigError(_TOO_DEEP.format(source=source)) from None
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"The config is not valid TOML: {str(exc)[:200]} (in {source})") from None
+        raise ConfigError(
+            f"The config is not valid TOML: {_toml_reason(exc)} (in {source})"
+        ) from None
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ValidationError):
-            raise ConfigError(
-                f"Invalid [voice] configuration: {_problems(exc)} (in {source})"
-            ) from None
-        raise ConfigError(f"The config holds a value that cannot be used (in {source}).") from None
+            env = {k: v for k, v in _ENV_VOICE_SETTINGS.items() if environ.get(v)}
+            reason = _reason(_problems(exc, VoiceConfig, ("voice",), env), source)
+            raise ConfigError(f"Invalid [voice] configuration: {reason}") from None
+        raise ConfigError(_UNUSABLE_VALUE.format(source=source)) from None
 
 
 def load_voice_config(environ: Mapping[str, str]) -> VoiceConfig:
