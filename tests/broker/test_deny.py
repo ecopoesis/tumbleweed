@@ -3970,6 +3970,89 @@ class TestLinksBelowLevelFour:
         assert len(stopped) == 1
         assert str(big / "e1") in stopped[0]
 
+    def test_a_home_just_under_the_name_cap_decides_as_without_the_deep_walk(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Levels 1-4 are counted as before and alone: 110 names under a cap of 150 and a deep
+        tree of 3,000 names (more than the cap) leave the home checked, with its deep links."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 150)
+        crowded = world.home / ".config" / "zz"
+        crowded.mkdir(parents=True)
+        for number in range(100):
+            (crowded / f"f{number}").touch()
+        deep = world.home / ".config" / "a" / "b" / "c" / "d"
+        deep.mkdir(parents=True)
+        for number in range(3000):
+            (deep / f"f{number}").touch()
+        target = self.target(world)
+        (deep / "link").symlink_to(target)
+
+        assert relation_of(world, world.home / "Photos") is None
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 80)  # the same home on main
+        assert relation_of(world, world.home / "Photos") == (UNCHECKED_HOME, INSIDE)
+
+    def deep_tree(self, root: Path, directories: int = 3, names: int = 4) -> None:
+        """`directories` directories of `names` files each at level 5, below `root` (level 4)."""
+        for number in range(directories):
+            (root / f"e{number}").mkdir(parents=True)
+            for name in range(names):
+                (root / f"e{number}" / f"f{name}").touch()
+
+    def nvim_link(self, world: World, hidden: str, path: str) -> Path:
+        target = self.target(world, hidden.strip("."))
+        link = world.home / hidden / path
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        return target
+
+    def test_a_big_tree_in_one_hidden_directory_does_not_starve_another(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`~/.aaa` uses all of its deep share (5 names); `~/.zzz` has its own."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_ENTRIES", 5)
+        self.deep_tree(world.home / ".aaa" / "b" / "c" / "d")
+        nvim = self.nvim_link(world, ".zzz", "nvim/pack/x/start/plug")
+
+        assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
+
+    def test_the_home_has_a_share_of_its_own(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_HOME", 5)
+        self.deep_tree(world.home / ".aaa" / "b" / "c" / "d", 1, 4)
+        late = self.nvim_link(world, ".zzz", "nvim/pack/x/start/plug")
+        first = self.nvim_link(world, ".aaa", "nvim/pack/x/start/plug")
+
+        assert relation_of(world, first / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, late / "f") is None  # `.aaa` took the 5 of the home
+
+    def test_what_the_broker_keeps_in_the_hidden_namespace_is_not_walked_deep(
+        self, world: World
+    ) -> None:
+        """A tool writes in its workspace: a link or a tree of names deep inside it must not be
+        followed or spend the deep shares (the directories are `ExtraDeny` entries, and
+        `<data home>/tumbleweed`). Levels 1-4 there are read as before."""
+        data = world.home / ".local" / "share" / "tumbleweed"
+        workspace = data / "workspaces" / "tsk_1"
+        (workspace / "a" / "b").mkdir(parents=True)
+        near, far, other = (self.target(world, name) for name in ("near", "far", "other"))
+        (workspace / "link").symlink_to(near)  # level 4: read as always
+        (workspace / "a" / "link").symlink_to(far)  # level 5: not read
+        (data / "x" / "y" / "z" / "w").mkdir(parents=True)
+        (data / "x" / "y" / "z" / "w" / "link").symlink_to(other)  # level 6 below `share`
+        context = context_for(
+            world.base,
+            extra=(ExtraDeny(label="broker workspaces", path=str(data / "workspaces")),),
+        )
+        rules = DenyRules.build(context)
+        nvim = self.nvim_link(world, ".local/share/nvim", "site/pack/x/start/plug")
+
+        assert rules.check(resolve(near / "f")) is not None
+        assert rules.check(resolve(far / "f")) is None
+        assert rules.check(resolve(other / "f")) is None
+        assert rules.check(resolve(nvim / "f")) is not None
+
     def test_the_deep_link_cap_stops_the_walk_and_refuses_nothing(
         self,
         world: World,
