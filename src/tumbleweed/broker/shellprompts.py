@@ -44,6 +44,7 @@ from tumbleweed.broker.errors import SnapshotFault
 from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
 from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, PromptAnswer
+from tumbleweed.core.errors import InvalidValueError
 from tumbleweed.core.ids import PromptId, RunId, TaskId
 from tumbleweed.ipc.broker_messages import (
     CrossingAccess,
@@ -58,6 +59,7 @@ from tumbleweed.ipc.broker_messages import (
 from tumbleweed.ipc.connection import Connection
 from tumbleweed.ipc.errors import ErrorCode, IpcError, RemoteError, UnexpectedResponseError
 from tumbleweed.ipc.prompt_messages import (
+    MAX_PROMPT_SECONDS,
     ClosePrompt,
     PromptClosed,
     PromptedAccess,
@@ -174,6 +176,10 @@ class ShellPrompts:
     when it ends."""
 
     def __init__(self, *, timeout: timedelta, queue_wait: timedelta = PROMPT_QUEUE_WAIT) -> None:
+        if not timedelta(0) < queue_wait <= timedelta(seconds=MAX_PROMPT_SECONDS):
+            raise InvalidValueError(
+                f"queue_wait must be positive and at most {MAX_PROMPT_SECONDS} s"
+            )
         self._timeout = timeout
         self.queue_wait = queue_wait
         self._connections: dict[Owner, Connection] = {}

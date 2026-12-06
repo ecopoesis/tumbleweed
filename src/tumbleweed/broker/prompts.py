@@ -116,7 +116,8 @@ type DenialReason = Literal[
     "task_ended",  # the task ended while the prompt was waiting (D35 (7))
 ]
 """Why a prompt was not allowed: the closed set the log and the model's fixed texts are keyed by.
-The values are the strings the audit has always carried (`cancelled_unshown` is the one added)."""
+The values are the strings the audit has always carried (`cancelled_unshown` and
+`prompt_not_shown` were added later)."""
 
 
 @final

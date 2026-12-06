@@ -78,9 +78,9 @@ async def on_main_thread[T](dispatcher: MainThreadDispatcher, work: Callable[[],
 
 
 def _log_failure(sent: "concurrent.futures.Future[None]") -> None:
-    """An answer that failed for a reason we did not foresee is logged, not lost with its future."""
+    """A send (an answer, or "it is shown") that failed unforeseen is logged, not lost."""
     if not sent.cancelled() and (error := sent.exception()) is not None:
-        _log.error("sending an answer to a prompt failed", exc_info=error)
+        _log.error("sending to the broker about a prompt failed", exc_info=error)
 
 
 @final
@@ -226,7 +226,7 @@ class BrokerPrompts:
         try:
             response = await connection.call(request, Response, request_timeout=_ANSWER_TIMEOUT)
         except IpcError as error:
-            _log.warning("an answer to a prompt could not be sent: %s", type(error).__name__)
+            _log.warning("a message about a prompt could not be sent: %s", type(error).__name__)
             return
         if isinstance(response, Refused):
-            _log.info("the broker did not take an answer: %s", response.reason)
+            _log.info("the broker did not take a message about a prompt: %s", response.reason)

@@ -11,6 +11,8 @@ import time
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
+import pytest
+
 from tests.broker.fake_shell import FakeShell
 from tests.broker.rig import short_directory
 from tests.broker.test_shellprompts_direct import _noop, prompt
@@ -19,6 +21,7 @@ from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
 from tumbleweed.broker.prompts import Allowed, Denied
 from tumbleweed.broker.shellprompts import ShellPrompts
+from tumbleweed.core.errors import InvalidValueError
 from tumbleweed.core.ids import PromptId
 from tumbleweed.ipc.client import connect
 from tumbleweed.ipc.messages import Role
@@ -203,3 +206,9 @@ def test_a_shown_after_the_queue_wait_but_before_the_callback_runs_changes_nothi
             assert await asking == Denied(reason="prompt_not_shown")
 
     asyncio.run(asyncio.wait_for(scenario(), 20))
+
+
+def test_the_queue_wait_must_be_positive_and_bounded() -> None:
+    for bad in (timedelta(0), timedelta(seconds=-1), timedelta(hours=2)):
+        with pytest.raises(InvalidValueError):
+            ShellPrompts(timeout=timedelta(seconds=60), queue_wait=bad)
