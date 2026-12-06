@@ -2817,8 +2817,8 @@ ancestors (`~/.local/bin/tool -> ~/code/tool/bin/tool` blocks `~/code/tool/bin`,
 `~/code`), so a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
 Every name is read, names only (no `stat` per entry), and the caps are **100,000 names and 1024
 links** per home and check (a stow user has dozens of links, one per app; a home that reaches the
-name cap costs about a tenth of a second per decision before it fails closed); a home over a cap or
-that cannot be read **refuses every request inside it** (fail closed, `UNCHECKED_HOME`); the names
+name cap costs about 30 ms per decision (measured: 110,000 names in one directory) before it
+fails closed); a home over a cap or that cannot be read **refuses every request inside it** (fail closed, `UNCHECKED_HOME`); the names
 directly in the home count towards the 100,000 too. **Three cases are skipped, not refused, and
 every one is of a directory the user does NOT own:** a hidden sub-directory that cannot be searched
 (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`); one that cannot be listed
