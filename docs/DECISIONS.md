@@ -2831,14 +2831,19 @@ are also at level 4, but lead to the user's files, so they are **left out** like
 only for a link **named as Wine names them** (`Desktop`, `Documents`, `Downloads`, `Music`,
 `Pictures`, `Videos`, `Templates`, and the older `My Documents`, `My Music`, `My Pictures`, `My
 Videos`; compared folded, they are Windows names), directly in `<prefix>/drive_c/users/<u>` where
-`<prefix>` holds a real `dosdevices` directory (a link or a file is no marker), **and leading to a
-home or a visible folder directly in one**. By location, name and target together, never by
+`<prefix>` holds a real `dosdevices` directory (a link or a file is no marker), **and whose own target
+text (one hop) is a home or a visible folder directly in one**. By location, name and target together, never by
 target alone: a rule that left out links to the home's folders would drop `~/.config/autostart ->
 ~/Desktop` and let a `.desktop` file written there run at login (a hidden link elsewhere to
 `~/Desktop` still protects it, tested). Any other link in the user directory is a target as
 any other: `AppData -> ~/dotfiles/wine-appdata` is where Windows programs read plugins from, and
-Wine runs the `Startup` items of the prefix at boot. A user folder that Wine links to a place
-outside the home (`~/Documents` itself a link to `/data/docs`) stays protected, which fails closed.
+Wine runs the `Startup` items of the prefix at boot. The one hop, not the fully resolved target,
+because a home's folders are often links themselves (`~/Documents -> /data/Documents` on another
+disk): Wine's link to `~/Documents` is dropped, and the folder, its files and `/data` stay
+grantable. A chain such as `Desktop -> ~/vis -> ~/.config/secret` is dropped as a link, which is
+acceptable: only the user builds such chains, and the hidden end is refused by name whatever is
+dropped. A folder that Wine links to a place outside the home as text (`XDG_DOCUMENTS_DIR=/data/docs`
+is written into the link as it is) stays protected, which fails closed.
 Not walking a prefix's `drive_c` at all would also work and save its names, but would drop links in
 it that three levels already saw; the exception is the smaller change. **Not covered (a link there
 leaves its target grantable):** a link at level 5 or deeper:

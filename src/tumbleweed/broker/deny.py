@@ -753,17 +753,29 @@ class _Forms:
             self._scoped[directory] = tuple(scopes)
         return self._scoped[directory]
 
-    def _is_home_folder(self, form: DenyForm) -> bool:
-        """The form is a home or a visible folder directly in one (a Wine user folder leads there;
-        `Desktop -> ~/dotfiles/x` does not, and one into a hidden folder never does)."""
+    def _is_home_folder(self, link: str) -> bool:
+        """The link's own target text, one hop (never followed further), is a home or a folder
+        directly in one: where Wine's user-folder link is made to lead, whatever that folder is
+        itself (`~/Documents -> /data/Documents` on another disk is common). `Desktop ->
+        ~/dotfiles/x` does not, and the end of a chain into a hidden folder is refused by the
+        hidden class whatever is dropped here (D33 (11)); the test of a hidden name is defence in
+        depth for that reason."""
+        try:
+            text = os.readlink(link)  # noqa: PTH115  (a name; pathlib would parse it again)
+            hop = tuple(
+                fold_name(name)
+                for name in components_of(
+                    posixpath.normpath(posixpath.join(posixpath.dirname(link), text))
+                )
+            )
+        except (OSError, InvalidValueError):
+            return False
         return any(
-            form.folded == home
-            or (form.folded[:-1] == home and not form.folded[-1].startswith("."))
-            for home in self.homes
+            hop == home or (hop[:-1] == home and not hop[-1].startswith(".")) for home in self.homes
         )
 
     def add(self, form: DenyForm, link: str) -> None:
-        if _in_wine_user_folder(link) and self._is_home_folder(form):
+        if _in_wine_user_folder(link) and self._is_home_folder(link):
             self.ignored.append(
                 f"{link!r} is a Wine user-folder link (a shortcut to your own folders): "
                 "not treated as a protected target"

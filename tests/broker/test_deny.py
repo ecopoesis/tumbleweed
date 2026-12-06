@@ -2769,11 +2769,58 @@ class TestLinksThatLeadToTheWholeFileSystem:
         (world.home / "Documents").mkdir(exist_ok=True)
         (user / "Documents").symlink_to(world.home / "Documents")
         if marker == "link":
-            (prefix / "dosdevices").symlink_to(world.home / "Documents")
+            (world.base / "elsewhere").mkdir(exist_ok=True)  # a link that resolves to a directory
+            (prefix / "dosdevices").symlink_to(world.base / "elsewhere")
         elif marker == "file":
             (prefix / "dosdevices").touch()
 
         assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
+
+    def test_user_folders_that_are_links_to_another_disk_stay_grantable(self, world: World) -> None:
+        """`~/Documents -> /data/Documents`, and Wine's link to `~/Documents`: judged by where
+        the link leads (one hop), not by where that ends."""
+        drive_c = self.wine(world)
+        user = drive_c / "users" / "u"
+        user.mkdir(parents=True)
+        data = world.base / "data"
+        for folder in ("Documents", "Music"):
+            (data / folder).mkdir(parents=True)
+            (data / folder / "f").touch()
+            shutil.rmtree(world.home / folder, ignore_errors=True)  # the fixture's own
+            (world.home / folder).symlink_to(data / folder)
+            (user / folder).symlink_to(world.home / folder)
+
+        for path in (
+            world.home / "Documents" / "f",
+            data / "Documents" / "f",
+            data / "Music",
+            data,
+        ):
+            assert relation_of(world, path) is None
+
+    def test_a_user_folder_that_ends_in_a_hidden_folder_is_still_refused(
+        self, world: World
+    ) -> None:
+        """`Desktop -> ~/vis -> ~/.config/secret` is dropped as a link, and the hidden end is
+        refused by name, as it would be with no Wine."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / ".config" / "secret").mkdir()
+        (world.home / "vis").symlink_to(world.home / ".config" / "secret")
+        (drive_c / "users" / "u" / "Desktop").symlink_to(world.home / "vis")
+
+        assert relation_of(world, world.home / ".config" / "secret" / "f") is not None
+
+    def test_a_user_folder_text_that_leaves_the_home_is_a_target(self, world: World) -> None:
+        """Wine writes the XDG folder's own text into the link: `XDG_DOCUMENTS_DIR=/data/docs`
+        gives `Documents -> /data/docs`, which is not a folder of the home, and stays refused."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        docs = world.base / "data" / "docs"
+        docs.mkdir(parents=True)
+        (drive_c / "users" / "u" / "Documents").symlink_to(docs)
+
+        assert relation_of(world, docs / "f") == (self.HIDDEN, INSIDE)
 
     def test_a_directory_between_drive_c_and_the_user_is_not_users(self, world: World) -> None:
         drive_c = self.wine(world)
