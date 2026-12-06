@@ -165,3 +165,18 @@ class TestWhereAProblemIs:
         assert message == (
             f"A config value has a type that cannot be used, such as a date (in {SOURCE})."
         )
+
+
+class TestNestedTooDeeply:
+    def test_a_deeply_nested_file_is_a_config_error_not_a_crash(
+        self, home: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Mutant: no RecursionError handler (`build_voice` would raise out of the shell's start).
+        text = "x = " + "[" * 5000 + "]" * 5000 + "\n"
+        assert refused(text) == f"The config is nested too deeply (in {SOURCE})."
+        write_config(home, text)
+
+        with caplog.at_level(logging.WARNING):
+            assert build_voice(environ_for(home), ManualDispatcher()) is None
+
+        assert "nested too deeply" in caplog.text

@@ -243,3 +243,13 @@ class TestWhereAProblemIs:
         assert message == (
             "A config value has a type that cannot be used, such as a date (in /cfg/config.toml)."
         )
+
+
+class TestNestedTooDeeply:
+    def test_a_deeply_nested_file_is_a_config_error_not_a_crash(self) -> None:
+        # Mutant: no RecursionError handler (the shell would fail to start).
+        text = "x = " + "[" * 5000 + "]" * 5000 + "\n"
+
+        message = refused(text)
+
+        assert message == "The config is nested too deeply (in /cfg/config.toml)."

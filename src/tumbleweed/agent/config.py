@@ -50,6 +50,7 @@ from tumbleweed.voice.config import TtsConfig, VadConfig, VoiceConfig, WakeConfi
 
 logger = logging.getLogger(__name__)
 
+_TOO_DEEP: Final = "The config is nested too deeply (in {source})."
 _UNUSABLE_VALUE: Final = (
     "A config value has a type that cannot be used, such as a date (in {source})."
 )
@@ -411,6 +412,8 @@ def parse_config(text: str, environ: Mapping[str, str], *, source: str) -> Tumbl
             agent[key] = value
         data.pop("voice", None)  # read apart: `parse_voice_config`
         return TumbleweedConfig.model_validate_json(json.dumps(data))
+    except RecursionError:
+        raise ConfigError(_TOO_DEEP.format(source=source)) from None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(
             f"The config is not valid TOML: {_toml_reason(exc)} (in {source})"
@@ -498,6 +501,8 @@ def parse_voice_config(text: str, environ: Mapping[str, str], *, source: str) ->
             voice.pop("vad", {}), voice.pop("wake", {}), source
         )
         return VoiceConfig.model_validate_json(json.dumps(voice))
+    except RecursionError:
+        raise ConfigError(_TOO_DEEP.format(source=source)) from None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(
             f"The config is not valid TOML: {_toml_reason(exc)} (in {source})"
