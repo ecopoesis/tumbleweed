@@ -530,8 +530,8 @@ TUMBLEWEED_CI=1 scripts/test-linux          # as CI: a skipped or xfailed gtk/li
 TUMBLEWEED_SHARD=2/3 scripts/test-linux     # one of the three slices CI runs in parallel (D36)
 ```
 
-CI runs the Linux suite as three such slices (each a slice of the test files, balanced by measured time), so each
-job takes a fraction of the full run; unset, `scripts/test-linux` runs everything.
+CI runs the Linux suite as three such slices (each a slice of the test files, balanced by measured
+time), so each job takes a fraction of the full run; unset, `scripts/test-linux` runs everything.
 
 ### Nix
 

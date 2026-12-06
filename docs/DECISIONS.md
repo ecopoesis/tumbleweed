@@ -3208,54 +3208,55 @@ reply timeout and a new session mid-prompt, a finished reply, a chat with no bro
 instead of up to 120 s later.
 
 ## D36 — The Linux CI job runs the suite as three slices of test files, each with its own limit (2026-12-06, accepted)
-
 **Context.** One job built the image and ran the whole suite. On main on 2026-12-06 it took 28, 36,
 38, 38.5, 40 and 29.5 minutes against a 45-minute limit (the limit was 30 until #169 cancelled
 passing runs). In the slowest run (38 min) the checkout, `uv` and Docker-context steps took 14 s,
-the image build about 1.5 minutes, the smoke, format, lint, mypy and import-contract steps about
-2.5 minutes, and `pytest` 36 minutes (15477 passed, 32 skipped). #185 had already removed a
-duplicate run of the linux and gtk tests, and the suite keeps growing.
+the image build about 1.5 minutes, the smoke, format, lint, mypy and import-contract steps about 2.5
+minutes, and `pytest` 36 minutes (15477 passed, 32 skipped). #185 had already removed a duplicate
+run of the linux and gtk tests, and the suite keeps growing.
 
-**Decision.** (1) *Slices, not an image cache.* The image build is under 2 minutes, so a cache
-would save little, and a cache restored into a run could change what is tested (#185's reason).
-The `linux` job is a matrix of `shard: [1, 2, 3]`, `fail-fast: false` so that one failing slice
-does not hide the others, each with `timeout-minutes: 30`; each builds the image and runs
-`scripts/test-linux` with `TUMBLEWEED_SHARD=I/N`, where N is `strategy.job-total`, so the matrix list
-is the only place in the workflow that writes N. (2) *The partition.* `--shard I/N`
+**Decision.** (1) *Slices, not an image cache.* The image build is under 2 minutes, so a cache would
+save little, and a cache restored into a run could change what is tested (#185's reason). The
+`linux` job is a matrix of `shard: [1, 2, 3]`, `fail-fast: false` so that one failing slice does not
+hide the others, each with `timeout-minutes: 30`; each builds the image and runs
+`scripts/test-linux` with `TUMBLEWEED_SHARD=I/N`, where N is `strategy.job-total`, so the matrix
+list is the only place in the workflow that writes N. (2) *The partition.* `--shard I/N`
 (`tests/plugins/shard.py`) keeps the tests of the files assigned to slice I. Whole files keep module
 fixtures and parametrized families together. A file named in `tests/plugins/shard_table.py` goes to
 the slice the table says; any other file, including every file added since the table was made, goes
 to `zlib.crc32(path) % N + 1` (the builtin `hash()` is salted per process), so the partition is
-complete whatever the table holds and needs no shared state. A malformed spec, even an empty one, and
-a slice that selects no test are usage errors, so a typo is never a green run that tested nothing.
-*What the table bought, honestly.* The hash alone already fit the limit: two runs on #214 gave pytest
-times of 938, 361 and 674 s, then 740, 568 and 709 s, for slices 1 to 3. The same files in the same
-slices differed by up to 57% between the two runs (slice 2, with identical tests), so run-to-run
-noise on the runners is about 25%. The table, built by `scripts/shard_table.py` (standard library
-only) from the per-file durations of the second run (summed per file and packed longest first into the
-lightest slice, slice 1 starting 150 s behind for its extra checks), predicted 668 s per slice and
-measured 668, 725 and 843 s, jobs of 13:06, 14:08 and 15:24. That is a slowest-to-fastest ratio of
-1.26, against 2.6 and 1.3 for the hash alone (the second run's ratio was within the noise), and
-about 2 to 4 minutes of headroom on the slowest job, which is what it is for. **Refreshing the table:** `scripts/linux-checks` passes `--durations=0
---durations-min=0.05` on every sliced run, so download the three Linux job logs of any recent main
-run (`gh api --allow-escape-sequences repos/<owner>/<repo>/actions/jobs/<id>/logs`) and run `uv run
-python scripts/shard_table.py --slices 3 --prelude-seconds 150 <logs>`. Do it when the slowest Linux
-job passes about 22 of its 30 minutes, or when the slowest slice stays above 1.4 times the fastest
+complete whatever the table holds and needs no shared state. A malformed spec, even an empty one,
+and a slice that selects no test are usage errors, so a typo is never a green run that tested
+nothing. *What the table bought, honestly.* The hash alone already fit the limit: two runs on #214
+gave pytest times of 938, 361 and 674 s, then 740, 568 and 709 s, for slices 1 to 3. The same files
+in the same slices differed by up to 57% between the two runs (slice 2, with identical tests), so
+run-to-run noise on the runners is about 25%. The table, built by `scripts/shard_table.py` (standard
+library only) from the per-file durations of the second run (summed per file and packed longest
+first into the lightest slice, slice 1 starting 150 s behind for its extra checks), predicted 668 s
+per slice and measured 668, 725 and 843 s, jobs of 13:06, 14:08 and 15:24. That is a
+slowest-to-fastest ratio of 1.26, against 2.6 and 1.3 for the hash alone (the second run's ratio was
+within the noise), and about 2 to 4 minutes of headroom on the slowest job, which is what it is for.
+**Refreshing the table:** `scripts/linux-checks` passes `--durations=0 --durations-min=0.05` on
+every sliced run, so download the three Linux job logs of any recent main run (`gh api
+--allow-escape-sequences repos/<owner>/<repo>/actions/jobs/<id>/logs`) and run `uv run python
+scripts/shard_table.py --slices 3 --prelude-seconds 150 <logs>`. Do it when the slowest Linux job
+passes about 22 of its 30 minutes, or when the slowest slice stays above 1.4 times the fastest
 across several runs (one run is inside the noise). Changing N needs a regenerated table, from the
 same logs with the new `--slices`. A row for a file that no longer exists fails
 `tests/test_shard.py`; deleting or renaming a stale row by hand is fine (the file falls back to the
-hash). (3) *The guard.* `tests/test_shard.py` collects the real suite whole and as each of the CI's slices
-and fails unless the slices are disjoint and together are exactly the whole, and unless `ci.yml`'s
-matrix is exactly `1..N` and passes `matrix.shard/strategy.job-total`: a test cannot fall out of CI
-without a test failing: the partition of the real suite is checked in every slice, and the `ci.yml`
-checks in the macOS and `nix` jobs (they need a checkout, which the image lacks; both set
-`TUMBLEWEED_REQUIRE_WORKFLOWS=1`, and a test fails if either stops). (4) *What runs where.* Every slice runs the bubblewrap check
-and its tests under `TUMBLEWEED_CI=1`, so the skip guard (`tests/plugins/host.py`) holds in all of
-them; the Docker-context step and the once-only checks (smoke and Landlock tests, ruff format and
-check, mypy, import contracts) run in slice 1 only. Coverage is reported, not thresholded, so a
-slice's report covers its files only. `scripts/test-linux` for developers runs everything unless
-`TUMBLEWEED_SHARD` is set. (5) The `nix` job still runs the whole suite in one job.
-**Consequences.** The macOS jobs' limit went from 30 to 40 minutes: Python 3.12's run took 28 (pytest
-1580 s), the same growth, and they are not sliced. Each job's name changed (`Linux 1/3 (...)`); main has no branch protection, so no
-required check moved. The table goes stale as tests are added (new files are placed by the hash, so
-nothing is lost, only balance); refresh it as described in (2). The guard covers both paths.
+hash). (3) *The guard.* `tests/test_shard.py` collects the real suite whole and as each of the CI's
+slices and fails unless the slices are disjoint and together are exactly the whole, and unless
+`ci.yml`'s matrix is exactly `1..N` and passes `matrix.shard/strategy.job-total`: a test cannot fall
+out of CI without a test failing: the partition of the real suite is checked for every slice, and
+the `ci.yml` checks in the macOS and `nix` jobs (they need a checkout, which the image lacks; both
+set `TUMBLEWEED_REQUIRE_WORKFLOWS=1`, and a test fails if either stops). (4) *What runs where.*
+Every slice runs the bubblewrap check and its tests under `TUMBLEWEED_CI=1`, so the skip guard
+(`tests/plugins/host.py`) holds in all of them; the Docker-context step and the once-only checks
+(smoke and Landlock tests, ruff format and check, mypy, import contracts) run in slice 1 only.
+Coverage is reported, not thresholded, so a slice's report covers its files only.
+`scripts/test-linux` for developers runs everything unless `TUMBLEWEED_SHARD` is set. (5) The `nix`
+job still runs the whole suite in one job. **Consequences.** The macOS jobs' limit went from 30 to
+40 minutes: Python 3.12's run took 28 (pytest 1580 s), the same growth, and they are not sliced.
+Each job's name changed (`Linux 1/3 (...)`); main has no branch protection, so no required check
+moved. The table goes stale as tests are added (new files are placed by the hash, so nothing is
+lost, only balance); refresh it as described in (2). The guard covers both paths.
