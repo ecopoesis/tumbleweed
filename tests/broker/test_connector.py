@@ -165,9 +165,8 @@ class TestTheHeartbeat:
                 client.connection.call = counting  # type: ignore[method-assign,assignment]  # a seam to count
 
                 # Wait for the condition, not a fixed window: a loaded host stretches the sleeps.
-                await third.wait()  # bounded by run()'s deadline below
+                await third.wait()  # three answered pings; bounded by run()'s deadline below
 
-                assert pings >= 3
                 assert not client.is_closed
 
         run(scenario, deadline=30)
