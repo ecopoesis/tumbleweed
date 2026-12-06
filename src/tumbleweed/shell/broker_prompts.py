@@ -36,6 +36,7 @@ from tumbleweed.ipc.prompt_messages import (
     ClosePrompt,
     PromptClosed,
     PromptDecision,
+    PromptDisplayed,
     PromptShown,
     ShowPrompt,
 )
@@ -77,9 +78,9 @@ async def on_main_thread[T](dispatcher: MainThreadDispatcher, work: Callable[[],
 
 
 def _log_failure(sent: "concurrent.futures.Future[None]") -> None:
-    """An answer that failed for a reason we did not foresee is logged, not lost with its future."""
+    """A send (an answer, or "it is shown") that failed unforeseen is logged, not lost."""
     if not sent.cancelled() and (error := sent.exception()) is not None:
-        _log.error("sending an answer to a prompt failed", exc_info=error)
+        _log.error("sending to the broker about a prompt failed", exc_info=error)
 
 
 @final
@@ -95,7 +96,9 @@ class BrokerPrompts:
         titles: Callable[[TaskId], str | None] = lambda _task: None,
     ) -> None:
         self._titles = titles
-        self.controller = PromptController(view, self._answered, scheduler, clock)
+        self.controller = PromptController(
+            view, self._answered, scheduler, clock, on_shown=self._displayed
+        )
         self._dispatcher = dispatcher
         # Where each prompt came from, so that its answer goes back on that connection. Main thread.
         self._routes: dict[PromptId, tuple[Connection, asyncio.AbstractEventLoop]] = {}
@@ -173,14 +176,35 @@ class BrokerPrompts:
         if self._closed or connection.is_closed:
             return False
         card = card_of(request, self._titles(request.task))
-        if not self.controller.offer(card, request.expires_in_ms / 1000):
-            return False
+        if card.prompt in self._routes:
+            return False  # a repeated id: the live prompt keeps its route
+        # The route first: `offer` may show the prompt at once, and `_displayed` needs it.
         self._routes[card.prompt] = (connection, loop)
+        if not self.controller.offer(card, request.expires_in_ms / 1000, request.queue_ms / 1000):
+            self._routes.pop(card.prompt, None)
+            return False
         return True
 
     def _withdraw(self, prompt: PromptId) -> None:
         self._routes.pop(prompt, None)
         self.controller.withdraw(prompt)
+
+    def _displayed(self, prompt: PromptId, /) -> None:
+        """The prompt just came up (it may have waited): tell the broker, which then gives it its
+        own full time (#145). Only logged if it cannot be sent: the broker's cap bounds the wait."""
+        route = self._routes.get(prompt)
+        if route is None:
+            return
+        connection, loop = route
+        request = PromptDisplayed(kind="prompt_displayed", prompt=prompt)
+        try:
+            sent = asyncio.run_coroutine_threadsafe(self._send(connection, request), loop)
+        except RuntimeError:
+            _log.warning("a prompt could not be reported shown: the connection's loop is closed")
+            return
+        self._sending.add(sent)
+        sent.add_done_callback(self._sending.discard)
+        sent.add_done_callback(_log_failure)
 
     def _answered(self, prompt: PromptId, decision: PromptDecision, /) -> None:
         route = self._routes.pop(prompt, None)
@@ -198,11 +222,11 @@ class BrokerPrompts:
         sent.add_done_callback(_log_failure)
 
     @staticmethod
-    async def _send(connection: Connection, request: AnswerPrompt) -> None:
+    async def _send(connection: Connection, request: AnswerPrompt | PromptDisplayed) -> None:
         try:
             response = await connection.call(request, Response, request_timeout=_ANSWER_TIMEOUT)
         except IpcError as error:
-            _log.warning("an answer to a prompt could not be sent: %s", type(error).__name__)
+            _log.warning("a message about a prompt could not be sent: %s", type(error).__name__)
             return
         if isinstance(response, Refused):
-            _log.info("the broker did not take an answer: %s", response.reason)
+            _log.info("the broker did not take a message about a prompt: %s", response.reason)

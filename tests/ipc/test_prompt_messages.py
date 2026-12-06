@@ -11,6 +11,7 @@ from tumbleweed.ipc.prompt_messages import (
     AllowDecision,
     AnswerPrompt,
     CancelPrompts,
+    PromptDisplayed,
     PromptsCancelled,
     ShowPrompt,
 )
@@ -26,6 +27,7 @@ def show_body(**changes: object) -> dict[str, object]:
         "scopes": ["once", "task"],
         "reason": "to look",
         "expires_in_ms": 1000,
+        "queue_ms": 1000,
     }
     return {**body, **changes}
 
@@ -130,3 +132,21 @@ def test_the_cancel_names_a_task_and_a_run_and_nothing_else() -> None:
     )
     with pytest.raises(ValidationError):
         PromptsCancelled.model_validate_json('{"kind": "prompts_cancelled", "count": -1}')
+
+
+def test_the_shown_message_names_a_prompt_and_nothing_else() -> None:
+    body = {"kind": "prompt_displayed", "prompt": str(PromptId.new())}
+    assert isinstance(PromptDisplayed.model_validate_json(json.dumps(body)), PromptDisplayed)
+    for bad in (
+        {**body, "prompt": str(TaskId.new())},  # a TaskId is not a PromptId
+        {**body, "at": 1},  # no time of the shell's own: the broker's clock is the one that counts
+        {"kind": "prompt_displayed"},
+    ):
+        with pytest.raises(ValidationError):
+            PromptDisplayed.model_validate_json(json.dumps(bad))
+
+
+def test_the_queue_wait_of_a_prompt_is_bounded_and_positive() -> None:
+    for bad in ({"queue_ms": 0}, {"queue_ms": 3_600_001}):
+        with pytest.raises(ValidationError):
+            ShowPrompt.model_validate_json(json.dumps(show_body(**bad)))

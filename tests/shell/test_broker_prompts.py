@@ -35,6 +35,8 @@ from tumbleweed.ipc.prompt_messages import (
     PromptAnswered,
     PromptClosed,
     PromptDecision,
+    PromptDisplayed,
+    PromptDisplayedAck,
     PromptShown,
     ShowPrompt,
 )
@@ -92,11 +94,19 @@ class BrokerEnd:
 
     def __init__(self) -> None:
         self.answers: asyncio.Queue[tuple[AnswerPrompt, Connection]] = asyncio.Queue()
+        self.displayed: asyncio.Queue[PromptId] = asyncio.Queue()  # "it is on screen" (#145)
 
     async def __call__(self, request: RequestBody, connection: Connection, /) -> ResponseBody:
+        if isinstance(request, PromptDisplayed):
+            self.displayed.put_nowait(request.prompt)
+            return PromptDisplayedAck(kind="prompt_displayed_ack")
         assert isinstance(request, AnswerPrompt)
         self.answers.put_nowait((request, connection))
         return PromptAnswered(kind="prompt_answered")
+
+    async def next_displayed(self) -> PromptId:
+        async with asyncio.timeout(WAIT):
+            return await self.displayed.get()
 
     async def next(self) -> tuple[AnswerPrompt, Connection]:
         async with asyncio.timeout(WAIT):
@@ -167,6 +177,91 @@ class TestAShownPrompt:
                     assert isinstance(answer, PromptShown)
                     assert [card.prompt for card in shell.view.shown] == [message.prompt]
                     assert shell.prompts.controller.current is not None
+                finally:
+                    await client.close()
+                    await server.close()
+
+        run(scenario)
+
+    def test_the_broker_hears_a_prompt_is_shown_when_it_comes_up_not_when_it_is_queued(
+        self, sock_path: SocketPath
+    ) -> None:
+        """#145: the broker starts the prompt's own time on this message, so it must follow the
+        showing, not the acknowledgement. Killed by: sending it from the offer."""
+
+        async def scenario() -> None:
+            with shell_end() as shell:
+                server, broker, to_shell, client = await pair(sock_path, shell)
+                try:
+                    first, second = show_message(), show_message()
+                    await to_shell.call(first, PromptShown)
+                    await to_shell.call(second, PromptShown)  # queued behind the first
+
+                    assert await broker.next_displayed() == first.prompt
+                    await asyncio.sleep(0.2)
+                    assert broker.displayed.empty()  # the second is not on screen
+
+                    shell.user_waits()
+                    assert shell.click(
+                        first.prompt, DenyDecision(kind="deny", reason="user_denied")
+                    )
+
+                    assert await broker.next_displayed() == second.prompt
+                finally:
+                    await client.close()
+                    await server.close()
+
+        run(scenario)
+
+    def test_the_two_times_of_a_prompt_are_not_mixed_up(self, sock_path: SocketPath) -> None:
+        """`expires_in_ms` is the user's time once shown, `queue_ms` how long it may wait to come
+        up: a queued prompt with clearly different values is denied unshown only at `queue_ms`.
+        Killed by: passing one where the other belongs."""
+
+        async def scenario() -> None:
+            with shell_end() as shell:
+                server, broker, to_shell, client = await pair(sock_path, shell)
+                try:
+                    first = show_message(expires_in_ms=1_000_000, queue_ms=1_000_000)
+                    queued = show_message(expires_in_ms=5_000, queue_ms=30_000)
+                    await to_shell.call(first, PromptShown)
+                    await to_shell.call(queued, PromptShown)
+
+                    shell.user_waits(10)  # past the user's time, inside the queue wait
+                    assert shell.act(lambda: shell.prompts.controller.queued) == 1
+                    shell.user_waits(25)  # past the queue wait
+                    answered, _ = await broker.next()
+
+                    assert answered.prompt == queued.prompt
+                    assert answered.decision == DenyDecision(kind="deny", reason="prompt_not_shown")
+                finally:
+                    await client.close()
+                    await server.close()
+
+        run(scenario)
+
+    def test_a_repeated_prompt_id_leaves_the_live_prompts_route_alone(
+        self, sock_path: SocketPath
+    ) -> None:
+        """The refused duplicate must not take the live prompt's route with it: its answer and its
+        "shown" would go nowhere and the broker would time out."""
+
+        async def scenario() -> None:
+            with shell_end() as shell:
+                server, broker, to_shell, client = await pair(sock_path, shell)
+                try:
+                    message = show_message()
+                    await to_shell.call(message, PromptShown)
+                    assert await broker.next_displayed() == message.prompt
+                    with pytest.raises(Exception):  # noqa: B017,PT011  (Refused busy, as a duplicate is)
+                        await to_shell.call(message, PromptShown)
+                    shell.user_waits()
+                    deny = DenyDecision(kind="deny", reason="user_denied")
+
+                    assert shell.click(message.prompt, deny)
+                    answered, _ = await broker.next()
+
+                    assert answered.prompt == message.prompt
                 finally:
                     await client.close()
                     await server.close()

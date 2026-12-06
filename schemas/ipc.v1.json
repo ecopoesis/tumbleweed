@@ -365,7 +365,8 @@
         "reason": {
           "enum": [
             "user_denied",
-            "prompt_timeout"
+            "prompt_timeout",
+            "prompt_not_shown"
           ],
           "title": "Reason",
           "type": "string"
@@ -1221,6 +1222,44 @@
       "title": "PromptClosed",
       "type": "object"
     },
+    "PromptDisplayed": {
+      "additionalProperties": false,
+      "description": "The shell has put `prompt` on screen for the first time (#145).",
+      "properties": {
+        "kind": {
+          "const": "prompt_displayed",
+          "title": "Kind",
+          "type": "string"
+        },
+        "prompt": {
+          "pattern": "^prm_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+          "title": "Prompt",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "prompt"
+      ],
+      "title": "PromptDisplayed",
+      "type": "object"
+    },
+    "PromptDisplayedAck": {
+      "additionalProperties": false,
+      "description": "The broker took it: the prompt's own time has started.",
+      "properties": {
+        "kind": {
+          "const": "prompt_displayed_ack",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "PromptDisplayedAck",
+      "type": "object"
+    },
     "PromptShown": {
       "additionalProperties": false,
       "description": "The shell has the prompt (shown, or queued behind the one it shows).",
@@ -1468,6 +1507,7 @@
               "list_workspace": "#/$defs/ListWorkspace",
               "open_tool": "#/$defs/OpenTool",
               "ping": "#/$defs/Ping",
+              "prompt_displayed": "#/$defs/PromptDisplayed",
               "read_file": "#/$defs/ReadFile",
               "read_workspace_file": "#/$defs/ReadWorkspaceFile",
               "remove_connection": "#/$defs/RemoveConnection",
@@ -1572,6 +1612,9 @@
             },
             {
               "$ref": "#/$defs/AnswerPrompt"
+            },
+            {
+              "$ref": "#/$defs/PromptDisplayed"
             },
             {
               "$ref": "#/$defs/CancelPrompts"
@@ -1689,6 +1732,7 @@
               "pong": "#/$defs/Pong",
               "prompt_answered": "#/$defs/PromptAnswered",
               "prompt_closed": "#/$defs/PromptClosed",
+              "prompt_displayed_ack": "#/$defs/PromptDisplayedAck",
               "prompt_shown": "#/$defs/PromptShown",
               "prompts_cancelled": "#/$defs/PromptsCancelled",
               "refused": "#/$defs/Refused",
@@ -1789,6 +1833,9 @@
             },
             {
               "$ref": "#/$defs/PromptAnswered"
+            },
+            {
+              "$ref": "#/$defs/PromptDisplayedAck"
             },
             {
               "$ref": "#/$defs/PromptsCancelled"
@@ -2194,7 +2241,7 @@
     },
     "ShowPrompt": {
       "additionalProperties": false,
-      "description": "Ask the user. `scopes` are the grant scopes the user may choose from, `expires_in_ms` how\nlong the broker will wait, from now: the shell denies when it has passed.",
+      "description": "Ask the user. `scopes` are the grant scopes the user may choose from. `expires_in_ms` is\nhow long the user has once the prompt is *shown* (counted from when it first is, #145), and\n`queue_ms` how long it may wait unshown behind other prompts: the shell denies when either has\npassed.",
       "properties": {
         "access": {
           "discriminator": {
@@ -2245,6 +2292,12 @@
           "pattern": "^prm_[0-7][0-9a-hjkmnp-tv-z]{25}$",
           "title": "Prompt",
           "type": "string"
+        },
+        "queue_ms": {
+          "maximum": 3600000,
+          "minimum": 1,
+          "title": "Queue Ms",
+          "type": "integer"
         },
         "reason": {
           "maxLength": 500,
@@ -2305,7 +2358,8 @@
         "access",
         "scopes",
         "reason",
-        "expires_in_ms"
+        "expires_in_ms",
+        "queue_ms"
       ],
       "title": "ShowPrompt",
       "type": "object"

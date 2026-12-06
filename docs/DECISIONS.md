@@ -1697,7 +1697,8 @@ model.* The `undo_last_change` result is our fixed text with counts, nothing a f
 carries nothing untrusted to frame; a refusal is the broker's fixed text. The system prompt becomes v5.
 `request_access` gains `kind=write`. **Waits:** a write run's caller waits for the broker's setup, its
 snapshot and, if none can be saved, the user's answer (`RUN_SETUP_WAIT`), an undo's caller for the
-lock, the stop, two snapshots and a prompt (`UNDO_WAIT`); the agent, the client and the IPC handler
+lock, the stop, two snapshots and a prompt (`UNDO_WAIT`); each prompt counts its wait to be shown
+as well as the user's time since D37 (#145); the agent, the client and the IPC handler
 timeout derive from those constants, and a test checks the relation. (12) *#157.* S21 reads no stored
 task id (the chrome list shows no task), so `HIDDEN_TASK` does not apply. **Tests.** A real daemon with
 a fake sandbox that writes files (every acceptance item over IPC), the real sandbox under `linux` (a
@@ -3163,8 +3164,9 @@ cancelled crossing is a refused connection with reason `crossing_cancelled`. It 
 waiting set is looked at under the sender's owner, task and run only: another task's prompts, and
 another run of the same task, are untouched. (5) *A cancel can arrive first.* The two requests
 travel in order but their handlers run concurrently, so the cancel can find nothing yet while the
-prompt's request is still being checked. The run is therefore remembered for 150 s (the longest a
-request can be on its way, `PROMPT_WAIT`; at most 32 per connection, dropped with the connection)
+prompt's request is still being checked. The run is therefore remembered for `PROMPT_WAIT` (150 s when this was
+written, 275 s since D37; the longest a
+request can be on its way; at most 32 per connection, dropped with the connection)
 and a prompt for it asked in that time is denied without being shown. A `RunId` is new for every
 reply, so the memory never denies a later reply. The crossing prompt, whose run is not the
 requester's, is not remembered, and needs no memory: `connect_tools` runs without an `await` from
@@ -3205,3 +3207,52 @@ reply timeout and a new session mid-prompt, a finished reply, a chat with no bro
 **Consequences.** One more request in the broker's set (`cancel_prompts`); `PromptInterface` gains
 `cancel` and `task_ended`. The shell's prompt UI goes away at once when its reply or its task does,
 instead of up to 120 s later.
+
+## D37 — A prompt that waited behind another gets its own full time from when it is shown (2026-12-06, accepted; amends D25, D34 and D35 (5))
+
+**Context.** #145: a prompt's deadline (`expires_in_ms`, D25) started when the broker sent it, on
+every clock: the broker's `prompt_timeout`, the shell's own deadline (set in `offer`, while the
+prompt was still queued) and the caller's `PROMPT_WAIT`. The shell shows one prompt at a time, so a
+prompt behind a slow one was shown with whatever was left, or denied before the user saw it; the
+model was told only that the user did not answer in time. A timeout is a denial, so this was safe
+but unkind.
+
+**Decision.** (1) *Shown means the broker hears it.* The shell sends `prompt_displayed(prompt)`
+(`ipc/prompt_messages.py`, answered `prompt_displayed_ack`, served by the broker only) when the
+prompt first becomes the one on screen (`PromptController._next`); `ShowPrompt` gains `queue_ms`.
+(2) *Two stages in the broker.* `ShellPrompts.ask` waits up to `PROMPT_QUEUE_WAIT` (125 s) for the
+prompt to be displayed, then `prompt_timeout` from the moment the *broker* receives the message:
+never a time the shell reports, so a slow or hostile shell gains at most the queue wait. The wait
+from the send is therefore at most `prompt_timeout + PROMPT_QUEUE_WAIT` (245 s), the absolute cap,
+whatever the shell says or does not say (I9): the second stage is set once, only while the first
+runs. `BrokerService._ask` keeps an outer `asyncio.timeout` of that sum as a backstop that no
+interface can outlast. (3) *Who may say it.* Only the connection that owns the prompt, once, while it
+waits; a forged, duplicate, late or unknown `prompt_displayed` is `Refused(unknown_prompt)` and
+changes nothing (it goes through the same per-connection request limits and size caps as an answer).
+(4) *The shell's clocks.* A queued prompt has `queue_ms` to come up (past it the shell answers
+`deny(prompt_not_shown)`), and its own `expires_in_ms` from first display (past it
+`deny(prompt_timeout)`). The chrome shows no countdown (the deadline lives in the viewmodel only), so
+the visible time is whatever the controller holds. (5) *Callers.* `PROMPT_WAIT` is now
+`MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT + PROMPT_MARGIN` = 275 s; the client's wait, the daemon's
+handler budget, the agent's tool waits (`+10 s`, `+5 s`) and the remembered-cancel window (D35 (5))
+follow it, as do `RUN_SETUP_WAIT` and `UNDO_WAIT` (each adds `PROMPT_QUEUE_WAIT` for the "no undo?"
+prompt, which goes through the same `_ask`: without it the agent would give up while the broker
+still asked, and a late Allow would start an unwaited run, the #60 class), and `BrokerConfig` still requires `prompt_timeout`, the queue wait, three file system
+calls and 5 s to fit. (6) *D34's budget must cover it.* A queued prompt can now take up to 245 s
+(its tool waits up to 290 s), so the old 300 s budget covered one such prompt and no more: with the
+budget spent the reply deadline runs again, D35 takes the prompt down and the fix would largely be cosmetic.
+`prompt_wait_seconds` defaults to 600 (two prompts at the longest wait; the ceiling stays 1800).
+Queues happen in practice when the tool card's access button (the user's own click) races the
+agent's prompt, or when two tasks ask together. User-facing: a reply can now stand still for up to 600 s in all while prompts wait (plus
+`reply_timeout_seconds` for everything else), where it was 300 s. (7) *D35 holds.* A late Allow of a
+prompt that timed out or was cancelled finds nothing and grants nothing; `cancel_prompts` and a
+task ending still take down a prompt that waits unshown (they act on the waiting set, not on the
+stages); `cancelled_unshown` is unrelated (a prompt of a run already cancelled). (8) *The model's
+text.* A prompt never shown in time is a new `DenialReason`, `prompt_not_shown`: "the user could not
+be asked in time: other questions were waiting first"; a prompt shown and not answered stays
+`prompt_timeout`. A crossing prompt denied this way is `crossing_denied`. **Tests**:
+`tests/broker/test_prompt_full_time.py` (the stages, the cap, who may say it), the daemon-level
+cases in `tests/broker/test_shell_prompts.py`, `tests/shell/test_prompt_controller.py` and
+`tests/shell/test_broker_prompts.py`. **Consequences.** One more request in the broker's set;
+`PromptInterface` gains `queue_wait` and `displayed`; the longest a grant request can take is 275 s
+instead of 150 s.

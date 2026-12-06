@@ -19,6 +19,7 @@ later prompts (an imported tool's taint, #98) extend: with a new subject next to
 `capability` and `pick`.
 """
 
+from datetime import timedelta
 from typing import Annotated, Final, Literal, Protocol, Self, final
 
 from pydantic import AwareDatetime, Field, model_validator
@@ -105,6 +106,7 @@ class Allowed(PolicyModel):
 type DenialReason = Literal[
     "user_denied",  # the user pressed Deny
     "prompt_timeout",  # nobody answered in time
+    "prompt_not_shown",  # the prompt waited behind others and was never shown in time (#145)
     "no_prompt_ui",  # nobody could be asked
     "prompt_busy",  # too many questions already wait
     "prompt_failed",  # the prompt did not work, or answered wrongly
@@ -114,7 +116,8 @@ type DenialReason = Literal[
     "task_ended",  # the task ended while the prompt was waiting (D35 (7))
 ]
 """Why a prompt was not allowed: the closed set the log and the model's fixed texts are keyed by.
-The values are the strings the audit has always carried (`cancelled_unshown` is the one added)."""
+The values are the strings the audit has always carried (`cancelled_unshown` and
+`prompt_not_shown` were added later)."""
 
 
 @final
@@ -135,9 +138,20 @@ class PromptInterface(Protocol):
     """Asks the user. Implementations must not return `Allowed` unless a person at the keyboard
     or pointer decided so (I10: not by voice, not by a timeout)."""
 
+    queue_wait: timedelta
+    """The most a prompt may wait to be shown, on top of the time the user has once it is (#145):
+    the broker's absolute cap on one `ask` is `prompt_timeout + queue_wait`."""
+
     async def ask(self, prompt: GrantPrompt, owner: Owner, /) -> PromptAnswer:
         """Ask on behalf of `owner`'s connection: the one that made the task, and the only one
         whose answer counts."""
+        ...
+
+    def displayed(self, owner: Owner, prompt: PromptId, /) -> bool:
+        """The shell `owner` says `prompt` is now on screen: it gets its own full time, counted
+        from now. True only for a prompt asked of `owner` and still waiting, the first time; any
+        other (another connection's, repeated, answered, closed, unknown) is False and changes
+        nothing."""
         ...
 
     def answer(self, owner: Owner, prompt: PromptId, answer: PromptAnswer, /) -> bool:
@@ -163,8 +177,13 @@ class PromptInterface(Protocol):
 class AutoDeny:
     """The prompt interface with nobody to ask: everything is denied, so no grant is ever made."""
 
+    queue_wait = timedelta(0)
+
     async def ask(self, prompt: GrantPrompt, owner: Owner, /) -> PromptAnswer:
         return Denied(reason="no_prompt_ui")
+
+    def displayed(self, owner: Owner, prompt: PromptId, /) -> bool:
+        return False
 
     def answer(self, owner: Owner, prompt: PromptId, answer: PromptAnswer, /) -> bool:
         return False

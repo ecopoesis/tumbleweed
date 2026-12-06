@@ -42,11 +42,19 @@ class Rig:
         self.timers = Timers(self.clock)
         self.view = FakeView()
         self.answers = Answers()
-        self.controller = PromptController(self.view, self.answers, self.timers, self.clock)
+        self.displayed: list[PromptId] = []  # what the broker was told is on screen, in order
+        self.controller = PromptController(
+            self.view, self.answers, self.timers, self.clock, on_shown=self.displayed.append
+        )
 
-    def offer(self, card: PromptCard | None = None, expires_in: float = 60.0) -> PromptCard:
+    def offer(
+        self,
+        card: PromptCard | None = None,
+        expires_in: float = 60.0,
+        queue_wait: float | None = None,
+    ) -> PromptCard:
         shown = read_card() if card is None else card
-        assert self.controller.offer(shown, expires_in)
+        assert self.controller.offer(shown, expires_in, queue_wait)
         return shown
 
     def arm(self) -> None:
@@ -1200,7 +1208,7 @@ class TestNoAnswerIsADenial:
         rig.timers.advance(11)
 
         assert rig.answers.given == [
-            (waiting.prompt, DenyDecision(kind="deny", reason="prompt_timeout"))
+            (waiting.prompt, DenyDecision(kind="deny", reason="prompt_not_shown"))
         ]
         assert rig.view.shown == [first]
         assert rig.controller.queued == 0
@@ -1340,3 +1348,79 @@ def test_the_network_warning_says_what_the_grant_means_in_plain_words() -> None:
     ):
         assert phrase in NETWORK_WARNING
     assert "<" not in NETWORK_WARNING  # plain text: no markup
+
+
+class TestAPromptThatWaitedHasItsOwnFullTime:
+    """#145: the user's time counts from when the prompt is first shown, not from the offer."""
+
+    def test_a_prompt_shown_late_has_its_full_time_from_then(self, rig: Rig) -> None:
+        first = rig.offer(expires_in=100)
+        second = rig.offer(expires_in=30, queue_wait=100)
+        rig.timers.advance(25)  # past what the old clock would have left it (5 s)
+        rig.arm()
+        assert rig.controller.choose(first.prompt, DENY)  # the second comes up now
+        assert rig.controller.current == second
+        rig.answers.given.clear()
+
+        rig.timers.advance(29)
+        assert rig.controller.current == second  # killed by: the deadline left running from offer
+        rig.timers.advance(2)
+
+        assert rig.answers.given == [
+            (second.prompt, DenyDecision(kind="deny", reason="prompt_timeout"))
+        ]
+
+    def test_a_prompt_that_never_comes_up_is_denied_not_shown_at_the_queue_wait(
+        self, rig: Rig
+    ) -> None:
+        first = rig.offer(expires_in=1000)
+        waiting = rig.offer(expires_in=30, queue_wait=50)
+
+        rig.timers.advance(49)
+        assert rig.controller.queued == 1
+        rig.timers.advance(2)
+
+        assert rig.answers.given == [
+            (waiting.prompt, DenyDecision(kind="deny", reason="prompt_not_shown"))
+        ]
+        assert rig.controller.current == first
+        assert rig.displayed == [first.prompt]  # the broker is never told the second came up
+
+    def test_the_broker_is_told_once_when_each_prompt_first_comes_up(self, rig: Rig) -> None:
+        first = rig.offer()
+        second = rig.offer()
+        assert rig.displayed == [first.prompt]  # at once: nothing was ahead of it
+
+        rig.arm()
+        rig.controller.choose(first.prompt, DENY)
+        assert rig.displayed == [first.prompt, second.prompt]  # only now, not at the offer
+
+        rig.arm()
+        rig.controller.choose(second.prompt, DENY)
+        assert rig.displayed == [first.prompt, second.prompt]
+
+    def test_a_prompt_the_broker_took_down_while_waiting_is_never_reported_shown(
+        self, rig: Rig
+    ) -> None:
+        first = rig.offer()
+        waiting = rig.offer()
+
+        rig.controller.withdraw(waiting.prompt)
+        rig.arm()
+        rig.controller.choose(first.prompt, DENY)
+
+        assert rig.displayed == [first.prompt]
+
+    def test_a_report_that_fails_does_not_stop_the_prompt_being_shown(self) -> None:
+        def explode(prompt: PromptId, /) -> None:
+            raise RuntimeError("the connection is gone")
+
+        clock = Clock()
+        view = FakeView()
+        controller = PromptController(view, Answers(), Timers(clock), clock, on_shown=explode)
+        card = read_card()
+
+        assert controller.offer(card, 60.0)
+
+        assert controller.current == card
+        assert view.shown == [card]
