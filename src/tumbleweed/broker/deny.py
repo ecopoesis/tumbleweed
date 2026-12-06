@@ -31,11 +31,14 @@ held under `/System/Volumes/Data`, where the data volume is mounted and from whe
 Cost. `check` and `check_text` are not pure: each reads the names in the directories of every
 home that can hold a link out of the hidden namespace (`DenyRules._link_forms`, D33 (11)): the
 home, and each real hidden directory (not `~/.cache`; of `~/.local` only `share`, `state` and
-`bin`) down to `_MAX_DEPTH` (3) levels, so `~/.config/a/b/c` is looked at and `~/.config/a/b/c/d`
-is not. Names only (`os.scandir` of a directory opened once, no `stat` per entry): 7 ms for a
-home of 2,800 names, 18 ms for a fake one of 8,500 (Steam, flatpak, 200 apps in `~/.config`),
-and the caps are 100,000 names and 4096 links per home and check. A home that cannot be read,
-or is over a cap, refuses every request inside it. A link deeper than that is not followed.
+`bin`) down to `_MAX_DEPTH` (4) levels, so `~/.config/a/b/c/d` is looked at and
+`~/.config/a/b/c/d/e` is not. Names only (`os.scandir` of a directory opened once, no `stat` per
+entry): a decision costs 24 ms on a developer home (5,000 names; 21 ms at three levels) and
+59 ms on a fake heavy one (16,000 names: 200 apps in `~/.config`, Steam, a cargo registry; 42 ms at
+three levels), and the caps are 100,000 names and 4096 links per home and check. A home that
+cannot be read, or is over a cap, refuses every request inside it. A link deeper than that is not
+followed. The name cap counts every name read, regular files at the deepest level too: it bounds
+the `readdir` work, and the deepest level is where most names are.
 
 Limits.
 
@@ -565,7 +568,7 @@ _MAX_LOGGED: Final = 1024  # problems a `SkipLog` remembers having logged, in al
 
 _DIRECTORY: Final = os.O_DIRECTORY | os.O_CLOEXEC
 _O_PATH: Final = getattr(os, "O_PATH", None)  # Linux: a descriptor that needs no permission
-_MAX_DEPTH: Final = 3  # levels below each hidden directory whose names are read (see _link_forms)
+_MAX_DEPTH: Final = 4  # levels below each hidden directory whose names are read (see _link_forms)
 
 
 class _Dir(NamedTuple):
@@ -596,15 +599,13 @@ class _Dir(NamedTuple):
             os.close(self.fd)
 
 
-_MAX_CACHED: Final = 2 * _MAX_LINKS  # links whose resolved form is kept (all homes)
-
-
 @final
 class LinkCache:
     """Where each link of the homes led, kept across decisions: resolving a link costs about
     0.4 ms (a walk of its target), and a home-manager profile or a cursor theme has hundreds.
     Meant to live as long as the service, like `SkipLog`; used from several threads, hence the
-    lock; at most `_MAX_CACHED` links are kept (the oldest inserted goes first: FIFO, not LRU).
+    lock; at most `_MAX_LINKS` links per home of the rules are kept (the oldest inserted goes first:
+    FIFO, not LRU), which bounds the memory (D33 (11)).
 
     An entry is served only while the link and what it leads to look as they did: the link's
     device, inode and change time (`lstat`; a change of the modification time changes it too),
@@ -657,7 +658,7 @@ class LinkCache:
         route = posixpath.join(routes[parent], name)
         return os.path.realpath(route) if posixpath.islink(route) else route
 
-    def form(self, link: str, routes: dict[str, str]) -> DenyForm | None:
+    def form(self, link: str, routes: dict[str, str], limit: int) -> DenyForm | None:
         signature = self._signature(link)
         route = self._route(link, routes) if signature is not None else None
         if route is not None:
@@ -671,10 +672,50 @@ class LinkCache:
         if signature is not None and route is not None and form is not None:
             with self._lock:
                 self._items.pop(link, None)
-                while len(self._items) >= _MAX_CACHED:
+                while len(self._items) >= limit:
                     del self._items[next(iter(self._items))]
                 self._items[link] = (signature, route, form)
         return form
+
+
+# What Wine makes in `drive_c/users/<user>`, as links to the home's own folders (winecfg, shell32;
+# the `My ...` names are older prefixes'). Compared folded: they are Windows names.
+_WINE_USER_FOLDERS: Final = frozenset(
+    fold_name(name)
+    for name in (
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Music",
+        "Pictures",
+        "Videos",
+        "Templates",
+        "My Documents",
+        "My Music",
+        "My Pictures",
+        "My Videos",
+    )
+)
+
+
+def _in_wine_user_folder(link: str) -> bool:
+    """`link` is one of the user-folder links of a Wine prefix: named as Wine names them, directly
+    in `<prefix>/drive_c/users/<user>`, where `<prefix>` holds `dosdevices` as a real directory.
+    They lead to the user's files, not to configuration, and protecting them would refuse every
+    grant on those folders. Any other link there (`AppData`, which Windows programs read their
+    plugins from and Wine runs `Startup` items of) is a link like any other."""
+    directory, name = posixpath.split(link)
+    users, user = posixpath.split(directory)
+    drive, users_name = posixpath.split(users)
+    prefix, drive_name = posixpath.split(drive)
+    if not user or users_name != "users" or drive_name != "drive_c" or not prefix:
+        return False
+    if fold_name(name) not in _WINE_USER_FOLDERS:
+        return False
+    try:
+        return stat.S_ISDIR(os.lstat(posixpath.join(prefix, "dosdevices")).st_mode)
+    except OSError:
+        return False
 
 
 @final
@@ -686,11 +727,12 @@ class _Forms:
     would be inside it and every grant refused. It is not recorded; the link is named in
     `ignored`, for the journal."""
 
-    __slots__ = ("_routes", "_scoped", "cache", "homes", "ignored", "items")
+    __slots__ = ("_routes", "_scoped", "cache", "homes", "ignored", "items", "limit")
 
-    def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache) -> None:
+    def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache, limit: int) -> None:
         self.homes = homes
         self.cache = cache
+        self.limit = limit  # links the cache may keep: `_MAX_LINKS` for each home of the rules
         self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
         self._routes: dict[str, str] = {}  # the directories of targets, resolved once
         self.items: list[DenyForm] = []
@@ -698,7 +740,7 @@ class _Forms:
 
     def add_link(self, link: str) -> None:
         """Record where the link at `link` leads (see `LinkCache`)."""
-        form = self.cache.form(link, self._routes)
+        form = self.cache.form(link, self._routes, self.limit)
         if form is not None:
             self.add(form, link)
 
@@ -711,7 +753,34 @@ class _Forms:
             self._scoped[directory] = tuple(scopes)
         return self._scoped[directory]
 
+    def _is_home_folder(self, link: str) -> bool:
+        """The link's own target text, one hop (never followed further), is a home or a folder
+        directly in one: where Wine's user-folder link is made to lead, whatever that folder is
+        itself (`~/Documents -> /data/Documents` on another disk is common). `Desktop ->
+        ~/dotfiles/x` does not, and the end of a chain into a hidden folder is refused by the
+        hidden class whatever is dropped here (D33 (11)); the test of a hidden name is defence in
+        depth for that reason."""
+        try:
+            text = os.readlink(link)  # noqa: PTH115  (a name; pathlib would parse it again)
+            hop = tuple(
+                fold_name(name)
+                for name in components_of(
+                    posixpath.normpath(posixpath.join(posixpath.dirname(link), text))
+                )
+            )
+        except (OSError, InvalidValueError):
+            return False
+        return any(
+            hop == home or (hop[:-1] == home and not hop[-1].startswith(".")) for home in self.homes
+        )
+
     def add(self, form: DenyForm, link: str) -> None:
+        if _in_wine_user_folder(link) and self._is_home_folder(link):
+            self.ignored.append(
+                f"{link!r} is a Wine user-folder link (a shortcut to your own folders): "
+                "not treated as a protected target"
+            )
+            return
         wide = len(form.folded)
         if any(scope[:wide] == form.folded for scope in self._scopes(posixpath.dirname(link))):
             self.ignored.append(
@@ -1083,7 +1152,7 @@ class DenyRules:
         `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
         relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
         `~/.local`. **Not covered:** a link more than `_MAX_DEPTH` levels below one of those
-        (`~/.config/a/b/c/d`, #192).
+        (`~/.config/a/b/c/d/e`; `~/.config/nvim/pack/x/start/plugin` is the first that is common).
         Every directory is opened once, without following a link (a directory swapped for a link
         since it was listed is recorded as a link, never scanned through: #187); every name in
         it is read (names only, no `stat` per entry) and only links are resolved, so the cost is
@@ -1101,7 +1170,7 @@ class DenyRules:
         for home in self._home_paths:
             budget = _Budget()
             messages: list[str] = []
-            found = _Forms(self._homes, self._log.links)
+            found = _Forms(self._homes, self._log.links, max(1, len(self._home_paths)) * _MAX_LINKS)
             try:
                 _scan_home(home, self._xdg_roots, found, budget, messages)
             except _Unchecked as failure:

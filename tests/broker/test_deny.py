@@ -43,6 +43,7 @@ from tumbleweed.broker.deny import (
     UNCHECKED_HOME,
     DenyEntry,
     DenyForm,
+    LinkCache,
     SkipLog,
 )
 from tumbleweed.core.types import CanonicalPath
@@ -1348,7 +1349,8 @@ class TestNestedAndDanglingLinks:
 
 class TestLinksDeeperInHiddenDirectories:
     """Stow folds a package at the highest directory it can, so a link may be `~/.config/a/b`
-    (#180): the walk goes `_MAX_DEPTH` (3) levels below each hidden directory."""
+    (#180), or deeper where stow does not fold or a plugin manager links packs (#192): the walk goes
+    `_MAX_DEPTH` (4) levels below each hidden directory."""
 
     HIDDEN = "hidden entries of the home"
 
@@ -1362,11 +1364,13 @@ class TestLinksDeeperInHiddenDirectories:
         [
             ".config/a/b",
             ".config/a/b/c",
+            ".config/a/b/c/d",  # the deepest level: a mutant with 3 misses it
+            ".vim/pack/x/start/plugin",
             ".config/nvim/lua/plugins",
             ".mozilla-like/a/b/c",  # a hidden directory the list of names knows nothing of
-            ".local/share/a/b/c",  # as deep below `share` as `~/.config/a/b/c` below `.config`
-            ".local/state/a/b/c",
-            ".local/bin/a/b/c",
+            ".local/share/a/b/c/d",  # as deep below `share` as `~/.config/a/b/c/d` below `.config`
+            ".local/state/a/b/c/d",
+            ".local/bin/a/b/c/d",
         ],
     )
     def test_a_link_up_to_the_limit_is_followed(self, world: World, where: str) -> None:
@@ -1383,9 +1387,11 @@ class TestLinksDeeperInHiddenDirectories:
         stored = StoredPath(path=str(target / "f"), identity=FsIdentity(fsid=1, ino=2))
         assert world.rules.check_text(stored) is not None
 
-    @pytest.mark.parametrize("where", [".config/a/b/c/d", ".local/share/a/b/c/d", ".x/a/b/c/d"])
-    def test_a_link_past_the_limit_is_not_followed_yet(self, world: World, where: str) -> None:
-        """Documented limit (D33 (11), #192): asserted, so a change of the depth is noticed."""
+    @pytest.mark.parametrize(
+        "where", [".config/a/b/c/d/e", ".local/share/a/b/c/d/e", ".x/a/b/c/d/e"]
+    )
+    def test_a_link_past_the_limit_is_not_followed(self, world: World, where: str) -> None:
+        """Documented limit (D33 (11)): asserted, so a change of the depth is noticed."""
         target = self.target(world)
         link = world.home / where
         link.parent.mkdir(parents=True)
@@ -1414,8 +1420,7 @@ class TestLinksDeeperInHiddenDirectories:
 
     def test_a_relocated_xdg_home_is_walked_as_deep(self, world: World) -> None:
         moved = world.base / "elsewhere" / "cfg"
-        (moved / "a" / "b").mkdir(parents=True)
-        (moved / "a" / "b" / "c").mkdir()
+        (moved / "a" / "b" / "c" / "d").mkdir(parents=True)
         context = DenyContext(
             homes=(str(world.home),),
             config_home=str(moved),
@@ -1426,8 +1431,8 @@ class TestLinksDeeperInHiddenDirectories:
         )
         rules = DenyRules.build(context)
         near, far = self.target(world, "near"), self.target(world, "far")
-        (moved / "a" / "b" / "link").symlink_to(near)
-        (moved / "a" / "b" / "c" / "link").symlink_to(far)
+        (moved / "a" / "b" / "c" / "link").symlink_to(near)
+        (moved / "a" / "b" / "c" / "d" / "link").symlink_to(far)
 
         assert rules.check(resolve(near / "f")) is not None
         assert rules.check(resolve(far / "f")) is None
@@ -1481,6 +1486,113 @@ class TestLinksDeeperInHiddenDirectories:
             (deep / f"l{number}").symlink_to(world.home / "Documents")
 
         assert relation_of(world, world.home / "Photos") == (UNCHECKED_HOME, INSIDE)
+
+    def test_a_stow_tree_without_folding_protects_its_package_files(self, world: World) -> None:
+        """`stow --no-folding nvim`: real directories down to the file, and a relative link to the
+        package file at level 4 (`~/.config/nvim/lua/plugins/x.lua`)."""
+        package = world.home / "dotfiles" / "nvim" / ".config" / "nvim" / "lua" / "plugins"
+        package.mkdir(parents=True)
+        (package / "x.lua").touch()
+        (package / "y.lua").touch()
+        (world.home / "dotfiles" / "other").mkdir()
+        live = world.home / ".config" / "nvim" / "lua" / "plugins"
+        live.mkdir(parents=True)
+        (live / "x.lua").symlink_to("../../../../dotfiles/nvim/.config/nvim/lua/plugins/x.lua")
+
+        assert relation_of(world, package / "x.lua") == (self.HIDDEN, EQUAL)
+        assert relation_of(world, package) == (self.HIDDEN, ANCESTOR)
+        assert relation_of(world, world.home / "dotfiles") == (self.HIDDEN, ANCESTOR)
+        assert relation_of(world, package / "y.lua") is None  # not linked: not a target
+        assert relation_of(world, world.home / "dotfiles" / "other") is None
+
+    def test_a_vim_pack_link_protects_the_plugin_and_its_ancestors(self, world: World) -> None:
+        plugin = world.home / "code" / "plugin"
+        plugin.mkdir(parents=True)
+        (world.home / "code" / "unrelated").mkdir()
+        start = world.home / ".vim" / "pack" / "x" / "start"
+        start.mkdir(parents=True)
+        (start / "plugin").symlink_to(plugin)
+
+        assert relation_of(world, plugin) == (self.HIDDEN, EQUAL)
+        assert relation_of(world, plugin / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, world.home / "code") == (self.HIDDEN, ANCESTOR)
+        assert relation_of(world, world.home / "code" / "unrelated") is None
+
+    def test_the_cache_serves_what_a_fresh_one_finds_at_the_deepest_level(
+        self, world: World
+    ) -> None:
+        """A level-4 link, served from a warm cache, is judged as a fresh cache judges it after
+        the repository it leads to is moved (a compatibility link left behind) and after it is
+        retargeted: the route and the signature are checked at every depth."""
+        (world.home / "dotfiles" / "plug").mkdir(parents=True)
+        (world.home / "repos").mkdir()
+        (world.home / "new").mkdir()
+        start = world.home / ".vim" / "pack" / "x" / "start"
+        start.mkdir(parents=True)
+        (start / "plug").symlink_to(world.home / "dotfiles" / "plug")
+        log = SkipLog()
+        probes = ("repos", "repos/dotfiles", "repos/dotfiles/plug", "dotfiles", "new")
+
+        def outcomes(rules: DenyRules) -> list[tuple[str, DenyRelation] | None]:
+            found = [rules.check(resolve(world.home / each)) for each in probes]
+            return [None if one is None else (one.entry, one.relation) for one in found]
+
+        assert DenyRules.build(world.context, log).check(resolve(world.home / "dotfiles"))
+
+        (world.home / "dotfiles").rename(world.home / "repos" / "dotfiles")
+        (world.home / "dotfiles").symlink_to("repos/dotfiles")
+        warm = outcomes(DenyRules.build(world.context, log))
+        assert warm == outcomes(DenyRules.build(world.context))
+        assert warm[0] == (self.HIDDEN, ANCESTOR)  # ~/repos holds the target now
+
+        (start / "plug").unlink()
+        (start / "plug").symlink_to(world.home / "new")
+        warm = outcomes(DenyRules.build(world.context, log))
+        assert warm == outcomes(DenyRules.build(world.context))
+        assert warm[4] == (self.HIDDEN, EQUAL)
+        assert warm[2] is None
+
+    def test_names_at_the_deepest_level_count_against_the_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 50)
+        deep = world.home / ".config" / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        for number in range(60):
+            (deep / f"f{number}").touch()
+
+        assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
+
+    def test_names_past_the_deepest_level_are_not_read(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 50)
+        deep = world.home / ".config" / "a" / "b" / "c" / "d"
+        deep.mkdir(parents=True)
+        for number in range(60):
+            (deep / f"f{number}").touch()
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_links_at_the_deepest_level_count_against_the_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 5)
+        deep = world.home / ".config" / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        for number in range(6):
+            (deep / f"l{number}").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Photos") == (UNCHECKED_HOME, INSIDE)
+
+    def test_a_directory_at_the_deepest_level_that_cannot_be_listed_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        deep = world.home / ".config" / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        fail_listing(monkeypatch, deep, errno.ENOSPC)
+
+        assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
 
     def test_a_directory_below_the_first_level_that_cannot_be_listed_refuses_the_home(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -2068,16 +2180,14 @@ class TestTheLinkCache:
     ) -> None:
         """The last name is `..`, `.` or empty: it names no component to test for being a link,
         so the whole text is resolved (a lexical join would leave the `..` in the route)."""
-        from tumbleweed.broker.deny import LinkCache
-
         (world.home / "proj" / "sub").mkdir(parents=True)
         link = world.home / ".config" / "l"
         link.symlink_to(str(world.home / "proj" / "sub") + ending)
 
         route = LinkCache._route(str(link), {})  # noqa: SLF001  (the route is the subject)
 
-        assert route == os.path.realpath(link)
         assert route is not None
+        assert route == os.path.realpath(link)
         assert ".." not in route.split("/")
 
     @pytest.mark.parametrize("moved", ["a", "b", "c"])
@@ -2166,13 +2276,76 @@ class TestTheLinkCache:
         assert len(resolved) == 4
         assert found is not None
 
-    def test_the_cache_is_bounded(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("tumbleweed.broker.deny._MAX_CACHED", 3)
-        for number in range(8):
+    def test_the_cache_is_bounded_by_the_homes_present(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One home keeps `_MAX_LINKS` links, however many it has had: three links, then three
+        others in their place, leave three entries (memory is about 7-14 KB each)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        for number in range(3):
             self.link(world, f"l{number}")
         log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+        for number in range(3):
+            (world.home / ".config" / f"l{number}").unlink()
+            self.link(world, f"m{number}")
 
         self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert len(log.links._items) == 3  # noqa: SLF001  (the bound is what is tested)
+
+    def test_the_cache_holds_every_home_at_the_link_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two homes, each at the cap, both fit: the oldest would otherwise be evicted and
+        resolved again at every decision (a cost, never a stale answer)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        other = world.base / "other"
+        other.mkdir()
+        for number in range(3):
+            self.link(world, f"l{number}")
+            target = other / f"t{number}"
+            target.mkdir()
+            (other / f".cfg{number}").symlink_to(target)
+        log = SkipLog()
+        context = DenyContext(
+            homes=(str(world.home), str(other)),
+            config_home=str(world.home / ".config"),
+            data_home=str(world.home / ".local" / "share"),
+            state_home=str(world.home / ".local" / "state"),
+            cache_home=str(world.home / ".cache"),
+        )
+
+        DenyRules.build(context, log=log).check(resolve(world.home / "Documents"))
+
+        assert len(log.links._items) == 6  # noqa: SLF001  (the bound is what is tested)
+
+    def test_a_home_reached_through_a_link_is_one_home_for_the_cache_bound(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`/home -> /var/home`: the home as written and as resolved are two folded forms of one
+        home, and the bound is `_MAX_LINKS` for it, not for each form."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        alias = world.base / "alias"
+        alias.symlink_to(world.home)
+        for number in range(6):
+            self.link(world, f"l{number}")
+        log = SkipLog()
+        context = DenyContext(
+            homes=(str(alias),),
+            config_home=str(alias / ".config"),
+            data_home=str(alias / ".local" / "share"),
+            state_home=str(alias / ".local" / "state"),
+            cache_home=str(alias / ".cache"),
+        )
+        for number in range(3, 6):
+            (world.home / ".config" / f"l{number}").unlink()
+
+        DenyRules.build(context, log=log).check(resolve(world.home / "Documents"))
+        for number in range(3):
+            (world.home / ".config" / f"l{number}").unlink()
+            self.link(world, f"m{number}")
+        DenyRules.build(context, log=log).check(resolve(world.home / "Documents"))
 
         assert len(log.links._items) == 3  # noqa: SLF001  (the bound is what is tested)
 
@@ -2478,6 +2651,184 @@ class TestLinksThatLeadToTheWholeFileSystem:
         assert relation_of(world, world.home / "Documents") is None
         assert relation_of(world, world.base / "elsewhere") is None
         assert relation_of(world, Path("/usr")) is None
+
+    XDG: ClassVar = (
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Music",
+        "Pictures",
+        "Videos",
+        "Templates",
+    )
+
+    def user_folders(self, world: World, user: Path) -> None:
+        """What winecfg makes: `<X> -> ~/<X>` for each XDG folder that exists, and the home itself
+        in older prefixes."""
+        user.mkdir(parents=True)
+        for folder in self.XDG:
+            (world.home / folder).mkdir(exist_ok=True)
+            (world.home / folder / "report.odt").touch()
+            (user / folder).symlink_to(world.home / folder)
+        (user / "My Documents").symlink_to(world.home)
+
+    def test_wines_user_folders_at_the_fourth_level_do_not_refuse_the_folders(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """`~/.wine/drive_c/users/<u>/Documents -> ~/Documents` leads to the user's files: left
+        out like `z:`, so every folder and file in them stays grantable."""
+        drive_c = self.wine(world)
+        self.user_folders(world, drive_c / "users" / "u")
+        (world.home / "code" / "proj").mkdir(parents=True)
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            for folder in self.XDG:
+                assert relation_of(world, world.home / folder) is None
+                assert relation_of(world, world.home / folder / "report.odt") is None
+            assert relation_of(world, world.home / "code" / "proj") is None
+            assert relation_of(world, world.home / "Photos") is None
+        lines = [r.getMessage() for r in caplog.records if "Wine user-folder" in r.getMessage()]
+        assert len(lines) == len(self.XDG) + 1  # each link once, however many decisions
+        assert relation_of(world, drive_c / "f") is not None  # the prefix itself stays protected
+
+    def test_the_same_links_in_a_directory_that_is_no_prefix_are_recorded(
+        self, world: World
+    ) -> None:
+        """No `dosdevices`: a tree of this shape is a stow package or a plugin, and its links to
+        the home's folders are targets as any other."""
+        self.user_folders(world, world.home / ".config" / "drive_c" / "users" / "u")
+
+        assert relation_of(world, world.home / "Downloads") == (self.HIDDEN, EQUAL)
+        assert relation_of(world, world.home / "Downloads" / "report.odt") == (
+            self.HIDDEN,
+            INSIDE,
+        )
+
+    def test_a_hidden_link_to_a_home_folder_elsewhere_still_protects_it(self, world: World) -> None:
+        """The exception is by location, never by target: `~/.config/autostart -> ~/Desktop`
+        makes a `.desktop` file written there run at login, beside a real prefix whose own
+        `Desktop` link is left out."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / "Desktop").mkdir()
+        (drive_c / "users" / "u" / "Desktop").symlink_to(world.home / "Desktop")
+        (world.home / ".config" / "autostart").symlink_to(world.home / "Desktop")
+
+        assert relation_of(world, world.home / "Desktop" / "a.desktop") == (self.HIDDEN, INSIDE)
+
+    @pytest.mark.parametrize("name", ["AppData", "Startup", "Desktop"])
+    def test_a_link_in_a_prefix_that_is_not_a_user_folder_of_the_home_is_a_target(
+        self, world: World, name: str
+    ) -> None:
+        """`users/u/AppData -> ~/dotfiles/x` (Windows programs read plugins from it, and Wine
+        runs `Startup` items), and a `Desktop` that does not lead to a folder of the home, keep
+        their targets protected."""
+        drive_c = self.wine(world)
+        user = drive_c / "users" / "u"
+        user.mkdir(parents=True)
+        target = world.home / "dotfiles" / "x"
+        target.mkdir(parents=True)
+        (user / name).symlink_to(target)
+
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, world.home / "dotfiles") == (self.HIDDEN, ANCESTOR)
+
+    def test_a_link_with_another_name_to_a_home_folder_is_a_target(self, world: World) -> None:
+        """The name is checked as well as the target: `AppData -> ~/Documents` is not one of the
+        links Wine makes."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (drive_c / "users" / "u" / "AppData").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_user_folder_link_into_a_hidden_folder_is_a_target(self, world: World) -> None:
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / ".stuff").mkdir()
+        (drive_c / "users" / "u" / "Documents").symlink_to(world.home / ".stuff")
+
+        assert relation_of(world, world.home / ".stuff" / "f") is not None
+
+    def test_the_names_of_the_user_folders_are_compared_folded(self, world: World) -> None:
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (drive_c / "users" / "u" / "DOCUMENTS").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Documents" / "f") is None
+
+    @pytest.mark.parametrize("marker", ["link", "file", "missing"])
+    def test_a_dosdevices_that_is_not_a_directory_makes_no_prefix(
+        self, world: World, marker: str
+    ) -> None:
+        prefix = world.home / ".wine"
+        user = prefix / "drive_c" / "users" / "u"
+        user.mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (user / "Documents").symlink_to(world.home / "Documents")
+        if marker == "link":
+            (world.base / "elsewhere").mkdir(exist_ok=True)  # a link that resolves to a directory
+            (prefix / "dosdevices").symlink_to(world.base / "elsewhere")
+        elif marker == "file":
+            (prefix / "dosdevices").touch()
+
+        assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
+
+    def test_user_folders_that_are_links_to_another_disk_stay_grantable(self, world: World) -> None:
+        """`~/Documents -> /data/Documents`, and Wine's link to `~/Documents`: judged by where
+        the link leads (one hop), not by where that ends."""
+        drive_c = self.wine(world)
+        user = drive_c / "users" / "u"
+        user.mkdir(parents=True)
+        data = world.base / "data"
+        for folder in ("Documents", "Music"):
+            (data / folder).mkdir(parents=True)
+            (data / folder / "f").touch()
+            shutil.rmtree(world.home / folder, ignore_errors=True)  # the fixture's own
+            (world.home / folder).symlink_to(data / folder)
+            (user / folder).symlink_to(world.home / folder)
+
+        for path in (
+            world.home / "Documents" / "f",
+            data / "Documents" / "f",
+            data / "Music",
+            data,
+        ):
+            assert relation_of(world, path) is None
+
+    def test_a_user_folder_that_ends_in_a_hidden_folder_is_still_refused(
+        self, world: World
+    ) -> None:
+        """`Desktop -> ~/vis -> ~/.config/secret` is dropped as a link, and the hidden end is
+        refused by name, as it would be with no Wine."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / ".config" / "secret").mkdir()
+        (world.home / "vis").symlink_to(world.home / ".config" / "secret")
+        (drive_c / "users" / "u" / "Desktop").symlink_to(world.home / "vis")
+
+        assert relation_of(world, world.home / ".config" / "secret" / "f") is not None
+
+    def test_a_user_folder_text_that_leaves_the_home_is_a_target(self, world: World) -> None:
+        """Wine writes the XDG folder's own text into the link: `XDG_DOCUMENTS_DIR=/data/docs`
+        gives `Documents -> /data/docs`, which is not a folder of the home, and stays refused."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        docs = world.base / "data" / "docs"
+        docs.mkdir(parents=True)
+        (drive_c / "users" / "u" / "Documents").symlink_to(docs)
+
+        assert relation_of(world, docs / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_directory_between_drive_c_and_the_user_is_not_users(self, world: World) -> None:
+        drive_c = self.wine(world)
+        (drive_c / "other" / "u").mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (drive_c / "other" / "u" / "Documents").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
 
     def test_the_link_is_named_once_in_the_journal(
         self, world: World, caplog: pytest.LogCaptureFixture
