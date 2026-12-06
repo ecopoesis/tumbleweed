@@ -1,12 +1,15 @@
 """File-system helpers for the broker tests: special files and permission checks."""
 
 import contextlib
+import logging
 import os
 import socket
 import stat
 from pathlib import Path
 
 import pytest
+
+LOG = logging.getLogger(__name__)
 
 
 def make_fifo(path: Path) -> Path:
@@ -55,7 +58,12 @@ def remove_chain(parent: Path, name: str) -> None:
             above = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=here)
             os.close(here)
             here = above
-            os.rmdir(each, dir_fd=here)
+            try:
+                os.rmdir(each, dir_fd=here)
+            except OSError:  # cleanup must not mask the failure of the test that called it
+                LOG.warning(
+                    "could not remove %s from the chain under %s", each, parent, exc_info=True
+                )
     finally:
         os.close(here)
 

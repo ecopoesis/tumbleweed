@@ -821,3 +821,14 @@ def test_a_scratch_home_holding_a_chain_too_deep_for_rmtree_is_removed(
         (root / "file.txt").write_text("x")
 
     assert not root.exists()
+
+
+def test_remove_chain_that_cannot_remove_a_level_does_not_raise(tmp_path: Path) -> None:
+    parent = tmp_path / "p"
+    parent.mkdir()
+    chain(parent, "deep", 5)
+    (parent / "deep" / "x" / "stray.txt").write_text("not a directory of the chain")
+
+    remove_chain(parent, "deep")  # logs; raising here would hide the failure of the test
+
+    assert (parent / "deep" / "x" / "stray.txt").exists()
