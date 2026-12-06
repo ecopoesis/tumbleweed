@@ -283,7 +283,7 @@ class TestLimitsAndRegistration:
                 AgentLimits(prompt_wait_seconds=value)
 
     def test_the_default_budget_covers_two_prompts_that_each_waited_to_be_shown(self) -> None:
-        """#145, D36: a queued prompt takes up to its queue wait and then its own time. A budget
+        """#145, D37: a queued prompt takes up to its queue wait and then its own time. A budget
         that cannot hold two of them lets the reply deadline run again mid-prompt, and D35 takes
         the prompt down: the longer wait would be cosmetic. Killed by: the old default of 300."""
         longest = (MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT).total_seconds()

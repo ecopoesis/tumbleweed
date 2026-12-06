@@ -3206,7 +3206,7 @@ reply timeout and a new session mid-prompt, a finished reply, a chat with no bro
 `cancel` and `task_ended`. The shell's prompt UI goes away at once when its reply or its task does,
 instead of up to 120 s later.
 
-## D36 — A prompt that waited behind another gets its own full time from when it is shown (2026-12-06, accepted; amends D25 and D34)
+## D37 — A prompt that waited behind another gets its own full time from when it is shown (2026-12-06, accepted; amends D25 and D34)
 
 **Context.** #145: a prompt's deadline (`expires_in_ms`, D25) started when the broker sent it, on
 every clock: the broker's `prompt_timeout`, the shell's own deadline (set in `offer`, while the

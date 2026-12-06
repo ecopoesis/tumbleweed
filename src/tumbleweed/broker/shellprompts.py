@@ -10,7 +10,7 @@ task, and waits for the `AnswerPrompt` the shell sends back. What makes the answ
   waiting. (`Owner` is one IPC connection: the daemon makes one per connection.)
 - **A timeout, a closed connection or any failure is a denial** and never a grant (I10). When the
   broker gives up (its timeout cancels `ask`) it tells the shell to take the prompt down.
-- **Two stages of waiting (#145, D36).** The shell shows one prompt at a time, so a prompt may wait
+- **Two stages of waiting (#145, D37).** The shell shows one prompt at a time, so a prompt may wait
   behind another. `ask` waits up to `queue_wait` for the shell to say the prompt is on screen
   (`displayed`, only from its owner, once), then `timeout` from the moment the broker hears it. A
   shell that never says it gets `Denied(prompt_not_shown)`; one that does gets the user's full time
