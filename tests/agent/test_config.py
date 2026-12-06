@@ -217,6 +217,7 @@ class TestFile:
     def test_a_huge_config_file_is_refused_unread(self, home: Path) -> None:
         path = home / "config" / "tumbleweed" / "config.toml"
         path.write_text("#" * (MAX_CONFIG_BYTES + 1))
+        path.chmod(0o600)  # pass the mode check so the size check is what refuses it
 
         with pytest.raises(ConfigError, match="must be under"):
             load_config(environ_for(home))

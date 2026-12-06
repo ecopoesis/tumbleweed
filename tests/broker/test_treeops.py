@@ -666,6 +666,7 @@ def test_a_file_swapped_while_it_is_unlocked_is_refused(
             swapped.append(True)
             (root / "secret.txt").rename(root / "moved.txt")
             (root / "secret.txt").write_text("another")
+            (root / "secret.txt").chmod(0o644)  # not the umask's
         return real(path, flags, *args, **kwargs)  # type: ignore[arg-type]  # delegating
 
     monkeypatch.setattr(os, "open", swap)
