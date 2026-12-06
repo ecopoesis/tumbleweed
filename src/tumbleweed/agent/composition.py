@@ -173,4 +173,5 @@ def register_composition_tools(
         ConnectToolsInput,
         connect_tools,
         timeout_seconds=_PROMPT_SECONDS + 5.0,
+        waits_for_user=True,
     )

@@ -295,6 +295,7 @@ def register_access_tools(registry: ToolRegistry, tasks: TaskSession, link: Brok
         RequestAccessInput,
         request_access,
         timeout_seconds=_PROMPT_SECONDS + 5.0,
+        waits_for_user=True,
     )
     registry.register(
         ToolName("undo_last_change"),

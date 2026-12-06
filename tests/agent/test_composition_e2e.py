@@ -237,6 +237,23 @@ def seed(thread: BrokerThread) -> tuple[ToolId, ToolId, ToolId]:
     return thread.link().call_blocking(work, deadline=20)
 
 
+class TestPromptingToolsPauseTheReplyDeadline:
+    def test_exactly_the_tools_that_raise_a_trusted_prompt_wait_for_the_user(self) -> None:
+        # D34: the reply deadline stands still only for these; a mutant that drops the flag from
+        # one of them fails here (and in tests/agent/test_reply_deadline.py).
+        with broker() as thread:
+            registry = session(thread).registry
+            waiting = {
+                name: registry.user_wait_seconds(name)
+                for name in ("request_access", "connect_tools", "run_code", "read_file")
+            }
+
+        assert waiting["request_access"] is not None
+        assert waiting["connect_tools"] is not None
+        assert waiting["run_code"] is None
+        assert waiting["read_file"] is None
+
+
 class TestFeedOneToolIntoAnother:
     def test_the_photo_tools_output_flows_into_the_collage_tool_across_tasks(self) -> None:
         with broker() as thread:
