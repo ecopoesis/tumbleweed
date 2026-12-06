@@ -2092,6 +2092,17 @@ class TestToolGrantNotices:
 
         assert found == [(tool, NoticeReason.NEW_VERSION)]
 
+    def test_a_run_of_another_version_is_told_as_a_new_version_whoever_started_it(
+        self, world: World, task: TaskState
+    ) -> None:
+        tool = ToolId.new()
+        grant = self.grant(world, tool, content_hash=HASH_A)
+        run = run_context(RunTrigger.MODEL, tool=tool, content_hash=HASH_B)
+
+        found = self.notices(world, task, run, [grant])
+
+        assert found == [(tool, NoticeReason.NEW_VERSION)]
+
     def test_two_grants_skipped_for_one_reason_are_told_once(
         self, world: World, task: TaskState
     ) -> None:
@@ -2099,7 +2110,7 @@ class TestToolGrantNotices:
         tool = ToolId.new()
         first = self.grant(world, tool)
         second = self.grant(world, tool, path=world.home / "Docs")
-        run = run_context(RunTrigger.MODEL, tool=tool, content_hash=HASH_B)
+        run = run_context(RunTrigger.MODEL, tool=tool, content_hash=HASH_A)
 
         found = self.notices(world, task, run, [first, second])
 

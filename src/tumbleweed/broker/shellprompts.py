@@ -367,7 +367,12 @@ class ShellPrompts:
             _log.info("a notice was not taken by the shell: %s", error)
 
     async def close(self) -> None:
-        """Wait for the shell to be told of the prompts that ended (shutdown)."""
+        """Wait for the shell to be told of the prompts that ended (shutdown); the notices still
+        on their way are not waited for."""
+        for sending in self._notices.values():
+            for notice in sending:
+                notice.cancel()
+        self._notices.clear()
         if self._closing:
             _done, stuck = await asyncio.wait(
                 set(self._closing), timeout=_CLOSE_TIMEOUT.total_seconds()

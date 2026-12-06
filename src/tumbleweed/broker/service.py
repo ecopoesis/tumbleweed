@@ -1310,15 +1310,13 @@ class BrokerService:
             ) from None
 
     def _tell_of_unapplied(
-        self, live: _Live, context: RunContext, selection: GrantSelection
+        self, live: _Live, context: RunContext, grants: Sequence[Grant], selection: GrantSelection
     ) -> None:
         """Tell the user, once per (tool, reason) in a task, that a grant that exists for this
         tool did not apply to this run (#167). The broker's own selection decides, the run is
         never waited for, and a failure to tell is never the run's."""
         try:
-            notices = tool_grant_notices(
-                self._grants_for(live), selection, context, now=self._now()
-            )
+            notices = tool_grant_notices(grants, selection, context, now=self._now())
             _tool, name = self._tool_of(live, context)
             for notice in notices:
                 key = (notice.tool, notice.reason)
@@ -2991,10 +2989,9 @@ class BrokerService:
             context = self._context(live, request.run, request.origin)
             connected = self._inputs_of(live, context)
             payload = self._payload_of(live, request, context, connected)
-            selection = select_grants(
-                live.state, context, self._grants_for(live), rules=rules, now=self._now()
-            )
-            self._tell_of_unapplied(live, context, selection)
+            grants = self._grants_for(live)
+            selection = select_grants(live.state, context, grants, rules=rules, now=self._now())
+            self._tell_of_unapplied(live, context, grants, selection)
             mounts = disjoint_mounts(
                 [
                     Mount(

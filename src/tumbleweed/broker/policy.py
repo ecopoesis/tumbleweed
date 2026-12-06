@@ -464,7 +464,12 @@ def tool_grant_notices(
             continue
         match skipped.reason:
             case SkipReason.NOT_USER_TRIGGERED:
-                found.add(NoticeReason.NOT_USER_TRIGGERED)
+                # The trigger is checked first, but for another version the user's own press
+                # would not have applied it either: that is the news.
+                if grant.content_hash == binding.content_hash:
+                    found.add(NoticeReason.NOT_USER_TRIGGERED)
+                elif not this_version_granted:
+                    found.add(NoticeReason.NEW_VERSION)
             case SkipReason.OTHER_TOOL:  # the same tool, so another version
                 if not this_version_granted:
                     found.add(NoticeReason.NEW_VERSION)
