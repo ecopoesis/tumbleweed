@@ -185,7 +185,7 @@ chat = "claude-sonnet-5-5"              # one setting per role         (TUMBLEWE
 [agent.limits]                          # per reply (ARCHITECTURE I9)
 max_iterations = 8                      # model calls, each tool round trip is one more
 max_turn_output_tokens = 16000          # up to 128000, thinking included: cost and time, not size
-reply_timeout_seconds = 120             # wall-clock, retries and tools included
+reply_timeout_seconds = 120             # wall-clock, retries and tools included, but not prompt waits
 prompt_wait_seconds = 300               # extra, in all: the time spent waiting on prompts
 ```
 

@@ -182,6 +182,41 @@ def test_many_prompts_share_one_budget() -> None:
     assert len(rig.entered) == 2
 
 
+def test_a_prompt_longer_than_the_budget_is_charged_only_the_budget() -> None:
+    # 20 s of prompt against a budget of 5: the deadline moves out by 5, not by the 20 spent.
+    rig = Rig(
+        [ask(), FakeTurn(chunks=("x",), hang=True)], waits=[20.0], reply_timeout=100, prompt_wait=5
+    )
+
+    async def scenario(loop: VirtualLoop) -> float:
+        with pytest.raises(ReplyTimeoutError, match=r"not counting 5 seconds"):
+            await rig.reply()
+        return loop.now
+
+    # killed by: `used = loop.time() - start` without the min with the extension
+    assert virtual(scenario) == pytest.approx(105.0)
+
+
+def test_a_deadline_that_is_already_due_is_not_extended() -> None:
+    rig = Rig([ask()], waits=[10.0], reply_timeout=5, prompt_wait=300)
+
+    async def scenario(loop: VirtualLoop) -> None:
+        # Hold the loop's callbacks past the deadline, then let the prompt start: the model's
+        # call ends at t=0, but the tool starts only after a blocking step of 6 s.
+        original = rig.registry.user_wait_seconds
+
+        def late(name: str) -> float | None:
+            loop.now += 6.0  # the deadline (5 s) is due; its callback has not run yet
+            return original(name)
+
+        rig.registry.user_wait_seconds = late  # type: ignore[method-assign]  # a test double
+        with pytest.raises(ReplyTimeoutError):
+            await rig.reply()
+        assert loop.now == pytest.approx(6.0)
+
+    virtual(scenario)
+
+
 def test_a_budget_of_zero_turns_the_pause_off() -> None:
     rig = Rig([ask(), FakeTurn(chunks=("done",))], waits=[100.0], reply_timeout=10, prompt_wait=0)
 

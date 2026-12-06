@@ -102,6 +102,12 @@ class _PromptPause:
     def __init__(self, deadline: asyncio.Timeout, budget: float) -> None:
         self._deadline = deadline
         self._budget = budget
+        self._start_budget = budget
+
+    @property
+    def spent(self) -> float:
+        """Seconds the deadline has stood still so far."""
+        return self._start_budget - self._budget
 
     @contextlib.contextmanager
     def waiting(self, bound: float | None) -> Iterator[None]:
@@ -111,6 +117,9 @@ class _PromptPause:
             return
         loop = asyncio.get_running_loop()
         start = loop.time()
+        if when <= start:  # already due, only its callback has not run: nothing to extend
+            yield
+            return
         extra = min(self._budget, bound)
         self._deadline.reschedule(when + extra)
         try:
@@ -157,15 +166,21 @@ class AgentLoop:
         `typed` says the user wrote `user_text`; a message the shell wrote from a canvas event is
         not kept across a fresh start (D26 (4))."""
         deadline = asyncio.timeout(self._limits.reply_timeout_seconds)
+        pause = _PromptPause(deadline, self._limits.prompt_wait_seconds)
         try:
             async with deadline:
-                pause = _PromptPause(deadline, self._limits.prompt_wait_seconds)
                 return await self._run(history, user_text, on_text, deadline, pause, typed)
         except TimeoutError:
             if not deadline.expired():
                 raise
+            waited = round(pause.spent)
+            note = (
+                f" (not counting {waited} seconds spent waiting for you on prompts)"
+                if waited
+                else ""
+            )
             raise ReplyTimeoutError(
-                f"The reply took longer than {self._limits.reply_timeout_seconds} seconds "
+                f"The reply took longer than {self._limits.reply_timeout_seconds} seconds{note} "
                 "and was stopped."
             ) from None
 

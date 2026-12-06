@@ -1519,8 +1519,8 @@ Each invariant names where it is enforced. Reviews check every change against th
   The agent's limits are enforced in three places: `agent.limits` holds the values and refuses
   out-of-range settings; `agent.loop` enforces iterations per reply, output tokens per reply, the
   bytes of reply text (`MAX_REPLY_BYTES`, the hard guarantee that a reply fits a transcript message;
-  tokens do not bound bytes) and the reply timeout around the whole run, tool calls included (minus the time spent on a trusted
-  prompt, within `prompt_wait_seconds`, D34);
+  tokens do not bound bytes) and the reply timeout around the whole run, tool calls included
+  (except the run time of a `waits_for_user` tool, up to `prompt_wait_seconds` in all, D34);
   `agent.runtime` allows one reply at a time and bounds the user's message. The size of what a
   server can make the shell read is bounded in the transport (`agent.anthropic_provider`, counted
   on the bytes as they arrive: 1 MiB plus 256 bytes per output token the reply may use for a
