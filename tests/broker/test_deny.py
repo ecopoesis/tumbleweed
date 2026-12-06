@@ -1951,6 +1951,30 @@ class TestTheLinkCache:
             assert shared.check_text(stored) == fresh.check_text(stored), each
         assert shared.check(resolve(world.home / "repos")) is not None
 
+    def test_a_chain_of_store_links_to_a_repository_that_is_moved(self, world: World) -> None:
+        """home-manager's `mkOutOfStoreSymlink`: `~/.config/nvim -> store/a -> store/b ->
+        ~/dotfiles/nvim`; then `~/dotfiles` is moved and a compatibility link left."""
+        home = world.home
+        (home / "dotfiles" / "nvim").mkdir(parents=True)
+        (home / "store").mkdir()
+        (home / "repos").mkdir()
+        (home / "store" / "b").symlink_to(home / "dotfiles" / "nvim")
+        (home / "store" / "a").symlink_to(home / "store" / "b")
+        (home / ".config" / "nvim").symlink_to(home / "store" / "a")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(home / "dotfiles")) is not None
+
+        (home / "dotfiles").rename(home / "repos" / "dotfiles")
+        (home / "dotfiles").symlink_to("repos/dotfiles")
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in ("repos", "repos/dotfiles", "repos/dotfiles/nvim", "dotfiles", "store"):
+            path = home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+        assert shared.check(resolve(home / "repos")) is not None
+
     @pytest.mark.parametrize("moved", ["a", "b", "c"])
     def test_a_chain_of_three_links_with_any_part_moved_behind_a_compatibility_link(
         self, world: World, moved: str

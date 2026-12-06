@@ -2815,24 +2815,27 @@ the stow `--no-folding` case (#192): vim and nvim packs (`~/.vim/pack/<x>/start/
 user-folder links (`~/.wine/drive_c/users/<u>/Documents`). **Each link found costs a resolution of
 its target, about 0.4 ms, so the form of each is kept across decisions** in a `LinkCache` the
 service holds (with its `SkipLog`), served only while the link's and the target's `lstat`/`stat`
-signature (device, inode, change time) and the **route** of the target (`realpath` of its directory,
-looked up once per decision for the links in it, and of the whole if its own name is a link, so a
-link in any component counts) are the ones it was resolved under: a repository moved with a
-compatibility link left behind (`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`)
-keeps the link's and the target's inodes and times and changes only the route, and the form would
-not protect `~/repos`, at most 4,096 links, the oldest inserted evicted first (FIFO, not LRU), and
-never for a dangling link. Link paths are logged with `%r`, so a control character in a name cannot
-forge a journal line. The link cap is 4,096 because cursor themes put 70 to 150 alias links each at
-level 3 (about eight of them, or a big recursive home-manager tree, would pass 1,024). With 1,000
-links at level 3 (home-manager's `recursive = true`, cursor themes under `~/.icons`) a decision cost
-about 0.25-0.5 s before and 12-15 ms after; with 4,000 links, 1.1-1.9 s for the first and 45 ms after
-(the first decision after the service starts, or after a link changes, still pays). A refusal by a
-link's target is logged by the journal with the link (INFO, never in the refusal text). The cost
-grows with the names: measured on a fake home (200 apps in `~/.config`, Steam and flatpak trees
-under `~/.local/share`, 8,500 names reached) 18 ms per decision, against 9 ms before; on a real
-developer home (2,800 names reached) 7 ms against 3 ms; first read cold from disk, 70 ms once. **A
-link whose target is, or contains, the directory the link is in or a home of the rules protects
-nothing meaningful and is left out**: Wine's `~/.wine/dosdevices/z: -> /` (also
+signature (device, inode, change time) and the **route** of the target are the ones it was resolved
+under. The route is where the link really leads with every link on the way resolved, the whole chain
+(home-manager's `mkOutOfStoreSymlink` makes `~/.config/nvim -> store -> store -> ~/dotfiles/nvim`):
+`realpath` of the directory that holds the first hop's target, looked up once per decision for all
+the links in it, and of the whole if that target's own name is a link, so a link in any component
+counts. It is what a moved repository changes: a repository moved with a compatibility link left
+behind (`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) keeps the link's and the
+target's inodes and times and changes only the route, and a form served after it would not protect
+`~/repos`. The cache holds at most 4,096 links, evicts the oldest inserted first (FIFO, not LRU),
+and never keeps a dangling link. Link paths are logged with `%r`, so a control character in a name
+cannot forge a journal line. The link cap is 4,096 because cursor themes put 70 to 150 alias links
+each at level 3 (about eight of them, or a big recursive home-manager tree, would pass 1,024). With
+1,000 links at level 3 (home-manager's `recursive = true`, cursor themes under `~/.icons`) a
+decision cost about 0.25-0.5 s before and 12-15 ms after; with 4,000 links, 1.1-1.9 s for the first
+and 45 ms after (the first decision after the service starts, or after a link changes, still pays).
+A refusal by a link's target is logged by the journal with the link (INFO, never in the refusal
+text). The cost grows with the names: measured on a fake home (200 apps in `~/.config`, Steam and
+flatpak trees under `~/.local/share`, 8,500 names reached) 18 ms per decision, against 9 ms before;
+on a real developer home (2,800 names reached) 7 ms against 3 ms; first read cold from disk, 70 ms
+once. **A link whose target is, or contains, the directory the link is in or a home of the rules
+protects nothing meaningful and is left out**: Wine's `~/.wine/dosdevices/z: -> /` (also
 `~/.cxoffice/<bottle>/dosdevices/z:`) would make every path inside a protected target, and every
 grant would be refused; the link is named once in the journal (a WARNING through the `SkipLog`, the
 path in the journal only), the other links of the prefix (`c: -> ../drive_c`) are kept; the same
