@@ -173,6 +173,9 @@ class TestAGrant:
 
         def recording(card: PromptCard, expires_in: float) -> bool:
             taken = real_offer(card, expires_in)
+            current = controller.current
+            assert current is not None
+            assert current.prompt == card.prompt
             offered.append(taken)
             return taken
 
@@ -188,10 +191,13 @@ class TestAGrant:
 
             outcome = broker.wait(pending)
 
+            assert pump_until(lambda: bool(offered))
             assert offered == [True]  # it was shown, to nobody who answered
             assert not outcome.granted
             assert outcome.message == "the user did not answer in time"
-            assert pump_until(lambda: not shown(shell))  # ClosePrompt took it down
+            assert pump_until(
+                lambda: not shown(shell)
+            )  # down unanswered: ClosePrompt (the shell's timers are fake and never fire)
             assert not shell.window.prompt_banner.get_visible()
             assert shell.window.canvas.is_sensitive()
 

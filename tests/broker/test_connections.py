@@ -6,6 +6,7 @@ for word, and every refusal is audited with a closed reason.
 
 import asyncio
 import dataclasses
+from collections.abc import Sequence
 
 import pytest
 
@@ -588,10 +589,18 @@ class TestEdges:
                 assert sorted(counts.values()) == [1, cap]  # mine kept, theirs bounded
 
                 await theirs.close()
-                await asyncio.sleep(0.2)
-                assert sorted(
-                    each.owner
-                    for each in rig.daemon.service._ended.values()  # noqa: SLF001
-                ) == [owner for owner in counts if counts[owner] == 1]  # only mine is left
+                only_mine = [owner for owner in counts if counts[owner] == 1]
+
+                def owners() -> Sequence[object]:
+                    return sorted(
+                        each.owner
+                        for each in rig.daemon.service._ended.values()  # noqa: SLF001
+                    )
+
+                # The broker drops a closed connection's record on its own time: wait for it.
+                async with asyncio.timeout(10):
+                    while owners() != only_mine:  # noqa: ASYNC110
+                        await asyncio.sleep(0.01)
+                assert owners() == only_mine  # only mine is left
 
         run(scenario)

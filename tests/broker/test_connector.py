@@ -164,13 +164,12 @@ class TestTheHeartbeat:
                 client.connection.call = counting  # type: ignore[method-assign,assignment]  # a seam to count
 
                 # Wait for the condition, not a fixed window: a loaded host stretches the sleeps.
-                async with asyncio.timeout(30):
-                    await third.wait()
+                await third.wait()  # bounded by run()'s deadline below
 
                 assert pings >= 3
                 assert not client.is_closed
 
-        run(scenario)
+        run(scenario, deadline=30)
 
     def test_a_closed_client_stops_pinging_and_closing_twice_is_fine(self) -> None:
         async def scenario() -> None:

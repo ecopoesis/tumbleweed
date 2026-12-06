@@ -60,14 +60,14 @@ def test_a_broker_that_is_not_there_costs_one_attempt_then_a_pause() -> None:
         attempts.append(time.monotonic())
         raise TumbleweedError("no socket")
 
-    link = BrokerLink(factory, retry_floor=0.3, retry_ceiling=1.0)
+    link = BrokerLink(factory, retry_floor=2.0, retry_ceiling=4.0)
     try:
         for _ in range(3):
             with pytest.raises(BrokerUnavailableError):
                 link.call_blocking(start, deadline=2.0)
 
         assert len(attempts) == 1  # the pause refuses the next two without trying
-        time.sleep(0.35)
+        time.sleep(2.1)  # past the pause, which a slow host only stretches the 3 calls inside
         with pytest.raises(BrokerUnavailableError):
             link.call_blocking(start, deadline=2.0)
         assert len(attempts) == 2
