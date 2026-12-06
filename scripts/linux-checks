@@ -15,10 +15,11 @@ echo "bwrap OK: created all namespaces as uid $(id -u) and ran a command in them
 # that are not per-test run once, in shard 1; every shard proves bubblewrap works (above) and runs
 # its slice under the TUMBLEWEED_CI guard. Unset: everything, as a developer's run does. Set but
 # malformed (even empty): pytest refuses it, so a typo is never a green run that tested nothing.
-shard_args=()
+# No arrays here: macOS's /bin/bash 3.2 treats an empty one as unbound under `set -u`.
+sharded=0
 first_shard=1
 if [ "${TUMBLEWEED_SHARD+set}" = set ]; then
-    shard_args=(--shard "$TUMBLEWEED_SHARD")
+    sharded=1
     [ "${TUMBLEWEED_SHARD%%/*}" = 1 ] || first_shard=0
 fi
 
@@ -45,5 +46,10 @@ if [ "$first_shard" = 1 ]; then
     uv run lint-imports
 fi
 
-step "pytest ${shard_args[*]}"
-uv run pytest "${shard_args[@]}"
+if [ "$sharded" = 1 ]; then
+    step "pytest --shard $TUMBLEWEED_SHARD"
+    uv run pytest --shard "$TUMBLEWEED_SHARD"
+else
+    step "pytest"
+    uv run pytest
+fi

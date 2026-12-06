@@ -29,9 +29,9 @@ jobs:
     runs-on: ubuntu-24.04
     # One job ran the whole suite: 28-40 minutes on main in December 2026, 36 of them in pytest
     # (the image build is ~1.5), against a limit that already cancelled passing runs twice (#161).
-    # Now N jobs each run a slice of the test files (tests/plugins/shard.py: a stable hash of the
-    # file path), so a run takes about a third of that and the suite can triple before a slice
-    # nears its limit. The matrix is the only place N is written: tests/test_shard.py fails if a
+    # Now N jobs each run a slice of the test files (tests/plugins/shard.py: a table of measured
+    # times, and a stable hash of the file path for files not in it), so a slice takes 13 to 17
+    # minutes in all and the suite can nearly double before one nears its limit. The matrix is the only place N is written: tests/test_shard.py fails if a
     # shard of the list is missing or this job stops passing it, so no test file can fall out of CI.
     # Hangs are still caught per test by pytest-timeout (120 s).
     timeout-minutes: 30
@@ -79,7 +79,9 @@ jobs:
     if: github.event_name != 'workflow_dispatch'  # a manual dispatch runs `nixos-vm` only
     name: macOS (platform-neutral subset, Python ${{ matrix.python }})
     runs-on: macos-15 # Apple Silicon, like the development machines
-    timeout-minutes: 30
+    # Python 3.12's run took 28 of 30 minutes (pytest 1580 s) on #214, a few runs after the Linux
+    # job's limit had the same problem (#161): the suite grows, and this job is not sliced.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -150,7 +152,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch'  # a manual dispatch runs `nixos-vm` only
     name: Nix (flake check, aarch64 evaluation, the suite in nix develop)
     runs-on: ubuntu-24.04
-    # In parallel with the `linux` slices, about 12 to 15 minutes each (#161). This job is the same
+    # In parallel with the `linux` slices, about 13 to 17 minutes each (#161, D36). This job is the same
     # suite again, run in the dev shell (under weston), plus a cold Nix build: the store is not
     # cached between runs (an action cache would be one more thing to trust with it), so every run
     # downloads the dev shell from cache.nixos.org, about 13 GB. Hangs are still caught per test by

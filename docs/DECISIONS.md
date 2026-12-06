@@ -2514,7 +2514,7 @@ the image, so the job prepares it: unprivileged user namespaces on (as the Linux
 `merged_usr`, need what the image has), the `tumbleweed-peer` user and sudo rule of the Dockerfile (the
 real-uid IPC tests), and unused SDKs removed first, because the dev shell's store is about 13 GB, most
 of it Piper's PyTorch, and `/` of a runner is small. **Cost.** #161: the Linux job's slices (D36) take
-about 12 to 15 minutes each (see D36 for the measured times). This job is the same suite plus a download of the dev shell on every run (the store is
+about 13 to 17 minutes each (pytest 9 to 12 minutes of it, D36). This job is the same suite plus a download of the dev shell on every run (the store is
 not cached between runs: an action cache would be one more thing trusted with the store's
 integrity), so plan on about the same, 25 to 35 minutes, in parallel with them; compiling nothing. It is still one job, with its own 60-minute limit.
 Format, lint and mypy are not repeated: they would test nixpkgs' ruff and mypy, not the locked ones.
@@ -3231,19 +3231,22 @@ between the slowest and the fastest), so the table was added, built by `scripts/
 --durations-min=0.05`, summed per file and packed longest first into the lightest slice, slice 1
 starting 150 s behind for its extra checks). Its prediction was 668 s per slice. **Refreshing the
 table:** when a slice's pytest takes more than about 1.3 times another's, add the durations flag to
-the pytest line of `scripts/linux-checks` on a scratch branch, push, save each job's log (`gh api
+the last pytest line only (the full or sharded run) of `scripts/linux-checks` on a scratch branch, push, save each job's log (`gh api
 --allow-escape-sequences repos/<owner>/<repo>/actions/jobs/<id>/logs`) and run `uv run python
-scripts/shard_table.py --slices 3 --prelude-seconds 150 <logs>`. A malformed spec, even an empty
+scripts/shard_table.py --slices 3 --prelude-seconds 150 <logs>`. A row for a file that no longer exists fails
+`tests/test_shard.py`; deleting a stale row by hand is fine (the file falls back to the hash). A
+malformed spec, even an empty
 one, and a slice that selects no test are usage errors, so a typo is never a green run that tested
 nothing. (3) *The guard.* `tests/test_shard.py` collects the real suite whole and as each of the CI's slices
 and fails unless the slices are disjoint and together are exactly the whole, and unless `ci.yml`'s
 matrix is exactly `1..N` and passes `matrix.shard/strategy.job-total`: a test cannot fall out of CI
-without a test failing, in every slice. (4) *What runs where.* Every slice runs the bubblewrap check
+without a test failing: the partition of the real suite is checked in every slice, and the `ci.yml` checks in the macOS and `nix` jobs (they need a checkout, which the image lacks; both set `TUMBLEWEED_REQUIRE_WORKFLOWS=1`, and a test fails if either stops). (4) *What runs where.* Every slice runs the bubblewrap check
 and its tests under `TUMBLEWEED_CI=1`, so the skip guard (`tests/plugins/host.py`) holds in all of
 them; the Docker-context step and the once-only checks (smoke and Landlock tests, ruff format and
 check, mypy, import contracts) run in slice 1 only. Coverage is reported, not thresholded, so a
 slice's report covers its files only. `scripts/test-linux` for developers runs everything unless
 `TUMBLEWEED_SHARD` is set. (5) The `nix` job still runs the whole suite in one job.
-**Consequences.** Each job's name changed (`Linux 1/3 (...)`); main has no branch protection, so no
+**Consequences.** The macOS jobs' limit went from 30 to 40 minutes: Python 3.12's run took 28 (pytest
+1580 s), the same growth, and they are not sliced. Each job's name changed (`Linux 1/3 (...)`); main has no branch protection, so no
 required check moved. The table goes stale as tests are added (new files are placed by the hash, so
 nothing is lost, only balance); refresh it as described in (2). The guard covers both paths.

@@ -56,7 +56,10 @@ def test_the_partition_is_stable_across_processes_and_versions() -> None:
 
 
 def test_a_files_tests_stay_in_one_shard() -> None:
-    assert shard_of("tests/a.py::test_1[x]", 3) == shard_of("tests/a.py::TestC::test_2", 3)
+    """Only the path counts, never the rest of the node id (a hash of all of it would split a
+    file's tests between jobs)."""
+    ids = [f"tests/a.py::TestC::test_{n}[p{n}]" for n in range(40)] + ["tests/a.py"]
+    assert len({shard_of(nodeid, 8) for nodeid in ids}) == 1
 
 
 @pytest.fixture
@@ -169,7 +172,7 @@ def test_a_ci_job_requires_the_workflow_checks_to_run(ci_yml: None) -> None:
     required = [
         name
         for name in ("macos", "nix")
-        if re.search(rf'{host.REQUIRE_WORKFLOWS_ENV_VAR}: "1"', _ci_job(name))
+        if re.search(rf'^\s+{host.REQUIRE_WORKFLOWS_ENV_VAR}: "1"', _ci_job(name), re.MULTILINE)
     ]
     assert required == ["macos", "nix"]
 

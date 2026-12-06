@@ -5,6 +5,7 @@ container, where there is none).
 """
 
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -258,3 +259,15 @@ def test_a_malformed_shard_reaches_pytest_and_is_never_a_full_run(
 
     assert result.returncode != 0
     assert calls == [f"run pytest --shard {shard} CI=1"]
+
+
+def test_linux_checks_uses_no_bash_arrays() -> None:
+    """macOS's /bin/bash 3.2 (the one this file's tests find there) treats an empty array as
+    unbound under `set -u`, which failed the script on a Mac in CI. Arrays are not needed here, and
+    this catches them on any host, which a run on Linux's bash 5 does not."""
+    text = "\n".join(
+        line
+        for line in (ROOT / "scripts" / "linux-checks").read_text().splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert not re.search(r"\[[@*]\]|=\(|declare -a|local -a", text)
