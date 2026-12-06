@@ -3,7 +3,10 @@
 import contextlib
 import os
 import socket
+import stat
 from pathlib import Path
+
+import pytest
 
 
 def make_fifo(path: Path) -> Path:
@@ -54,3 +57,36 @@ def remove_chain(parent: Path, name: str) -> None:
                 os.close(opened)
     finally:
         os.close(top)
+
+
+def fail_listing(monkeypatch: pytest.MonkeyPatch, suffix: str, code: int) -> None:
+    """Make listing a directory whose path ends in `suffix` fail with `code`."""
+    real = os.scandir
+
+    def broken(path: str) -> object:
+        if str(path).endswith(suffix):
+            raise OSError(code, os.strerror(code))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", broken)
+
+
+def owned_by_someone_else(monkeypatch: pytest.MonkeyPatch, *places: Path) -> None:
+    """Make `os.stat` report another uid for each of `places`, and for a link to one **when it
+    follows the link**: a root-owned directory, which a test cannot create. What `lstat` says
+    about a link stays the user's."""
+    targets = {os.path.realpath(place) for place in places}
+    real = os.stat
+
+    def fake(path: str, *args: object, **kwargs: object) -> os.stat_result:
+        found = real(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through of the call
+        follows = kwargs.get("follow_symlinks", True)
+        if os.path.realpath(str(path)) in targets and (
+            follows or not stat.S_ISLNK(os.lstat(path).st_mode)
+        ):
+            fields = list(found)
+            fields[4] = os.getuid() + 1  # st_uid
+            return os.stat_result(fields)
+        return found
+
+    monkeypatch.setattr(os, "stat", fake)

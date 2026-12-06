@@ -121,7 +121,7 @@ from tumbleweed.broker.connections import (
     port_named,
     type_mismatch_text,
 )
-from tumbleweed.broker.deny import DenyRules
+from tumbleweed.broker.deny import DenyRules, SkipLog
 from tumbleweed.broker.errors import (
     AuditError,
     FsTimeoutError,
@@ -772,6 +772,7 @@ class BrokerService:
         self._prompts = prompts
         self._clock = clock
         self._deny = config.deny_context(environ)
+        self._skip_log = SkipLog()  # one for all requests: a skipped directory is logged once
         self._live: dict[TaskId, _Live] = {}
         self._ended: dict[TaskId, _EndedTask] = {}  # D31 (2): ended tasks' instances, per owner
         self._slots = asyncio.Semaphore(config.max_concurrent_runs)
@@ -2170,7 +2171,9 @@ class BrokerService:
         return resolved
 
     async def _rules(self) -> DenyRules:
-        rules: DenyRules = await self._fs.call(partial(DenyRules.build, self._deny))
+        rules: DenyRules = await self._fs.call(
+            partial(DenyRules.build, self._deny, log=self._skip_log)
+        )
         return rules
 
     def _answer_prompt(self, owner: Owner, request: AnswerPrompt) -> ResponseBody:

@@ -57,6 +57,8 @@ import os
 import platform
 import posixpath
 import pwd
+import stat
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -549,8 +551,10 @@ class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error
         self.cause = cause
 
 
-_FUSE_ERRORS: Final = frozenset({errno.ENOTCONN, errno.EIO, errno.ENODEV, errno.ESTALE})
-_SKIPPED: Final[set[str]] = set()  # the sub-directories skipped (and logged) so far
+# `ENOTCONN` is not here: a dead mount cannot be `stat`ed, so nobody can show it is not the
+# user's and it fails closed whoever mounted it.
+_FUSE_ERRORS: Final = frozenset({errno.EIO, errno.ENODEV, errno.ESTALE})
+_MAX_LOGGED: Final = 1024  # what one `DenyRules` remembers having logged
 
 
 def _scan_directory(
@@ -584,59 +588,140 @@ def _scan_directory(
     return directories
 
 
-def _not_the_users(directory: str) -> bool:
-    """The directory is neither owned by this user nor writable by them."""
+def _not_owned(directory: str, *, follow: bool) -> bool:
+    """The directory belongs to another user, by the uid `stat` reports (a FUSE file system
+    chooses what it reports: sshfs with `idmap=none` shows the remote uids). With `follow` a link
+    is judged by what it leads to (a relocated XDG home); without, a link is never another
+    user's: a real directory of a listing that was replaced by a link since is the user's doing.
+    What cannot be examined (a dead mount, `ENOTCONN`) is taken to be the user's, so that the
+    caller fails closed."""
     try:
-        return os.lstat(directory).st_uid != os.getuid() and not os.access(directory, os.W_OK)
+        found = Path(directory).stat(follow_symlinks=follow)
     except OSError:
         return False
+    return not stat.S_ISLNK(found.st_mode) and found.st_uid != os.getuid()
 
 
-def _scan_sub(directory: str, *, forms: list[DenyForm], budget: _Budget) -> list[str]:
-    """Scan a real hidden sub-directory of a home, skipping the two cases in which there is
-    nothing to refuse, and failing closed (`_Unchecked`) in every other.
+def _not_the_users(directory: str, *, follow: bool = False) -> bool:
+    """The directory is neither owned by this user nor writable by them."""
+    return _not_owned(directory, follow=follow) and not os.access(directory, os.W_OK)
 
-    - **No search permission** (`EACCES` and no `x` for this user: a root-owned `0700`
-      `~/.docker` from a `sudo docker login`): no process of this user can follow a link inside
-      it, so none can reach a target through it.
-    - **A broken FUSE mount** (`ENOTCONN`, `EIO`, ...: a stale `~/.gvfs`): a real directory of
-      the mount, not a link (it came from the listing as a directory, `follow_symlinks=False`),
-      so nothing in it leads out of it that a user process could follow either.
 
-    - **A directory the user neither owns nor can write** (root's `0750` or `--x` directory,
-      a future `~/.snapshots`): no link of the user's can be in it, since making one needs
-      write permission, and a link of someone else's is not the user's to follow out.
+def _scan_sub(
+    directory: str,
+    *,
+    forms: list[DenyForm],
+    budget: _Budget,
+    skipped: list[str],
+    follow: bool = False,
+) -> list[str]:
+    """Scan a real hidden sub-directory of a home, skipping the cases in which there is nothing
+    to refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory
+    **the user does not own**; one they own that cannot be searched or listed (a mode `000`, a
+    FUSE mount of their own failing with `EIO`) refuses the home, because they can restore it
+    (`chmod`, a remount) and a link inside, not followed while it was skipped, is live again.
 
-    A directory the user owns, or can write, with `x` but not `r` is not skipped: a link inside
-    can be followed by name, and cannot be listed. The home itself never takes this path."""
+    - **Not the user's and not searchable** (`EACCES` and no `x` for this user: a root-owned
+      `0700` `~/.docker` from a `sudo docker login`): no process of this user can follow a link
+      inside it, and only its owner can change that.
+    - **Not the user's and not writable by them** (root's `0750` or `--x` directory, a future
+      `~/.snapshots`): no link of the user's can be in it, since making one needs write
+      permission, and a link of someone else's is not the user's to follow out.
+    - **Not the user's and a broken FUSE mount** (`EIO`, `ESTALE`, `ENODEV`: a mount made by
+      another user, e.g. with `allow_other`): only its owner can remount it. A mount of the
+      user's own fails closed, and so does `ENOTCONN` whoever mounted it (a dead mount cannot be
+      `stat`ed to show who owns it): `fusermount -u` clears it.
+
+    Ownership is judged without following a link (`follow` is for a relocated XDG home, which
+    may be one): a directory of the listing that was replaced by a link since is not skipped.
+
+    A directory the user owns or can write, with `x` but not `r`, is not skipped either: a link
+    inside can be followed by name, and cannot be listed. The home itself never takes this
+    path. Each skip is appended to `skipped` (the caller logs it, once)."""
     try:
         return _scan_directory(directory, hidden_only=False, forms=forms, budget=budget)
     except _Unchecked as failure:
         cause = failure.cause
-        denied = isinstance(cause, PermissionError) and (
-            not os.access(directory, os.X_OK) or _not_the_users(directory)
-        )
-        if not (denied or cause.errno in _FUSE_ERRORS):
+        if isinstance(cause, PermissionError):
+            denied = _not_the_users(directory, follow=follow) or (
+                _not_owned(directory, follow=follow) and not os.access(directory, os.X_OK)
+            )
+        else:
+            denied = cause.errno in _FUSE_ERRORS and _not_owned(directory, follow=follow)
+        if not denied:
             raise
-        if directory not in _SKIPPED and len(_SKIPPED) < 1024:
-            _SKIPPED.add(directory)
-            _LOG.warning("%s is not listed for hidden links (%s): skipped", directory, cause)
+        skipped.append(f"{directory} is not listed for hidden links ({cause}): skipped")
         return []
 
 
-def _scan_home(home: str, xdg_roots: Sequence[str], forms: list[DenyForm], budget: _Budget) -> None:
+_LOCAL_CHILDREN: Final = ("share", "state", "bin")
+
+
+def _is_real_directory(path: str) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _scan_home(
+    home: str,
+    xdg_roots: Sequence[str],
+    forms: list[DenyForm],
+    budget: _Budget,
+    skipped: list[str],
+) -> None:
     """The scan `DenyRules._link_forms` describes."""
     for hidden in _scan_directory(home, hidden_only=True, forms=forms, budget=budget):
         name = posixpath.basename(hidden)
         if name == ".cache":
             continue
-        children = _scan_sub(hidden, forms=forms, budget=budget)
+        before = len(skipped)
+        children = _scan_sub(hidden, forms=forms, budget=budget, skipped=skipped)
         if name == ".local":
+            if len(skipped) > before and os.access(hidden, os.X_OK):
+                # Not listable (root's `--x`), but searchable: the user's own `bin`, `share`
+                # and `state` in it are reached by name, and a link in them is theirs.
+                children = [
+                    path
+                    for path in (posixpath.join(hidden, each) for each in _LOCAL_CHILDREN)
+                    if _is_real_directory(path)
+                ]
             for child in children:
-                if posixpath.basename(child) in ("share", "state", "bin"):
-                    _scan_sub(child, forms=forms, budget=budget)
+                if posixpath.basename(child) in _LOCAL_CHILDREN:
+                    _scan_sub(child, forms=forms, budget=budget, skipped=skipped)
     for root in xdg_roots:
-        _scan_sub(root, forms=forms, budget=budget)
+        _scan_sub(root, forms=forms, budget=budget, skipped=skipped, follow=True)
+
+
+@final
+class SkipLog:
+    """What the scans have logged and not yet seen recover, as (home, message): one WARNING per
+    problem until its home is clean again. Meant to live as long as the service (a rules object
+    is built per request) and used from worker threads and the event loop, hence the lock."""
+
+    __slots__ = ("_capped", "_lock", "_logged")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._logged: set[tuple[str, str]] = set()
+        self._capped = False
+
+    def record(self, home: str, messages: list[str]) -> None:
+        """Log what is new in `messages` for `home`, and forget what no longer happens there, so
+        a home that recovers and fails again is logged again. At most `_MAX_LOGGED` are kept."""
+        current = {(home, message) for message in messages}
+        with self._lock:
+            self._logged -= {key for key in self._logged if key[0] == home and key not in current}
+            for key in sorted(current - self._logged):
+                if len(self._logged) < _MAX_LOGGED:
+                    self._logged.add(key)
+                    _LOG.warning("%s", key[1])
+                elif not self._capped:
+                    self._capped = True
+                    _LOG.warning(
+                        "more than %d problems with homes: the rest are not logged", _MAX_LOGGED
+                    )
 
 
 @final
@@ -646,7 +731,7 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_home_paths", "_homes", "_snapshot", "_xdg_roots")
+    __slots__ = ("_entries", "_home_paths", "_homes", "_log", "_snapshot", "_xdg_roots")
 
     def __init__(
         self,
@@ -654,11 +739,13 @@ class DenyRules:
         homes: Sequence[tuple[str, ...]] = (),
         home_paths: Sequence[str] = (),
         xdg_roots: Sequence[str] = (),
+        log: SkipLog | None = None,
     ) -> None:
         self._entries = tuple(entries)
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
         self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
+        self._log = log if log is not None else SkipLog()  # shared by the copies `listed()` makes
         self._snapshot: (
             tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]] | None
         ) = None
@@ -670,8 +757,8 @@ class DenyRules:
         the rules were built; this object must not be kept across requests."""
         if self._snapshot is not None:
             return self
-        copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots)
-        copy._snapshot = self._link_forms()  # noqa: SLF001  (a copy of our own class)
+        copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots, self._log)
+        copy._snapshot = copy._link_forms()  # noqa: SLF001  (a copy of our own class)
         return copy
 
     def _link_forms(self) -> tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]]:
@@ -697,17 +784,16 @@ class DenyRules:
         unchecked: list[tuple[tuple[str, ...], str]] = []
         for home in self._home_paths:
             budget = _Budget()
+            messages: list[str] = []
             try:
-                _scan_home(home, self._xdg_roots, forms, budget)
+                _scan_home(home, self._xdg_roots, forms, budget, messages)
             except _Unchecked as failure:
                 # The directory is named in the journal only: the entry is fixed text (it reaches
                 # the model in the refusal, which names the rule and never a path).
-                if str(failure) not in _SKIPPED:
-                    if len(_SKIPPED) < 1024:
-                        _SKIPPED.add(str(failure))
-                    _LOG.warning("home %s could not be checked for hidden links: %s", home, failure)
+                messages.append(f"home {home} could not be checked for hidden links: {failure}")
                 for form in _forms_of("home", home):
                     unchecked.append((form.folded, UNCHECKED_HOME))
+            self._log.record(home, messages)
         return tuple(forms), tuple(unchecked)
 
     def _linked(
@@ -744,8 +830,10 @@ class DenyRules:
         return None
 
     @classmethod
-    def build(cls, context: DenyContext) -> Self:
-        """Resolve every entry of `deny_entries(context)` against the file system now."""
+    def build(cls, context: DenyContext, log: SkipLog | None = None) -> Self:
+        """Resolve every entry of `deny_entries(context)` against the file system now. The
+        service passes one `SkipLog` for all its builds, so a skip is logged once, not per
+        request; without one the rules have a log of their own."""
         seen: set[str] = set()
         entries: list[DenyEntry] = []
         for definition in deny_entries(context):
@@ -765,7 +853,7 @@ class DenyRules:
             for root in (context.config_home, context.data_home, context.state_home)
             if not any(_under_hidden(home, root) for home in context.homes)
         ]
-        return cls(entries, homes, context.homes, roots)
+        return cls(entries, homes, context.homes, roots, log)
 
     @property
     def labels(self) -> tuple[str, ...]:

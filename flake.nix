@@ -85,6 +85,7 @@
               self
               ;
             kioskImage = self.nixosConfigurations.${system}.config;
+            kioskSystem = self.nixosConfigurations.${system};
             package = tumbleweed;
           };
         };
