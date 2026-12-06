@@ -88,8 +88,12 @@ What it holds to, in the order of the invariant (I5):
   activates replaces it here). One with neither, as an accessibility `DoAction` is, or
   on another button than its producer's, is refused and starts the delay again. The delay itself
   restarts at the same events, so the 750 ms are of quiet.
-- **No answer is a denial.** Every prompt has the deadline the broker gave it (`expires_in`), and
-  past it the shell answers `deny(prompt_timeout)` and takes the prompt down: shown or waiting.
+- **No answer is a denial.** A prompt that waits behind another has until `queue_wait` to come up
+  (past it the shell answers `deny(prompt_not_shown)`); from the moment it is first shown it has its
+  own full `expires_in`, and past that the shell answers `deny(prompt_timeout)` and takes it down
+  (#145). The broker is told when it comes up (`on_shown`) and starts its own clock then, so the two
+  agree to within the message's travel time. The shell never has a deadline of its own that the
+  broker's does not bound.
 - **What is shown is built from the structure.** `card_of` turns the wire message into a card of a
   closed `kind`, the path or none, and the model's reason made plain (no control, format or
   separator characters, one line, capped), so the widgets cannot be handed text that renders as
@@ -301,6 +305,12 @@ class PromptView(Protocol):
         ...
 
 
+class PromptShownSink(Protocol):
+    """Where "this prompt is now on screen" goes: to the broker, on the connection it came on."""
+
+    def __call__(self, prompt: PromptId, /) -> None: ...
+
+
 class PromptSink(Protocol):
     """Where an answer goes: back to the broker, on the connection the prompt arrived on."""
 
@@ -311,6 +321,7 @@ class PromptSink(Protocol):
 class _Entry:
     def __init__(self, card: PromptCard) -> None:
         self.card = card
+        self.expires_in = 0.0  # what the user has once it is shown (seconds)
         self.cancel_deadline: Callable[[], None] = _nothing
         self.cancel_arming: Callable[[], None] = _nothing
         self.shown_at: float | None = None
@@ -386,9 +397,11 @@ class PromptController:
         sink: PromptSink,
         scheduler: Scheduler,
         clock: Callable[[], float],
+        on_shown: PromptShownSink | None = None,
     ) -> None:
         self._view = view
         self._sink = sink
+        self._on_shown = on_shown
         self._scheduler = scheduler
         self._clock = clock
         self._current: _Entry | None = None
@@ -424,14 +437,19 @@ class PromptController:
             and self._clock() - entry.shown_at >= ARM_SECONDS
         )
 
-    def offer(self, card: PromptCard, expires_in: float) -> bool:
+    def offer(self, card: PromptCard, expires_in: float, queue_wait: float | None = None) -> bool:
         """Take a prompt from the broker. False if it cannot be taken (the queue is full, or the
-        PromptId is already here): the broker is told, and denies it."""
+        PromptId is already here): the broker is told, and denies it. `expires_in` is the user's
+        time from when it is first shown, `queue_wait` how long it may wait for that (default:
+        `expires_in`, as before #145)."""
         known = {entry.card.prompt for entry in self._entries()}
         if card.prompt in known or len(known) >= MAX_QUEUED:
             return False
         entry = _Entry(card)
-        entry.cancel_deadline = self._scheduler.call_later(expires_in, lambda: self._expired(entry))
+        entry.expires_in = expires_in
+        entry.cancel_deadline = self._scheduler.call_later(
+            expires_in if queue_wait is None else queue_wait, lambda: self._expired(entry)
+        )
         self._queue.append(entry)
         if self._current is None:
             self._next()
@@ -619,13 +637,12 @@ class PromptController:
 
     def _expired(self, entry: _Entry) -> None:
         """The deadline passed with no answer: a denial (I5), and the prompt comes down."""
-        denial = DenyDecision(kind="deny", reason="prompt_timeout")
         if entry is self._current:
-            self._report(entry.card.prompt, denial)
+            self._report(entry.card.prompt, DenyDecision(kind="deny", reason="prompt_timeout"))
             self._finish_current()
         elif entry in self._queue:
-            self._queue.remove(entry)
-            self._report(entry.card.prompt, denial)
+            self._queue.remove(entry)  # it never came up: its queue wait ran out
+            self._report(entry.card.prompt, DenyDecision(kind="deny", reason="prompt_not_shown"))
 
     def _finish_current(self) -> None:
         entry = self._current
@@ -647,7 +664,17 @@ class PromptController:
             del self._held[which]
         self._released = None
         self._start_arming(entry)
+        # Its own full time starts now (#145), replacing the wait in the queue.
+        entry.cancel_deadline()
+        entry.cancel_deadline = self._scheduler.call_later(
+            entry.expires_in, lambda: self._expired(entry)
+        )
         self._view.present(entry.card)
+        if self._on_shown is not None:
+            try:
+                self._on_shown(entry.card.prompt)
+            except Exception:  # noqa: BLE001  (the prompt is shown all the same; the broker's cap bounds it)
+                _log.exception("the broker could not be told a prompt is shown")
 
     def _tainted(self, held: _Held) -> bool:
         """An input is tainted if it began while the prompt was not armed, or before the last

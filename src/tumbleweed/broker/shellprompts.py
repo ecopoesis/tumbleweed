@@ -10,6 +10,12 @@ task, and waits for the `AnswerPrompt` the shell sends back. What makes the answ
   waiting. (`Owner` is one IPC connection: the daemon makes one per connection.)
 - **A timeout, a closed connection or any failure is a denial** and never a grant (I10). When the
   broker gives up (its timeout cancels `ask`) it tells the shell to take the prompt down.
+- **Two stages of waiting (#145, D37).** The shell shows one prompt at a time, so a prompt may wait
+  behind another. `ask` waits up to `queue_wait` for the shell to say the prompt is on screen
+  (`displayed`, only from its owner, once), then `timeout` from the moment the broker hears it. A
+  shell that never says it gets `Denied(prompt_not_shown)`; one that does gets the user's full time
+  from then, and `Denied(prompt_timeout)` after it. The whole wait is at most `queue_wait +
+  timeout` from the send, whatever the shell says.
 - **A reply that ended takes its prompts with it** (`cancel`, #189, D35): the agent says the run is
   over, the waiting `ask` is answered `Denied(request_cancelled)`, the shell is told to close the
   prompt, and an `AnswerPrompt` that comes after finds nothing. The run is remembered for a while,
@@ -33,12 +39,13 @@ from typing import Final, Literal, assert_never, final
 from pydantic import ValidationError
 
 from tumbleweed.broker.capabilities import FsRead, FsWrite, NetFull
-from tumbleweed.broker.config import PROMPT_WAIT
+from tumbleweed.broker.config import PROMPT_QUEUE_WAIT, PROMPT_WAIT
 from tumbleweed.broker.errors import SnapshotFault
 from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
 from tumbleweed.broker.policy import NoticeReason, ToolNotice
 from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, PromptAnswer
+from tumbleweed.core.errors import InvalidValueError
 from tumbleweed.core.ids import PromptId, RunId, TaskId
 from tumbleweed.ipc.broker_messages import (
     CrossingAccess,
@@ -98,6 +105,23 @@ class _Waiting:
         self.run = prompt.run
         self.crossing = prompt.crossing is not None
         self.answer: asyncio.Future[PromptAnswer] = asyncio.get_running_loop().create_future()
+        self.displayed = False  # the shell has said it is on screen (once, #145)
+        self._limit: asyncio.Timeout | None = None  # the wait in `ask`, moved when it is displayed
+        self._started = asyncio.get_running_loop().time()
+
+    def begin(self, limit: "asyncio.Timeout") -> None:
+        self._limit = limit
+
+    def show_now(self, queue_wait: float, timeout: float) -> bool:
+        """The shell says it is on screen: start the user's time, if the first stage still runs
+        (judged by the clock, not by the timeout's callback, which may not have run yet)."""
+        limit = self._limit
+        now = asyncio.get_running_loop().time()
+        if limit is None or limit.expired() or now >= self._started + queue_wait:
+            return False
+        self.displayed = True
+        limit.reschedule(now + timeout)
+        return True
 
 
 def _access_of(prompt: GrantPrompt) -> PromptedAccess:
@@ -171,8 +195,13 @@ class ShellPrompts:
     """Asks the shell. The daemon `attach`es each connection when it first speaks and `detach`es it
     when it ends."""
 
-    def __init__(self, *, timeout: timedelta) -> None:
+    def __init__(self, *, timeout: timedelta, queue_wait: timedelta = PROMPT_QUEUE_WAIT) -> None:
+        if queue_wait <= timedelta(0) or timeout + queue_wait > PROMPT_WAIT:
+            raise InvalidValueError(
+                f"queue_wait must be positive, and with the timeout at most {PROMPT_WAIT}"
+            )
         self._timeout = timeout
+        self.queue_wait = queue_wait
         self._connections: dict[Owner, Connection] = {}
         self._waiting: dict[PromptId, _Waiting] = {}
         self._closing: set[asyncio.Task[None]] = set()
@@ -217,6 +246,7 @@ class ShellPrompts:
                 scopes=scopes,
                 reason=prompt.reason,
                 expires_in_ms=max(1, int(self._timeout.total_seconds() * 1000)),
+                queue_ms=max(1, int(self.queue_wait.total_seconds() * 1000)),
             )
         except ValidationError:
             _log.warning("a prompt could not be put on the wire")
@@ -224,10 +254,22 @@ class ShellPrompts:
         waiting = self._waiting[prompt_id] = _Waiting(owner, prompt)
         shell_may_have_it = True  # until `_show` says it does not (a cancellation in it may have)
         try:
-            refused, shell_may_have_it = await self._show(connection, show)
-            if refused is not None:
-                return refused
-            return await waiting.answer
+            # Two stages (#145): up to `queue_wait` for the shell to put the prompt on screen, then
+            # `timeout` from the moment the broker hears that it did (`displayed`). The second is
+            # set once, and only while the first still runs, so the whole wait from here is at most
+            # `queue_wait + timeout`, whatever the shell says or does not say.
+            limit = asyncio.timeout(self.queue_wait.total_seconds())
+            try:
+                async with limit:
+                    waiting.begin(limit)
+                    refused, shell_may_have_it = await self._show(connection, show)
+                    if refused is not None:
+                        return refused
+                    return await waiting.answer
+            except TimeoutError:
+                if not limit.expired():
+                    raise
+                return Denied(reason="prompt_timeout" if waiting.displayed else "prompt_not_shown")
         finally:
             if self._waiting.pop(prompt_id, None) is not None and shell_may_have_it:
                 # Nobody answered: the broker's timeout, or this request, ended first. The shell
@@ -274,6 +316,15 @@ class ShellPrompts:
             )
         waiting.answer.set_result(answer)
         return True
+
+    def displayed(self, owner: Owner, prompt: PromptId, /) -> bool:
+        """The shell of `owner` says `prompt` is on screen: the user's time starts now, by the
+        broker's clock, not the shell's. Taken once, from the owner, for a prompt still waiting and
+        whose first stage has not ended; anything else is refused and changes nothing."""
+        waiting = self._waiting.get(prompt)
+        if waiting is None or waiting.owner != owner or waiting.answer.done() or waiting.displayed:
+            return False
+        return waiting.show_now(self.queue_wait.total_seconds(), self._timeout.total_seconds())
 
     def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
         """End the prompts of `owner` for `run` of `task` (and its crossing prompts, which have no

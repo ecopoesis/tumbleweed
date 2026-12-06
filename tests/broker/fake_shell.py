@@ -12,7 +12,7 @@ from tumbleweed.broker.client import BrokerClient
 from tumbleweed.core.ids import PromptId
 from tumbleweed.ipc.broker_messages import Refused, Scope
 from tumbleweed.ipc.connection import Connection
-from tumbleweed.ipc.errors import ErrorCode, RequestRefused
+from tumbleweed.ipc.errors import ErrorCode, IpcError, RequestRefused
 from tumbleweed.ipc.messages import RequestBody, Response, ResponseBody
 from tumbleweed.ipc.prompt_messages import (
     AllowDecision,
@@ -23,6 +23,8 @@ from tumbleweed.ipc.prompt_messages import (
     NoticeShown,
     PromptAnswered,
     PromptClosed,
+    PromptDisplayed,
+    PromptDisplayedAck,
     PromptShown,
     ShowNotice,
     ShowPrompt,
@@ -43,6 +45,11 @@ class FakeShell:
         self.busy = False
         self.delay = 0.0  # how long it takes to acknowledge a prompt it has taken
         self.fail_with: ErrorCode | None = None  # answer a prompt with this error instead
+        # The prompt comes up at once and the shell says so (#145); False: it waits behind another
+        # and the test calls `display` when it comes up.
+        self.auto_display = True
+        self.display_results: list[PromptDisplayedAck | Refused] = []
+        self._tasks: set[asyncio.Task[None]] = set()
         self._arrived: asyncio.Queue[ShowPrompt] = asyncio.Queue()
         self._closed_event = asyncio.Event()
 
@@ -57,6 +64,12 @@ class FakeShell:
                     raise RequestRefused(self.fail_with, "the shell failed")
                 if self.delay:
                     await asyncio.sleep(self.delay)
+                if self.auto_display:
+                    task = asyncio.get_running_loop().create_task(
+                        self.display(connection, request.prompt)
+                    )
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
                 return PromptShown(kind="prompt_shown")
             case ShowNotice():
                 self.notices.append(request)
@@ -69,6 +82,17 @@ class FakeShell:
                 return PromptClosed(kind="prompt_closed")
             case _:
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a shell request")
+
+    async def display(self, connection: Connection, prompt: PromptId) -> None:
+        """Say the prompt is on screen now, on `connection`."""
+        try:
+            response = await connection.call(
+                PromptDisplayed(kind="prompt_displayed", prompt=prompt), Response
+            )
+        except IpcError:  # a broker end that serves nothing (the direct tests)
+            return
+        assert isinstance(response, PromptDisplayedAck | Refused)
+        self.display_results.append(response)
 
     async def next_prompt(self) -> ShowPrompt:
         async with asyncio.timeout(WAIT):

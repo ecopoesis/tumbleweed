@@ -934,7 +934,10 @@ def test_the_list_shows_an_undone_snapshot_as_not_undoable() -> None:
 def test_the_callers_wait_covers_what_the_broker_may_spend_on_a_run() -> None:
     from tumbleweed.agent import code
     from tumbleweed.broker.config import (
+        MAX_PROMPT_TIMEOUT,
         MAX_SNAPSHOT_TIMEOUT,
+        MAX_WRITE_RUN_WAIT,
+        PROMPT_QUEUE_WAIT,
         RUN_SETUP_WAIT,
         SNAPSHOT_SLACK,
         UNDO_WAIT,
@@ -942,10 +945,17 @@ def test_the_callers_wait_covers_what_the_broker_may_spend_on_a_run() -> None:
     )
 
     assert SnapshotSettings().timeout <= MAX_SNAPSHOT_TIMEOUT
-    worst_setup = MAX_SNAPSHOT_TIMEOUT + SNAPSHOT_SLACK + timedelta(seconds=120)  # and the prompt
+    prompt = MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT  # the wait to be shown, then the user's time
+    worst_setup = (
+        MAX_WRITE_RUN_WAIT  # another run on the same places
+        + timedelta(seconds=20 + 60)  # the grants and the workspace, then making room
+        + MAX_SNAPSHOT_TIMEOUT
+        + SNAPSHOT_SLACK
+        + prompt
+    )
     assert worst_setup <= RUN_SETUP_WAIT
     assert RUN_SETUP_WAIT.total_seconds() <= code._SETUP_SECONDS  # noqa: SLF001
-    assert 3 * (MAX_SNAPSHOT_TIMEOUT + SNAPSHOT_SLACK) + timedelta(seconds=120) <= UNDO_WAIT
+    assert timedelta(minutes=3) + 3 * (MAX_SNAPSHOT_TIMEOUT + SNAPSHOT_SLACK) + prompt <= UNDO_WAIT
 
 
 def test_the_ipc_handler_may_take_as_long_as_a_write_run_or_an_undo_may(tmp_path: Path) -> None:

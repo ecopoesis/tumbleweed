@@ -38,6 +38,7 @@ from tumbleweed.broker.audit import AuditLog
 from tumbleweed.broker.config import (
     FS_CALLS_PER_PROMPT,
     PROMPT_MARGIN,
+    PROMPT_QUEUE_WAIT,
     RUN_SETUP_WAIT,
     UNDO_WAIT,
     BrokerConfig,
@@ -85,7 +86,12 @@ def ipc_limits(config: BrokerConfig) -> IpcLimits:
         + RUN_SETUP_WAIT
         + timedelta(seconds=30)
     )
-    asking = config.prompt_timeout + FS_CALLS_PER_PROMPT * config.fs_timeout + PROMPT_MARGIN
+    asking = (
+        config.prompt_timeout
+        + PROMPT_QUEUE_WAIT
+        + FS_CALLS_PER_PROMPT * config.fs_timeout
+        + PROMPT_MARGIN
+    )
     return IpcLimits(handler_timeout=max(longest, asking, UNDO_WAIT), idle_timeout=IDLE_TIMEOUT)
 
 

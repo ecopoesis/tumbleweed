@@ -10,6 +10,10 @@ nothing waits on the user inside a handler (the user may take minutes; a handler
 - `AnswerPrompt` (shell to broker): the user's decision, under the `PromptId` of the prompt. The
   broker takes it only from the connection it sent that prompt to, once (I5); anything else is
   answered `Refused(unknown_prompt)`.
+- `PromptDisplayed` (shell to broker, #145): the prompt has just become the one on screen (it may
+  have waited behind others). The broker then gives it its own full time, counted from the moment
+  *it* receives this, within an absolute cap from the send. Only the connection the prompt was sent
+  to may say it, once per prompt; anything else is answered `Refused(unknown_prompt)`.
 - `ClosePrompt` (broker to shell): the prompt is over (the broker's timeout, or the request that
   asked it is gone); the shell takes it down without answering.
 - `CancelPrompts` (agent to broker, #189): the reply that asked for a task's prompts ended (timeout,
@@ -48,13 +52,16 @@ PromptedAccess = Annotated[
 DenyReason = Literal[
     "user_denied",  # the user pressed Deny
     "prompt_timeout",  # the shell's own deadline passed with no answer: a timeout is a denial
+    "prompt_not_shown",  # it waited behind other prompts and never came up in time (#145)
 ]
 
 
 @final
 class ShowPrompt(Request):
-    """Ask the user. `scopes` are the grant scopes the user may choose from, `expires_in_ms` how
-    long the broker will wait, from now: the shell denies when it has passed."""
+    """Ask the user. `scopes` are the grant scopes the user may choose from. `expires_in_ms` is
+    how long the user has once the prompt is *shown* (counted from when it first is, #145), and
+    `queue_ms` how long it may wait unshown behind other prompts: the shell denies when either has
+    passed."""
 
     kind: Literal["show_prompt"]
     prompt: PromptId
@@ -67,6 +74,7 @@ class ShowPrompt(Request):
     scopes: Annotated[tuple[Scope, ...], Field(min_length=1, max_length=3)]
     reason: Annotated[str, Field(max_length=MAX_REASON_CHARS)]
     expires_in_ms: Annotated[int, Field(ge=1, le=MAX_PROMPT_SECONDS * 1000)]
+    queue_ms: Annotated[int, Field(ge=1, le=MAX_PROMPT_SECONDS * 1000)]
 
 
 @final
@@ -74,6 +82,21 @@ class PromptShown(Response):
     """The shell has the prompt (shown, or queued behind the one it shows)."""
 
     kind: Literal["prompt_shown"]
+
+
+@final
+class PromptDisplayed(Request):
+    """The shell has put `prompt` on screen for the first time (#145)."""
+
+    kind: Literal["prompt_displayed"]
+    prompt: PromptId
+
+
+@final
+class PromptDisplayedAck(Response):
+    """The broker took it: the prompt's own time has started."""
+
+    kind: Literal["prompt_displayed_ack"]
 
 
 @final

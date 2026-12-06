@@ -37,6 +37,7 @@ CROSSING_OUTCOME: dict[DenialReason, tuple[str, str]] = {
     "task_ended": ("crossing_cancelled", texts.CROSSING_DENIED_TEXT),
     "user_denied": ("crossing_denied", texts.CROSSING_DENIED_TEXT),
     "prompt_timeout": ("crossing_denied", texts.CROSSING_DENIED_TEXT),
+    "prompt_not_shown": ("crossing_unavailable", texts.CROSSING_UNAVAILABLE_TEXT),
     "scope_not_offered": ("crossing_denied", texts.CROSSING_DENIED_TEXT),
 }
 """The audit value and the model's text for a crossing the prompt did not allow, by reason."""
