@@ -1778,7 +1778,8 @@ Layering rules, enforced by import-linter contracts in `pyproject.toml`:
   relaunching itself once with `DYLD_FALLBACK_LIBRARY_PATH` and `XDG_DATA_DIRS` extended (D8, README);
   nothing of that runs on Linux. whisper.cpp and Piper run natively (Metal) and are
   reachable over HTTP from a VM. Linux-only parts (bubblewrap, Landlock, seccomp, btrfs) are
-  exercised through the Docker harness `scripts/test-linux`.
+  exercised through the Docker harness `scripts/test-linux`. CI runs it as three slices of the
+  test files in parallel (`TUMBLEWEED_SHARD`, D36); each slice runs under the same guard.
 - **Docker harness**: has the GTK 4, libadwaita and VTE (`gir1.2-vte-3.91`) typelibs, so the
   terminal pane's embedded path runs there and in CI (macOS has no VTE: the fallback path runs
   there). It runs as a non-root user with `--security-opt seccomp=unconfined

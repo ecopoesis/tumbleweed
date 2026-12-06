@@ -2513,10 +2513,10 @@ the image, so the job prepares it: unprivileged user namespaces on (as the Linux
 `python3-pil` and `python3-numpy` and `dbus-daemon` from apt (the tests that use the system runtime,
 `merged_usr`, need what the image has), the `tumbleweed-peer` user and sudo rule of the Dockerfile (the
 real-uid IPC tests), and unused SDKs removed first, because the dev shell's store is about 13 GB, most
-of it Piper's PyTorch, and `/` of a runner is small. **Cost.** #161: the Linux job takes about 25 of
-its 45 minutes. This job is the same suite plus a download of the dev shell on every run (the store is
+of it Piper's PyTorch, and `/` of a runner is small. **Cost.** #161: the Linux job's slices (D36) take
+about 12 to 15 minutes each. This job is the same suite plus a download of the dev shell on every run (the store is
 not cached between runs: an action cache would be one more thing trusted with the store's
-integrity), so plan on about the same, 25 to 35 minutes, in parallel with it; compiling nothing.
+integrity), so plan on about the same, 25 to 35 minutes, in parallel with them; compiling nothing. It is still one job, with its own 60-minute limit.
 Format, lint and mypy are not repeated: they would test nixpkgs' ruff and mypy, not the locked ones.
 
 (8) *The suite on a Nix host.* The first full run in the dev shell failed 83 tests, for four reasons, none
@@ -3205,3 +3205,35 @@ reply timeout and a new session mid-prompt, a finished reply, a chat with no bro
 **Consequences.** One more request in the broker's set (`cancel_prompts`); `PromptInterface` gains
 `cancel` and `task_ended`. The shell's prompt UI goes away at once when its reply or its task does,
 instead of up to 120 s later.
+
+## D36 — The Linux CI job runs the suite as three slices of test files, each with its own limit (2026-12-06, accepted)
+
+**Context.** One job built the image and ran the whole suite. On main on 2026-12-06 it took 28, 36,
+38, 38.5, 40 and 29.5 minutes against a 45-minute limit (the limit was 30 until #169 cancelled
+passing runs). In the slowest run (38 min) the checkout, `uv` and Docker-context steps took 14 s,
+the image build about 1.5 minutes, the smoke, format, lint, mypy and import-contract steps about
+2.5 minutes, and `pytest` 36 minutes (15477 passed, 32 skipped). #185 had already removed a
+duplicate run of the linux and gtk tests, and the suite keeps growing.
+
+**Decision.** (1) *Slices, not an image cache.* The image build is under 2 minutes, so a cache
+would save little, and a cache restored into a run could change what is tested (#185's reason).
+The `linux` job is a matrix of `shard: [1, 2, 3]`, `fail-fast: false` so that one failing slice
+does not hide the others, each with `timeout-minutes: 30`; each builds the image and runs
+`scripts/test-linux` with `TUMBLEWEED_SHARD=I/N`, where N is `strategy.job-total`, so the list is the
+only place N is written. (2) *The partition.* `--shard I/N` (`tests/plugins/shard.py`) keeps the
+tests of the files whose `zlib.crc32(path) % N + 1 == I`. A stable hash (the builtin `hash()` is
+salted per process) needs no shared state, no durations file and no new dependency; whole files keep
+module fixtures and parametrized families together. A malformed spec, even an empty one, and a
+slice that selects no test are usage errors, so a typo is never a green run that tested nothing.
+(3) *The guard.* `tests/test_shard.py` collects the real suite whole and as each of the CI's slices
+and fails unless the slices are disjoint and together are exactly the whole, and unless `ci.yml`'s
+matrix is exactly `1..N` and passes `matrix.shard/strategy.job-total`: a test cannot fall out of CI
+without a test failing, in every slice. (4) *What runs where.* Every slice runs the bubblewrap check
+and its tests under `TUMBLEWEED_CI=1`, so the skip guard (`tests/plugins/host.py`) holds in all of
+them; the Docker-context step and the once-only checks (smoke and Landlock tests, ruff format and
+check, mypy, import contracts) run in slice 1 only. Coverage is reported, not thresholded, so a
+slice's report covers its files only. `scripts/test-linux` for developers runs everything unless
+`TUMBLEWEED_SHARD` is set. (5) The `nix` job still runs the whole suite in one job.
+**Consequences.** Each job's name changed (`Linux 1/3 (...)`); main has no branch protection, so no
+required check moved. If a slice runs more than 1.3 times as long as another, give the heavy files
+an explicit slice in `tests/plugins/shard.py`; the guard covers that table too.

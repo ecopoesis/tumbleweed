@@ -11,26 +11,39 @@ step "bubblewrap: bwrap --unshare-all --die-with-parent --ro-bind / / true"
 bwrap --unshare-all --die-with-parent --ro-bind / / true
 echo "bwrap OK: created all namespaces as uid $(id -u) and ran a command in them"
 
-# Only the smoke tests and the Landlock tests, not every linux/gtk test: the full run below
-# executes those once, with the TUMBLEWEED_CI guard, so running them all here too just doubled
-# their ~4 minutes. -rP prints what the passing tests printed (the display the GTK widget was made
-# on, the kernel's Landlock ABI), so the log shows the sandbox, display and Landlock work before
-# the slow run starts, and a broken one fails fast. Other kernel-feature failures (seccomp,
-# slirp4netns, ...) surface in the full run.
-step "sandbox and display smoke tests (verbose, so the log shows each one ran)"
-uv run pytest --no-cov -v -rP tests/smoke tests/sandbox/test_landlock.py
+# TUMBLEWEED_SHARD=I/N (CI's Linux job, #161) runs the I-th of N slices of the suite. The checks
+# that are not per-test run once, in shard 1; every shard proves bubblewrap works (above) and runs
+# its slice under the TUMBLEWEED_CI guard. Unset: everything, as a developer's run does. Set but
+# malformed (even empty): pytest refuses it, so a typo is never a green run that tested nothing.
+shard_args=()
+first_shard=1
+if [ "${TUMBLEWEED_SHARD+set}" = set ]; then
+    shard_args=(--shard "$TUMBLEWEED_SHARD")
+    [ "${TUMBLEWEED_SHARD%%/*}" = 1 ] || first_shard=0
+fi
 
-step "ruff format --check ."
-uv run ruff format --check .
+if [ "$first_shard" = 1 ]; then
+    # Only the smoke tests and the Landlock tests, not every linux/gtk test: the full run below
+    # executes those once, with the TUMBLEWEED_CI guard, so running them all here too just doubled
+    # their ~4 minutes. -rP prints what the passing tests printed (the display the GTK widget was made
+    # on, the kernel's Landlock ABI), so the log shows the sandbox, display and Landlock work before
+    # the slow run starts, and a broken one fails fast. Other kernel-feature failures (seccomp,
+    # slirp4netns, ...) surface in the full run.
+    step "sandbox, display and Landlock smoke tests (verbose, so the log shows each one ran)"
+    uv run pytest --no-cov -v -rP tests/smoke tests/sandbox/test_landlock.py
 
-step "ruff check ."
-uv run ruff check .
+    step "ruff format --check ."
+    uv run ruff format --check .
 
-step "mypy"
-uv run mypy
+    step "ruff check ."
+    uv run ruff check .
 
-step "lint-imports"
-uv run lint-imports
+    step "mypy"
+    uv run mypy
 
-step "pytest"
-uv run pytest
+    step "lint-imports"
+    uv run lint-imports
+fi
+
+step "pytest ${shard_args[*]}"
+uv run pytest "${shard_args[@]}"

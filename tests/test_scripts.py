@@ -45,6 +45,8 @@ EXPECTED_RUN_FLAGS = [
     "/dev/net/tun",
     "--env",
     "TUMBLEWEED_CI",
+    "--env",
+    "TUMBLEWEED_SHARD",
 ]
 
 
@@ -159,31 +161,100 @@ def test_the_ci_flag_is_passed_through_by_name_not_value(stub_dir: Path) -> None
     assert "TUMBLEWEED_CI=1" not in run
 
 
-def test_linux_checks_smoke_step_is_not_every_linux_gtk_test(tmp_path: Path) -> None:
-    """The verbose smoke step is `tests/smoke` and the Landlock tests, and both pytest calls get
-    TUMBLEWEED_CI: the full run executes every linux/gtk test under the guard, so a second
-    `-m "linux or gtk"` run only cost ~4 minutes."""
+SMOKE = "run pytest --no-cov -v -rP tests/smoke tests/sandbox/test_landlock.py"
+PRELUDE = [SMOKE, "run ruff format --check .", "run ruff check .", "run mypy", "run lint-imports"]
+
+
+def run_linux_checks(
+    tmp_path: Path, *, fail_on: str | None = None, bwrap_exit: int = 0, **env: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """scripts/linux-checks with stub `bwrap` and `uv`; returns the result and each `uv` call
+    (arguments, then the TUMBLEWEED_CI it saw). The stub `uv` exits 1 on the call whose arguments
+    are exactly `fail_on`, so a step whose failure is ignored, or a run after a failure, shows in
+    the log."""
     log = tmp_path / "uv.log"
-    for name, body in (
-        ("bwrap", "exit 0"),
-        ("uv", 'printf "%s CI=%s\\n" "$*" "${TUMBLEWEED_CI-unset}" >> "$UV_LOG"'),
-    ):
+    stubs = {
+        "bwrap": f"exit {bwrap_exit}",
+        "uv": (
+            'printf "%s CI=%s\\n" "$*" "${TUMBLEWEED_CI-unset}" >> "$UV_LOG"\n'
+            '[ "$*" != "$UV_FAIL_ON" ] || exit 1'
+        ),
+    }
+    for name, body in stubs.items():
         tool = tmp_path / name
         tool.write_text(f"#!/bin/bash\n{body}\n")
         tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
-
     result = subprocess.run(  # noqa: S603  (argv list, no shell)
         [str(ROOT / "scripts" / "linux-checks")],
         capture_output=True,
         text=True,
         check=False,
         timeout=60,
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "UV_LOG": str(log), "TUMBLEWEED_CI": "1"},
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "UV_LOG": str(log),
+            "UV_FAIL_ON": fail_on or "",
+            "TUMBLEWEED_CI": "1",
+            **env,
+        },
     )
+    calls = log.read_text().splitlines() if log.exists() else []
+    return result, calls
+
+
+def test_linux_checks_runs_everything_when_unsharded(tmp_path: Path) -> None:
+    """The smoke step is `tests/smoke` and the Landlock tests, not every linux/gtk test, and every
+    pytest call gets TUMBLEWEED_CI: the full run executes every linux/gtk test under the guard, so
+    a second `-m "linux or gtk"` run only cost ~4 minutes."""
+    result, calls = run_linux_checks(tmp_path)
 
     assert result.returncode == 0, result.stderr
-    pytests = [line for line in log.read_text().splitlines() if line.startswith("run pytest")]
-    assert pytests == [
-        "run pytest --no-cov -v -rP tests/smoke tests/sandbox/test_landlock.py CI=1",
-        "run pytest CI=1",
-    ]
+    assert calls == [f"{call} CI=1" for call in [*PRELUDE, "run pytest"]]
+
+
+@pytest.mark.parametrize("failing", [*PRELUDE, "run pytest"])
+def test_linux_checks_stops_at_the_first_failing_step(tmp_path: Path, failing: str) -> None:
+    """No `|| true` and no missing `set -e`: after a failing step nothing else runs, and the script
+    fails."""
+    result, calls = run_linux_checks(tmp_path, fail_on=failing)
+
+    assert result.returncode != 0
+    assert calls[-1] == f"{failing} CI=1"
+    assert f"{failing} CI=1" not in calls[:-1]
+
+
+def test_linux_checks_runs_nothing_when_bubblewrap_does_not_work(tmp_path: Path) -> None:
+    result, calls = run_linux_checks(tmp_path, bwrap_exit=1)
+
+    assert result.returncode != 0
+    assert calls == []
+
+
+def test_the_first_shard_runs_the_prelude_and_its_slice(tmp_path: Path) -> None:
+    result, calls = run_linux_checks(tmp_path, TUMBLEWEED_SHARD="1/3")
+
+    assert result.returncode == 0, result.stderr
+    assert calls == [f"{call} CI=1" for call in [*PRELUDE, "run pytest --shard 1/3"]]
+
+
+@pytest.mark.parametrize("shard", ["2/3", "3/3", "10/12"])
+def test_the_other_shards_run_only_their_slice_under_the_guard(tmp_path: Path, shard: str) -> None:
+    result, calls = run_linux_checks(tmp_path, TUMBLEWEED_SHARD=shard)
+
+    assert result.returncode == 0, result.stderr
+    assert calls == [f"run pytest --shard {shard} CI=1"]
+    assert "bwrap OK" in result.stdout  # every shard proves bubblewrap works
+
+
+@pytest.mark.parametrize("shard", ["", "x", "13", "0/3"])
+def test_a_malformed_shard_reaches_pytest_and_is_never_a_full_run(
+    tmp_path: Path, shard: str
+) -> None:
+    """pytest refuses it (tests/test_shard.py); the script must pass it on as given, and neither
+    fall back to the full suite nor run the prelude on a shard it cannot identify as the first."""
+    result, calls = run_linux_checks(
+        tmp_path, fail_on=f"run pytest --shard {shard}", TUMBLEWEED_SHARD=shard
+    )
+
+    assert result.returncode != 0
+    assert calls == [f"run pytest --shard {shard} CI=1"]

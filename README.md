@@ -527,7 +527,11 @@ cannot run each other's code.
 scripts/test-linux                          # format, lint, mypy, import contracts, pytest
 scripts/test-linux uv run pytest -k bwrap   # any other command, in the same environment
 TUMBLEWEED_CI=1 scripts/test-linux          # as CI: a skipped or xfailed gtk/linux test fails
+TUMBLEWEED_SHARD=2/3 scripts/test-linux     # one of the three slices CI runs in parallel (D36)
 ```
+
+CI runs the Linux suite as three such slices (each a deterministic third of the test files), so each
+job takes a fraction of the full run; unset, `scripts/test-linux` runs everything.
 
 ### Nix
 
@@ -765,9 +769,8 @@ and a kernel without it refuses to run anything. Docker Desktop's kernel has non
 the Landlock tests skip with the kernel's answer, and a script of yours that runs a sandbox
 there must set `require_landlock=False`, after which each result says `hardening.landlock` is
 `unavailable`. In CI (an Ubuntu kernel) the Landlock tests are required, and the Linux job's
-verbose smoke step lists each one as run (`-v -rP`); a local
-`TUMBLEWEED_CI=1 scripts/test-linux` on Docker
-Desktop fails exactly those (`TestWithLandlock` in `tests/sandbox/test_landlock.py`) and, on
+verbose smoke step lists each one as run (`-v -rP`); a local `TUMBLEWEED_CI=1 scripts/test-linux`
+on Docker Desktop fails exactly those (`TestWithLandlock` in `tests/sandbox/test_landlock.py`) and, on
 Apple silicon, the few tests of x86-only ABIs (skipped there with that reason), which is the guard
 working.
 
