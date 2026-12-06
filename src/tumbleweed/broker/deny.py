@@ -524,6 +524,9 @@ class _Budget:
 
 
 def _link_form(path: str) -> DenyForm | None:
+    # Resolved by the text of the path, after the listing that saw the link: a link replaced in
+    # between is looked at as it is now, which only adds or drops its own form (no directory is
+    # scanned through it), and the next check sees whatever came after.
     """The form of what the link at `path` points to. `ResolvedPath.resolve` follows it, also
     when the target does not exist yet (text of the target, no identity: a grant could create
     it later). Only where that refuses (a link loop, too many links, an invalid name) is the
@@ -697,8 +700,23 @@ class _Forms:
         self.items.append(form)
 
 
+def _foreign_by_name(parent: int | None, target: str) -> bool:
+    """`target` (never followed) is a directory of another user, as `lstat` of its name says."""
+    try:
+        found = os.lstat(target, dir_fd=parent)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(found.st_mode) and found.st_uid != os.getuid()
+
+
 def _open_anchor(
-    parent: int | None, name: str, path: str, *, follow: bool, forms: _Forms | None
+    parent: int | None,
+    name: str,
+    path: str,
+    *,
+    follow: bool,
+    forms: _Forms | None,
+    skipped: list[str] | None = None,
 ) -> _Dir | None:
     """Open the directory `name` of `parent` (`name` is the absolute `path` if `parent` is None)
     **once**, without following a link unless `follow` (a home or a relocated XDG home, which may
@@ -707,7 +725,11 @@ def _open_anchor(
     has its form added to `forms` (unless that is None: a link of someone else's is not the
     user's to follow out). A directory that cannot be read is opened by `O_PATH` where the
     system has it (a second open of the same name, taken only after the first failed, and not
-    followed either); elsewhere, and for any other failure, `_Unchecked`."""
+    followed either); elsewhere, and for any other failure, `_Unchecked`, except that a broken
+    FUSE mount of another user's (`EIO`, `ESTALE`, `ENODEV` at the open, judged by `lstat` of
+    its name, never followed) is skipped as `_scan_sub` skips one that fails at the listing,
+    and noted in `skipped` (given for the directories below a home, not for the home). A home
+    that is not a directory has nothing to check."""
     flags = _DIRECTORY | (0 if follow else os.O_NOFOLLOW)
     target = path if parent is None else name
     try:
@@ -720,6 +742,11 @@ def _open_anchor(
     except FileNotFoundError:
         return None
     except OSError as error:
+        if follow and error.errno == errno.ENOTDIR:
+            return None
+        if error.errno in _FUSE_ERRORS and skipped is not None and _foreign_by_name(parent, target):
+            skipped.append(f"{path} is not listed for hidden links ({error}): skipped")
+            return None
         if follow or error.errno not in (errno.ELOOP, errno.ENOTDIR):
             raise _Unchecked(path, error) from error
     # A link, or something that is not a directory, where the listing saw a directory.
@@ -858,8 +885,15 @@ def _descend(
     descriptor without following a link."""
     for name in names:
         path = posixpath.join(directory, name)
+        if path.endswith(_TRASH):
+            continue
         child = _open_anchor(
-            anchor.fd, name, path, follow=False, forms=forms if record_swaps else None
+            anchor.fd,
+            name,
+            path,
+            follow=False,
+            forms=forms if record_swaps else None,
+            skipped=skipped,
         )
         if child is None:
             continue
@@ -870,6 +904,9 @@ def _descend(
 
 
 _LOCAL_CHILDREN: Final = ("share", "state", "bin")
+# What the user deleted: the freedesktop trash keeps links it would no longer follow, and can be
+# big. Skipped like `~/.cache`; a relocated data home is not told from its path.
+_TRASH: Final = "/.local/share/Trash"
 
 
 def _scan_hidden(
@@ -879,7 +916,7 @@ def _scan_hidden(
     only `share`, `state` and `bin` are walked (as deep, counted from each): the rest of it is
     programs and libraries, not configuration."""
     path = posixpath.join(home, name)
-    anchor = _open_anchor(top.fd, name, path, follow=False, forms=forms)
+    anchor = _open_anchor(top.fd, name, path, follow=False, forms=forms, skipped=skipped)
     if anchor is None:
         return
     try:
@@ -1017,7 +1054,8 @@ class DenyRules:
         stow's default layout) and, below them, of each real directory down to `_MAX_DEPTH`
         levels (`~/.config/a/b -> ~/dotfiles/a/b`, as stow makes with a folded package), of
         `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
-        relocated XDG home; `~/.cache` is skipped, and so is the rest of `~/.local`. **Not
+        relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
+        `~/.local`. **Not
         covered:** a link more than `_MAX_DEPTH` levels below one of those (`~/.config/a/b/c/d`,
         #192).
         Every directory is opened once, without following a link (a directory swapped for a link
@@ -1027,9 +1065,9 @@ class DenyRules:
         contains the link's directory or a home (Wine's `z: -> /`) is left out (`_Forms`).
         A dangling link names a target that does not exist yet: it is refused by the text of its
         target, which a grant could otherwise create. More than `_MAX_ENTRIES` names or
-        `_MAX_LINKS` links in a home, or a
-        directory that cannot be read (anything but "it is not there"), makes the home
-        **unchecked: every request inside it is refused** (`UNCHECKED_HOME`)."""
+        `_MAX_LINKS` links in a home, or a directory that cannot be read (anything but "it is not
+        there"), makes the home **unchecked: every request inside it is refused**
+        (`UNCHECKED_HOME`)."""
         if self._snapshot is not None:
             return self._snapshot
         forms: list[DenyForm] = []

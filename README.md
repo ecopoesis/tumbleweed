@@ -642,7 +642,8 @@ default (closed).
 **Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
 entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to (for the
 links it looks at: those in your home and up to three levels below each hidden directory, such as
-`~/.config/nvim/lua`, or `~/.local/share/applications`; `~/.cache` is never read, the other
+`~/.config/nvim/lua`, or `~/.local/share/applications`; `~/.cache` and `~/.local/share/Trash`
+are never read, the other
 folders of `~/.local` are listed one level only, and deeper links are not followed, which includes
 the files of `stow --no-folding`, vim packs such as `~/.vim/pack/<x>/start/<plugin>`, and links
 inside a linked folder), nor to a folder that contains

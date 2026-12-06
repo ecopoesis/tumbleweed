@@ -78,17 +78,40 @@ def fail_listing(monkeypatch: pytest.MonkeyPatch, place: Path, code: int) -> Non
 
 
 def owned_by_someone_else(monkeypatch: pytest.MonkeyPatch, *places: Path) -> None:
-    """Make `os.fstat` report another uid for each of `places`: a root-owned directory, which a
-    test cannot create. The scan examines the directory it opened, by descriptor."""
+    """Make `os.fstat` and `os.lstat` report another uid for each of `places`: a root-owned
+    directory, which a test cannot create. The scan examines the directory it opened, by
+    descriptor, and by `lstat` of its name where the open failed or there is no `O_PATH`."""
     targets = {_identity(place) for place in places}
-    real = os.fstat
+    real_fstat, real_lstat = os.fstat, os.lstat
 
-    def fake(fd: int) -> os.stat_result:
-        found = real(fd)
+    def foreign(found: os.stat_result) -> os.stat_result:
         if (found.st_dev, found.st_ino) in targets:
             fields = list(found)
             fields[4] = os.getuid() + 1  # st_uid
             return os.stat_result(fields)
         return found
 
-    monkeypatch.setattr(os, "fstat", fake)
+    def fstat(fd: int) -> os.stat_result:
+        return foreign(real_fstat(fd))
+
+    def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
+        return foreign(real_lstat(path, *args, **kwargs))  # type: ignore[arg-type]  # pass-through
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def fail_opening(monkeypatch: pytest.MonkeyPatch, place: Path, code: int) -> None:
+    """Make opening the directory `place` (by its name in its parent, or by its path) fail with
+    `code`: a FUSE mount that fails at `opendir`, before there is a descriptor to list."""
+    target = _identity(place)
+    real = os.open
+
+    def broken(path: str, flags: int, *args: int, dir_fd: int | None = None) -> int:
+        opened = real(path, flags, *args, dir_fd=dir_fd)
+        if flags & os.O_DIRECTORY and _identity(opened) == target:
+            os.close(opened)
+            raise OSError(code, os.strerror(code))
+        return opened
+
+    monkeypatch.setattr(os, "open", broken)
