@@ -1924,7 +1924,8 @@ class BrokerService:
         asked = answer.prompt
         reason = answer.reason if isinstance(answer, Denied) else "user_denied"  # not a clear yes
         match reason:
-            case "no_prompt_ui" | "prompt_busy" | "prompt_failed":
+            case "no_prompt_ui" | "prompt_busy" | "prompt_failed" | "prompt_not_shown":
+                # (`prompt_not_shown`: never asked, so "did not approve" would be false)
                 raise self._refuse_connection(
                     live, "crossing_unavailable", "denied", CROSSING_UNAVAILABLE_TEXT, asked
                 )
@@ -1935,7 +1936,7 @@ class BrokerService:
                 raise self._refuse_connection(
                     live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
                 )
-            case "user_denied" | "prompt_timeout" | "prompt_not_shown" | "scope_not_offered":
+            case "user_denied" | "prompt_timeout" | "scope_not_offered":
                 raise self._refuse_connection(
                     live, "crossing_denied", "denied", CROSSING_DENIED_TEXT, asked
                 )

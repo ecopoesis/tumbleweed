@@ -50,9 +50,11 @@ DEFAULT_RETENTION: Final = timedelta(days=7)
 MAX_PROMPT_TIMEOUT: Final = timedelta(seconds=120)
 """The longest a prompt may wait."""
 PROMPT_MARGIN: Final = timedelta(seconds=30)
-PROMPT_QUEUE_WAIT: Final = timedelta(seconds=120)
-"""The most a prompt may wait to be shown, behind other prompts (#145). It then has its own full
-time, so a prompt's wait from the send is at most `prompt_timeout` plus this: the absolute cap."""
+PROMPT_QUEUE_WAIT: Final = timedelta(seconds=125)
+"""The most a prompt may wait to be shown, behind other prompts (#145). A little more than
+`MAX_PROMPT_TIMEOUT`, so a prompt queued behind one that ran its full time is not denied the
+instant it comes up. It then has its own full time, so a prompt's wait from the send is at most
+`prompt_timeout` plus this: the absolute cap."""
 PROMPT_WAIT: Final = MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT + PROMPT_MARGIN
 """How long a caller of `request_grant` waits (`client`), and the most one request may spend: the
 prompt's wait (its time in the queue and its own time once shown) and the file system calls around
@@ -205,7 +207,7 @@ class BrokerConfig:
       timeout is a denial. It and `fs_timeout` are limited together: a grant request spends the
       prompt (its time once shown, and up to `PROMPT_QUEUE_WAIT` before that, #145) and three file
       system calls (`FS_CALLS_PER_PROMPT`), and those and `PROMPT_SLACK` must fit in `PROMPT_WAIT`
-      (270 s), which is what a caller waits. With the default `prompt_timeout`
+      (275 s), which is what a caller waits. With the default `prompt_timeout`
       that leaves `fs_timeout` at most about 8.3 s; a shorter prompt leaves more.
     - `prompts_per_window`, `prompt_window`: how many prompts a task may cause in that long (I5:
       5 in 10 minutes); the rest are denied without asking, and the model is told why. A task that

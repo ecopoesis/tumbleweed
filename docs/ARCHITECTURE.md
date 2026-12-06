@@ -461,7 +461,7 @@ the broker imports the agent or an LLM (I2).
   no path), the scopes it may offer (`once`, `task`, and `tool` for a user-triggered run of a tool opened
   from the store, S24) and the
   model's reason as text to be quoted. Its answer is checked against what was offered; a timeout
-  (120 s), an exception, a scope not offered, an answer that is not one of the two kinds and a
+  (a wait to be shown, then the user's time: below), an exception, a scope not offered, an answer that is not one of the two kinds and a
   picker answered without a choice (or any other prompt answered with one) are all a denial. The
   grant is issued by `policy.issue_grant` after the
   deny rules are rebuilt, against the path as it was resolved *before* the prompt, so what the user
@@ -580,9 +580,9 @@ the broker imports the agent or an LLM (I2).
   is denied at once. **A prompt that waited behind another has its own full time (#145, D25):** the
   shell sends `prompt_displayed(prompt)` when the prompt first comes up, and the broker then waits
   `prompt_timeout` from the moment *it* receives that. Until then it waits at most
-  `PROMPT_QUEUE_WAIT` (120 s) and denies a prompt never shown as `prompt_not_shown`. Only the
+  `PROMPT_QUEUE_WAIT` (125 s) and denies a prompt never shown as `prompt_not_shown`. Only the
   connection a prompt was sent to may say it, once; anything else is `Refused(unknown_prompt)`. So
-  one prompt waits at most `prompt_timeout + PROMPT_QUEUE_WAIT` (240 s) from the send, whatever the
+  one prompt waits at most `prompt_timeout + PROMPT_QUEUE_WAIT` (245 s) from the send, whatever the
   shell says or does not say. **A reply that ends takes its prompts with it (D35, #189):** when a reply is
   cancelled, times out or fails, the agent sends `cancel_prompts(task, run)`; the broker answers the
   waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`; a
@@ -604,9 +604,10 @@ the broker imports the agent or an LLM (I2).
   wall clock that is set neither holds nor frees a task. One connection holds at most 8 prompts at
   once (the shell's queue), whatever the rest ask; a prompt that is denied for being busy, failed or
   timed out says so to the model, and only a user's Deny is "the user did not allow it". The wait is
-  `prompt_timeout`, at most 120 s (`config.MAX_PROMPT_TIMEOUT`). A request spends it and up to three
+  `prompt_timeout`, at most 120 s (`config.MAX_PROMPT_TIMEOUT`), counted from when the prompt is
+  shown, after at most `PROMPT_QUEUE_WAIT` (125 s) behind other prompts. A request spends it and up to three
   file system calls (`FS_CALLS_PER_PROMPT`, each bounded by `fs_timeout`): `BrokerConfig` refuses
-  settings where those, `PROMPT_QUEUE_WAIT` (120 s) and 5 s are more than `PROMPT_WAIT` (270 s), which is what
+  settings where those, `PROMPT_QUEUE_WAIT` (125 s) and 5 s are more than `PROMPT_WAIT` (275 s), which is what
   `BrokerClient.request_grant` waits, and the daemon's handlers get at least that and a margin. So a
   transport timeout can never come before the broker has stopped asking (an Allow after one would
   make a grant the caller never hears about, #60). The prompt's `tool` (and its name from the index) is set when the request

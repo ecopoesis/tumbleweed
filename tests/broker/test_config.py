@@ -218,6 +218,15 @@ class TestTheSettings:
         assert ipc_limits(config).handler_timeout >= spent + PROMPT_MARGIN
         assert IpcLimits().request_timeout < PROMPT_WAIT  # (the default is for everything else)
 
+    def test_a_prompt_may_wait_to_be_shown_a_little_longer_than_the_longest_prompt_runs(
+        self,
+    ) -> None:
+        """#145: a prompt queued behind one that ran its full time must not be denied the instant it
+        comes up, so the queue wait outlasts the longest user time; and the caller's wait is the
+        whole of both plus the margin. Killed by: a queue wait equal to or below the timeout."""
+        assert PROMPT_QUEUE_WAIT > MAX_PROMPT_TIMEOUT
+        assert PROMPT_WAIT == MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT + PROMPT_MARGIN
+
     def test_the_handlers_cover_a_prompt_and_its_file_system_calls_even_with_a_short_grace(
         self, home_world: World
     ) -> None:
