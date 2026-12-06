@@ -2971,3 +2971,66 @@ deadline is pulled back when a prompt ends early; one prompt and several prompts
 exactly `reply_timeout + prompt_wait`; cancel works mid-prompt; a registration test pins which
 tools pause. **Consequences.** A reply with prompts can take up to `prompt_wait_seconds` longer than
 `reply_timeout_seconds`; the UI shows no difference (it waits for the reply either way).
+
+## D35 — A reply that ends takes its prompts down: `cancel_prompts`, and a late Allow grants nothing (2026-12-06, accepted)
+
+**Context.** When a reply ended by cancel or timeout while a trusted prompt was pending (#189, found
+in the review of D34), the agent stopped waiting, but nothing told the broker. What happened, read
+from the code before the change: the agent's `connection.call` is abandoned on the agent's side only
+(no cancel frame exists), so the broker's handler of `request_grant` kept waiting in
+`ShellPrompts.ask` until `prompt_timeout` (up to 120 s), the shell kept showing the prompt, and an
+Allow in that time was a valid `answer_prompt` from the right connection: the broker issued the
+grant (a `task` grant stays for the task's next reply), and the response went to a caller that no
+longer listened. A *closed connection* was already handled: `detach` denies what waits for it and
+the handlers are cancelled with the connection.
+
+**Decision.** (1) *The agent says the reply is over.* A new request `CancelPrompts(task, run)`
+(`ipc/prompt_messages.py`, answered `PromptsCancelled(count)`, served by the broker only) is sent
+when the reply's driver ends without finishing (cancel, timeout, any failure) and a task exists
+(`TaskSession.abandon_reply`; a chat that never used the broker sends nothing and does not connect).
+It is fire-and-forget on the link's loop (`BrokerLink.submit`), so a cancelled reply does not wait
+for it. A broker that does not answer changes nothing: its own timeout still bounds the prompt (I9).
+Per-tool cancel was rejected: it would miss `run_code`'s no-undo prompt and the next prompt of a
+reply, and the reply driver is the one place that knows the reply is over. Broker-side detection of
+an abandoned request was rejected: the broker cannot tell an abandoned call from a slow one, since
+the wire has no cancel frame; the connection-closed case is covered already. (2) *What it takes
+down.* `ShellPrompts.cancel(owner, task, run)` ends the waiting prompts of that owner for that task
+and run, and a crossing prompt (`connect_tools`) of that task, whose run is the broker's own: the
+waiting `ask` returns `Denied(request_cancelled)`, the shell is sent `close_prompt`, and the prompt
+is no longer in the waiting set, so a late `answer_prompt` is `unknown_prompt` and a grant is never
+issued. (3) *Audited as what it was.* `request_cancelled` goes through the existing denial path: the
+`GrantDecision` says `denied` with reason `request_cancelled` and the model-side text is fixed; a
+cancelled crossing is a refused connection with reason `crossing_cancelled`. It is not
+`user_denied`: no user decided. (4) *Isolation.* The cancel is for a task the sender owns
+(`unknown_task` otherwise: another connection's cancel is refused and its prompt stays), and the
+waiting set is looked at under the sender's owner, task and run only: another task's prompts, and
+another run of the same task, are untouched. (5) *A cancel can arrive first.* The two requests
+travel in order but their handlers run concurrently, so the cancel can find nothing yet while the
+prompt's request is still being checked. The run is therefore remembered for 150 s (the longest a
+request can be on its way, `PROMPT_WAIT`; at most 32 per connection, dropped with the connection)
+and a prompt for it asked in that time is denied without being shown. A `RunId` is new for every
+reply, so the memory never denies a later reply. The crossing prompt, whose run is not the
+requester's, is not remembered, and needs no memory: `connect_tools` runs without an `await` from
+its handler's first step to the registration of its prompt, and handlers start in frame order, so
+the cancel that was sent after it always finds the prompt waiting. (6) *An answer that wins the race
+stays.* An Allow taken before the cancel is a grant, as before: the user did decide, and the cancel
+only ends what is still waiting. (7) *The task ending takes its prompts too.* "New session",
+`start_task` and `end_task` end the task at once, so a later `cancel_prompts` is refused as
+`unknown_task` and the agent may not send one. `_apply_ended` therefore calls
+`PromptInterface.task_ended(owner, task)`, which ends every prompt the task has waiting, of any run,
+as `Denied(task_ended)` (a cancelled or ended crossing is `crossing_cancelled`), sends
+`close_prompt`, and refuses a late answer. Owner-scoped like `cancel`. (8) *A crossing prompt cannot
+be scoped to the run.* A `connect_tools` request carries no run, so the prompt has the broker's own
+`RunId`, and `cancel` ends the task's crossing prompts whatever the run. A cancel for reply R1 could
+thus end a crossing prompt of R2 only if R2 asked within the milliseconds the fire-and-forget cancel
+is in flight; the result is a denial (the safe side), and widening `ConnectTools` with a run for it
+was judged not worth a wire change.
+**Tests.** `tests/broker/test_prompt_cancel_direct.py` (`ShellPrompts` by itself: owner, task, run,
+crossing, the remembered run, its bound, detach and expiry), `tests/broker/test_prompt_cancel.py`
+(real daemon and `FakeShell`: close sent, audit reason, late Allow refused and no grant row, another
+connection refused, answer before cancel unchanged, connection loss, a task ending, a crossing
+cancelled or ended) and `tests/agent/test_abandoned_reply.py` (the whole chain: a user cancel, a
+reply timeout and a new session mid-prompt, a finished reply, a chat with no broker).
+**Consequences.** One more request in the broker's set (`cancel_prompts`); `PromptInterface` gains
+`cancel` and `task_ended`. The shell's prompt UI goes away at once when its reply or its task does,
+instead of up to 120 s later.

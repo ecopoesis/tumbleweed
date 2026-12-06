@@ -12,6 +12,9 @@ nothing waits on the user inside a handler (the user may take minutes; a handler
   answered `Refused(unknown_prompt)`.
 - `ClosePrompt` (broker to shell): the prompt is over (the broker's timeout, or the request that
   asked it is gone); the shell takes it down without answering.
+- `CancelPrompts` (agent to broker, #189): the reply that asked for a task's prompts ended (timeout,
+  cancel, failure), so the prompts of that task and run are taken down and a late answer to them
+  is refused. Only the connection that owns the task can cancel its prompts.
 
 A `PromptId` is unguessable (random, `tumbleweed.core.ids`) and single-use. The answer holds no
 path the model chose: for a picker (`PickAccess`) it holds the path the *user* picked, as text,
@@ -22,7 +25,7 @@ from typing import Annotated, Final, Literal, final
 
 from pydantic import Field
 
-from tumbleweed.core.ids import PromptId, TaskId, ToolId
+from tumbleweed.core.ids import PromptId, RunId, TaskId, ToolId
 from tumbleweed.ipc.base import IpcMessage, Request, Response
 from tumbleweed.ipc.broker_messages import (
     MAX_PATH_CHARS,
@@ -121,3 +124,24 @@ class PromptAnswered(Response):
     """The broker took the answer."""
 
     kind: Literal["prompt_answered"]
+
+
+@final
+class CancelPrompts(Request):
+    """The reply of `run` in `task` is over: take down the prompts it asked, answer them as
+    denied (`request_cancelled`) and refuse a late answer. Prompts of other runs of the task are
+    left alone, except that a crossing prompt (`connect_tools`, which has no run of the
+    requester's) of the task goes with it. Nothing is cancelled for a task the connection does not
+    own: that is `unknown_task`."""
+
+    kind: Literal["cancel_prompts"]
+    task: TaskId
+    run: RunId
+
+
+@final
+class PromptsCancelled(Response):
+    """How many prompts were taken down (0 if none was waiting)."""
+
+    kind: Literal["prompts_cancelled"]
+    count: Annotated[int, Field(ge=0, le=64)]

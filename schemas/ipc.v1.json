@@ -81,6 +81,34 @@
       "title": "AnswerPrompt",
       "type": "object"
     },
+    "CancelPrompts": {
+      "additionalProperties": false,
+      "description": "The reply of `run` in `task` is over: take down the prompts it asked, answer them as\ndenied (`request_cancelled`) and refuse a late answer. Prompts of other runs of the task are\nleft alone, except that a crossing prompt (`connect_tools`, which has no run of the\nrequester's) of the task goes with it. Nothing is cancelled for a task the connection does not\nown: that is `unknown_task`.",
+      "properties": {
+        "kind": {
+          "const": "cancel_prompts",
+          "title": "Kind",
+          "type": "string"
+        },
+        "run": {
+          "pattern": "^run_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+          "title": "Run",
+          "type": "string"
+        },
+        "task": {
+          "pattern": "^tsk_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+          "title": "Task",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "task",
+        "run"
+      ],
+      "title": "CancelPrompts",
+      "type": "object"
+    },
     "ClosePrompt": {
       "additionalProperties": false,
       "description": "The prompt is over; take it down. Answered `PromptClosed` even if it is already gone.",
@@ -1209,6 +1237,29 @@
       "title": "PromptShown",
       "type": "object"
     },
+    "PromptsCancelled": {
+      "additionalProperties": false,
+      "description": "How many prompts were taken down (0 if none was waiting).",
+      "properties": {
+        "count": {
+          "maximum": 64,
+          "minimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "prompts_cancelled",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "count"
+      ],
+      "title": "PromptsCancelled",
+      "type": "object"
+    },
     "ReadAccess": {
       "additionalProperties": false,
       "description": "`fs.read` of the file or directory at the absolute path `path`.",
@@ -1400,6 +1451,7 @@
           "discriminator": {
             "mapping": {
               "answer_prompt": "#/$defs/AnswerPrompt",
+              "cancel_prompts": "#/$defs/CancelPrompts",
               "close_prompt": "#/$defs/ClosePrompt",
               "connect_tools": "#/$defs/ConnectTools",
               "echo": "#/$defs/Echo",
@@ -1522,6 +1574,9 @@
               "$ref": "#/$defs/AnswerPrompt"
             },
             {
+              "$ref": "#/$defs/CancelPrompts"
+            },
+            {
               "$ref": "#/$defs/ShowPrompt"
             },
             {
@@ -1635,6 +1690,7 @@
               "prompt_answered": "#/$defs/PromptAnswered",
               "prompt_closed": "#/$defs/PromptClosed",
               "prompt_shown": "#/$defs/PromptShown",
+              "prompts_cancelled": "#/$defs/PromptsCancelled",
               "refused": "#/$defs/Refused",
               "revoked": "#/$defs/Revoked",
               "run_result": "#/$defs/RunResult",
@@ -1733,6 +1789,9 @@
             },
             {
               "$ref": "#/$defs/PromptAnswered"
+            },
+            {
+              "$ref": "#/$defs/PromptsCancelled"
             },
             {
               "$ref": "#/$defs/Refused"

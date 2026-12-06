@@ -130,6 +130,18 @@ class PromptInterface(Protocol):
         was still waiting; False for any other (another connection's, answered, closed, unknown)."""
         ...
 
+    def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
+        """The reply of `run` in `task` is over: end the prompts asked of `owner` for it (the
+        waiting `ask` returns `Denied(request_cancelled)`, the shell is told to take each down) and
+        refuse the answers that come late, also for one asked just after. Returns how many were
+        waiting. Never touches another owner's prompts or another task's (#189)."""
+        ...
+
+    def task_ended(self, owner: Owner, task: TaskId, /) -> int:
+        """`task` of `owner` ended: end every prompt it has waiting, of any run, as `cancel` does
+        (the answer is `Denied(task_ended)`). Returns how many were waiting."""
+        ...
+
 
 @final
 class AutoDeny:
@@ -140,3 +152,9 @@ class AutoDeny:
 
     def answer(self, owner: Owner, prompt: PromptId, answer: PromptAnswer, /) -> bool:
         return False
+
+    def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
+        return 0
+
+    def task_ended(self, owner: Owner, task: TaskId, /) -> int:
+        return 0

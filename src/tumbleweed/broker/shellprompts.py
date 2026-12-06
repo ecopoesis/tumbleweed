@@ -10,6 +10,10 @@ task, and waits for the `AnswerPrompt` the shell sends back. What makes the answ
   waiting. (`Owner` is one IPC connection: the daemon makes one per connection.)
 - **A timeout, a closed connection or any failure is a denial** and never a grant (I10). When the
   broker gives up (its timeout cancels `ask`) it tells the shell to take the prompt down.
+- **A reply that ended takes its prompts with it** (`cancel`, #189, D35): the agent says the run is
+  over, the waiting `ask` is answered `Denied(request_cancelled)`, the shell is told to close the
+  prompt, and an `AnswerPrompt` that comes after finds nothing. The run is remembered for a while,
+  so a prompt asked just after the cancel (its request was still being checked) is denied too.
 
 The shell does the rest of I5: how it is shown and who can answer. (The rate limit is the
 service's: `BrokerService._rate_limited`.) Nothing here knows about GTK or voice. A same-user
@@ -21,17 +25,19 @@ it makes is audited as a prompt's decision all the same.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Final, final
 
 from pydantic import ValidationError
 
 from tumbleweed.broker.capabilities import FsRead, FsWrite, NetFull
+from tumbleweed.broker.config import PROMPT_WAIT
 from tumbleweed.broker.errors import SnapshotFault
 from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
 from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, PromptAnswer
-from tumbleweed.core.ids import PromptId
+from tumbleweed.core.ids import PromptId, RunId, TaskId
 from tumbleweed.ipc.broker_messages import (
     CrossingAccess,
     NetworkAccess,
@@ -63,6 +69,11 @@ _MAX_WAITING_PER_OWNER: Final = 8
 """The shell holds 8 prompts (`viewmodel.prompts.MAX_QUEUED`); one connection cannot take the
 rest of the room from another."""
 
+_CANCELLED_FOR: Final = PROMPT_WAIT.total_seconds()
+"""How long a cancelled run is remembered (seconds): the longest a request of the run can still be
+on its way to its prompt (`PROMPT_WAIT` bounds the whole request)."""
+_MAX_CANCELLED_PER_OWNER: Final = 32
+
 _SCOPES: Final[dict[GrantScope, Scope]] = {
     GrantScope.ONCE: "once",
     GrantScope.TASK: "task",
@@ -72,9 +83,12 @@ _SCOPES: Final[dict[GrantScope, Scope]] = {
 
 @final
 class _Waiting:
-    def __init__(self, owner: Owner, scopes: frozenset[GrantScope]) -> None:
+    def __init__(self, owner: Owner, prompt: GrantPrompt) -> None:
         self.owner = owner
-        self.scopes = scopes
+        self.scopes = prompt.scopes
+        self.task = prompt.task
+        self.run = prompt.run
+        self.crossing = prompt.crossing is not None
         self.answer: asyncio.Future[PromptAnswer] = asyncio.get_running_loop().create_future()
 
 
@@ -140,6 +154,8 @@ class ShellPrompts:
         self._connections: dict[Owner, Connection] = {}
         self._waiting: dict[PromptId, _Waiting] = {}
         self._closing: set[asyncio.Task[None]] = set()
+        # Cancelled (task, run)s of each connection, until when (the loop's clock).
+        self._cancelled: dict[Owner, dict[tuple[TaskId, RunId], float]] = {}
 
     def attach(self, owner: Owner, connection: Connection) -> None:
         self._connections[owner] = connection
@@ -147,6 +163,7 @@ class ShellPrompts:
     def detach(self, owner: Owner) -> None:
         """The connection of `owner` is gone: whoever waits for its user is told no."""
         self._connections.pop(owner, None)
+        self._cancelled.pop(owner, None)
         for prompt, waiting in list(self._waiting.items()):
             if waiting.owner == owner:
                 del self._waiting[prompt]
@@ -158,6 +175,8 @@ class ShellPrompts:
         scopes = _scopes_of(prompt)
         if connection is None or connection.is_closed or not scopes:
             return Denied(reason="no_prompt_ui")
+        if self._is_cancelled(owner, prompt):
+            return Denied(reason="request_cancelled")
         mine = sum(1 for waiting in self._waiting.values() if waiting.owner == owner)
         if len(self._waiting) >= _MAX_WAITING or mine >= _MAX_WAITING_PER_OWNER:
             return Denied(reason="prompt_busy")
@@ -177,7 +196,7 @@ class ShellPrompts:
         except ValidationError:
             _log.warning("a prompt could not be put on the wire")
             return Denied(reason="prompt_failed")
-        waiting = self._waiting[prompt_id] = _Waiting(owner, prompt.scopes)
+        waiting = self._waiting[prompt_id] = _Waiting(owner, prompt)
         shell_may_have_it = True  # until `_show` says it does not (a cancellation in it may have)
         try:
             refused, shell_may_have_it = await self._show(connection, show)
@@ -230,6 +249,43 @@ class ShellPrompts:
             )
         waiting.answer.set_result(answer)
         return True
+
+    def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
+        """End the prompts of `owner` for `run` of `task` (and its crossing prompts, which have no
+        run of the requester's): the waiting `ask` is answered `request_cancelled`, the shell is
+        told to take each down, and a later answer finds no prompt. The run is remembered, so that
+        a prompt of it asked later is denied. Only `owner`'s own prompts are looked at."""
+        now = asyncio.get_running_loop().time()
+        kept = {key: until for key, until in self._cancelled.get(owner, {}).items() if until > now}
+        while len(kept) >= _MAX_CANCELLED_PER_OWNER:
+            del kept[next(iter(kept))]
+        kept[(task, run)] = now + _CANCELLED_FOR
+        self._cancelled[owner] = kept
+        return self._end_waiting(
+            owner, lambda w: w.task == task and (w.run == run or w.crossing), "request_cancelled"
+        )
+
+    def task_ended(self, owner: Owner, task: TaskId, /) -> int:
+        """`task` of `owner` ended (end_task, a new task, a new session): every prompt it has
+        waiting, of any run, is answered `task_ended` and taken down at the shell."""
+        return self._end_waiting(owner, lambda w: w.task == task, "task_ended")
+
+    def _end_waiting(self, owner: Owner, which: Callable[[_Waiting], bool], reason: str) -> int:
+        connection = self._connections.get(owner)
+        count = 0
+        for prompt, waiting in list(self._waiting.items()):
+            if waiting.owner != owner or waiting.answer.done() or not which(waiting):
+                continue
+            del self._waiting[prompt]
+            waiting.answer.set_result(Denied(reason=reason, prompt=prompt))
+            if connection is not None:
+                self._close_later(connection, prompt)
+            count += 1
+        return count
+
+    def _is_cancelled(self, owner: Owner, prompt: GrantPrompt) -> bool:
+        until = self._cancelled.get(owner, {}).get((prompt.task, prompt.run))
+        return until is not None and until > asyncio.get_running_loop().time()
 
     def _close_later(self, connection: Connection, prompt: PromptId) -> None:
         task = asyncio.get_running_loop().create_task(
