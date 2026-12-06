@@ -2809,24 +2809,32 @@ leads to are not read (`~/.config/a -> ~/dotfiles/a` makes `~/dotfiles/a` protec
 link inside it is not followed). Only four levels, and not the name cap alone, because the cap
 bounds the damage of a walk, not its cost or its meaning: a home that stays under 100,000 names can
 still hold a few hundred thousand directories one level further down (Steam, browser profiles,
-`node_modules`), and each decision would read them all. Measured with the walk at each depth (the
-whole decision, rules built and one check, warm cache): a real developer home 21 ms at three
-levels (2,800 names), 24 ms at four (5,000), 34 ms at five (9,200), 45 ms at six; a fake heavy
-home (200 apps in `~/.config` with three sub-levels, Steam with 30 games, 500 cargo crates) 42, 59,
-65 and 77 ms (3,800, 16,000, 24,000, 37,000 names); a fake `~/.npm/_cacache` (`content-v2/sha512/
-xx/yy/files`, 16,000 directories) **37 ms at four levels (260 names), 42 ms at five (16,600) and
-130 ms at six (49,000)**: a 1 GB npm cache has 65,000 directories at level 5 and the files below
-them, so five levels would put a common home near the cap and six over it, which refuses every
-grant. Four levels is where the cases #192 names are: stow `--no-folding` trees
+`node_modules`), and each decision would read them all. Measured per decision (`check` on built rules, the
+service's `LinkCache` empty for the first and warm after; the same basis as the link figures
+below), warm at three / four / five / six levels: a real developer home 4.3 / 7.1 / 18 / 29 ms
+(2,800 / 5,000 / 9,200 / 14,000 names); a fake heavy home (200 apps in `~/.config` with three
+sub-levels, Steam with 30 games, 500 cargo crates) 4.9 / 23 / 29 / 41 ms (3,800 / 16,000 / 24,000 /
+37,000 names); a fake `~/.npm/_cacache` (`content-v2/sha512/xx/yy/files`, 16,000 directories)
+0.2 / 0.2 / 5 / **94 ms** (4 / 260 / 16,600 / **49,000** names): a 1 GB npm cache has 65,000
+directories at level 5 and the files below them, so five levels would put a common home near the
+cap and six over it, which refuses every grant. First decision (empty cache) at four levels: 13 ms
+on the real home, 24 ms on the heavy one. Building the rules adds about 20 ms to each of these
+(whole decision, build and check, at four levels: 24 ms real home, 59 ms heavy, against 21 and 42 ms
+at three). 95,000 names in one level-4 directory: 35 ms; 120,000: the scan fails at the 100,001st
+name after 29 ms and refuses the home. 1,000 links: 267 ms first, 12 ms warm; 4,000 links: 1.1 s
+first, 50 ms warm; the same at three and four levels (the links are at level 3 and resolved once).
+Four levels is where the cases #192 names are: stow `--no-folding` trees
 (`~/.config/nvim/lua/plugins/x.lua`), vim packs (`~/.vim/pack/<x>/start/<plugin> ->
 ~/code/plugin`) and Wine's user-folder links (`~/.wine/drive_c/users/<u>/Documents`; the ones to
-the home itself are left out by the rule below, at every depth). Not covered: a link at level 5 or
-deeper (`~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/...`), nor one
-inside what a link leads to. **The name cap counts every name read, regular files at the deepest
+the home itself are left out by the rule below, at every depth). **Not covered (a link there leaves its target grantable):** a link at level 5 or deeper:
+`~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, a
+stow `--no-folding` package with more than three directories between the hidden directory and
+the file, anything in a deep tree such as `~/.cargo/registry`, `~/.npm/_cacache` or a Wine
+prefix's `drive_c/windows` (links nothing in practice makes there, and the trees are why the walk
+stops); nor a link inside what a link leads to; nor `~/.cache` and the Trash. **The name cap counts every name read, regular files at the deepest
 level too** (not counting them would leave a directory with millions of files unbounded, and the
 deepest level is where most names are: the cap measures `readdir` work, which is what it is for).
-Near the cap (95,000 names in one level-4 directory) a decision costs 64 ms, and over it the
-scan fails at the 100,001st name, 66 ms, and refuses the home. **Each link found costs a resolution of
+**Each link found costs a resolution of
 its target, about 0.4 ms, so the form of each is kept across decisions** in a `LinkCache` the
 service holds (with its `SkipLog`), served only while the link's and the target's `lstat`/`stat`
 signature (device, inode, change time) and the **route** of the target are the ones it was resolved
