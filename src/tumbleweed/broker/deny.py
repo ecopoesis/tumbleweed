@@ -609,13 +609,13 @@ class LinkCache:
     An entry is served only while the link and what it leads to look as they did: the link's
     device, inode and change time (`lstat`; a change of the modification time changes it too),
     the target's device, inode and change time (`stat`, which follows), and **the route**: where
-    the directory that holds the target really is now (`realpath` of it, plus the target's own
-    name). The route is what a directory moved with a compatibility link left behind
-    (`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) changes while the link
-    and the target keep their inodes and times; the form holds the old chain of directories and
-    would not protect `~/repos`. The directory's route is looked up once per decision for all
-    the links in it (`routes`). Anything different makes the link resolved again; a dangling
-    link, which is cheap to resolve and depends on text, is never cached."""
+    the target really is now (`realpath` of the target text: a link in any component of it, the
+    last included, moves it; the directory that holds it is resolved once per decision). The
+    route is what a directory moved with a compatibility link left behind (`mv ~/dotfiles
+    ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) changes while the link and the target
+    keep their inodes and times; the form holds the old chain of directories and would not
+    protect `~/repos`. Anything different makes the link resolved again; a dangling link, which
+    is cheap to resolve and depends on text, is never cached."""
 
     __slots__ = ("_items", "_lock")
 
@@ -641,7 +641,9 @@ class LinkCache:
 
     @staticmethod
     def _route(link: str, routes: dict[str, str]) -> str | None:
-        """Where the target of `link` really is, its directory looked up once in `routes`."""
+        """Where the target of `link` really is, with every link on the way resolved. The
+        directory that holds it is resolved once per decision for all the links in it (`routes`);
+        its own name is the one component that may be a link, and then the whole is resolved."""
         try:
             text = os.readlink(link)  # noqa: PTH115  (pathlib parses again: see `_signature`)
         except OSError:
@@ -652,7 +654,8 @@ class LinkCache:
             return os.path.realpath(joined)
         if parent not in routes:
             routes[parent] = os.path.realpath(parent)
-        return posixpath.join(routes[parent], name)
+        route = posixpath.join(routes[parent], name)
+        return os.path.realpath(route) if posixpath.islink(route) else route
 
     def form(self, link: str, routes: dict[str, str]) -> DenyForm | None:
         signature = self._signature(link)
@@ -689,7 +692,7 @@ class _Forms:
         self.homes = homes
         self.cache = cache
         self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
-        self._routes: dict[str, str] = {}  # the directories of targets, looked up once
+        self._routes: dict[str, str] = {}  # the directories of targets, resolved once
         self.items: list[DenyForm] = []
         self.ignored: list[str] = []
 

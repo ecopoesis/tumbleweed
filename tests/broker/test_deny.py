@@ -1927,6 +1927,58 @@ class TestTheLinkCache:
         assert shared.check_text(stored) is not None
         assert shared.check(resolve(world.home / "dots")) is not None
 
+    def test_the_last_component_of_the_target_is_itself_a_link_that_is_moved(
+        self, world: World
+    ) -> None:
+        """`~/.config/nvim -> ~/dotfiles/nvim`, `~/dotfiles/nvim -> ~/x/nvim`; then
+        `mv ~/x ~/repos/x; ln -s repos/x ~/x`."""
+        (world.home / "x" / "nvim").mkdir(parents=True)
+        (world.home / "dotfiles").mkdir()
+        (world.home / "repos").mkdir()
+        (world.home / "dotfiles" / "nvim").symlink_to(world.home / "x" / "nvim")
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(world.home / "x")) is not None
+
+        (world.home / "x").rename(world.home / "repos" / "x")
+        (world.home / "x").symlink_to("repos/x")
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in ("repos", "repos/x", "repos/x/nvim", "x", "x/nvim", "dotfiles"):
+            path = world.home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+        assert shared.check(resolve(world.home / "repos")) is not None
+
+    @pytest.mark.parametrize("moved", ["a", "b", "c"])
+    def test_a_chain_of_three_links_with_any_part_moved_behind_a_compatibility_link(
+        self, world: World, moved: str
+    ) -> None:
+        """`~/.config/l -> ~/a/l`, `~/a/l -> ~/b/l`, `~/b/l -> ~/c/l`, `~/c/l` a directory: move
+        each of the three parents in turn, leaving a link behind, and the warm cache says what a
+        fresh one does."""
+        home = world.home
+        for name in ("a", "b", "c", "repos"):
+            (home / name).mkdir()
+        (home / "c" / "l").mkdir()
+        (home / "b" / "l").symlink_to(home / "c" / "l")
+        (home / "a" / "l").symlink_to(home / "b" / "l")
+        (home / ".config" / "l").symlink_to(home / "a" / "l")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(home / "Documents"))
+
+        (home / moved).rename(home / "repos" / moved)
+        (home / moved).symlink_to(home / "repos" / moved)
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        every = ("repos", "repos/a", "repos/b", "repos/c", "repos/c/l", "a", "b", "c", "c/l")
+        for each in every:
+            path = home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+
     def test_a_parent_directory_renamed_without_a_link_leaves_no_old_form(
         self, world: World
     ) -> None:
