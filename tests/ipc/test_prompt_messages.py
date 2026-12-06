@@ -5,9 +5,15 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from tumbleweed.core.ids import PromptId, TaskId, ToolId
+from tumbleweed.core.ids import PromptId, RunId, TaskId, ToolId
 from tumbleweed.ipc.broker_messages import MAX_PATH_CHARS, MAX_REASON_CHARS
-from tumbleweed.ipc.prompt_messages import AllowDecision, AnswerPrompt, ShowPrompt
+from tumbleweed.ipc.prompt_messages import (
+    AllowDecision,
+    AnswerPrompt,
+    CancelPrompts,
+    PromptsCancelled,
+    ShowPrompt,
+)
 
 
 def show_body(**changes: object) -> dict[str, object]:
@@ -107,3 +113,20 @@ def test_an_answer_may_choose_the_tool_scope() -> None:
 def test_an_answer_the_schema_refuses(decision: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         AnswerPrompt.model_validate_json(json.dumps(answer_body(decision)))
+
+
+def test_the_cancel_names_a_task_and_a_run_and_nothing_else() -> None:
+    body = {"kind": "cancel_prompts", "task": str(TaskId.new()), "run": str(RunId.new())}
+    assert isinstance(CancelPrompts.model_validate_json(json.dumps(body)), CancelPrompts)
+    for bad in (
+        {**body, "run": str(TaskId.new())},  # a TaskId is not a RunId
+        {**body, "extra": 1},
+        {"kind": "cancel_prompts", "task": body["task"]},
+    ):
+        with pytest.raises(ValidationError):
+            CancelPrompts.model_validate_json(json.dumps(bad))
+    assert (
+        PromptsCancelled.model_validate_json('{"kind": "prompts_cancelled", "count": 2}').count == 2
+    )
+    with pytest.raises(ValidationError):
+        PromptsCancelled.model_validate_json('{"kind": "prompts_cancelled", "count": -1}')

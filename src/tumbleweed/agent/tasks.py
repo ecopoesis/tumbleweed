@@ -180,6 +180,26 @@ class TaskSession:
             self._reply_open = True
             return self._run
 
+    def abandon_reply(self, run: RunId) -> None:
+        """The reply of `run` ended without finishing (cancelled, timed out, failed): tell the
+        broker, so that a prompt it asked for the reply is taken down and a late Allow grants
+        nothing (#189, D35). Returns at once: the broker's answer is not waited for (its own
+        timeout bounds the prompt either way). Nothing is sent when no task exists, which is also
+        when the broker was never used."""
+        with self._lock:
+            task = self._current
+        if task is None:
+            return
+
+        async def work(client: BrokerClient) -> None:
+            await client.cancel_prompts(task, run)
+
+        try:
+            future = self._link.submit(work, deadline=TASK_CALL_SECONDS)
+        except BrokerUnavailableError:
+            return  # no connection: the broker has already denied what was waiting
+        future.add_done_callback(_log_cancel)
+
     def anchor_reply(self) -> None:
         """Called once the reply's task is settled and before the model has been called: a cut of
         the context so far (the check of a restored chat) was made before anything was written, so
@@ -326,3 +346,8 @@ class TaskSession:
 def _log_end(future: "concurrent.futures.Future[None]") -> None:
     if not future.cancelled() and (error := future.exception()) is not None:
         logger.info("ending a task on the broker failed: %s", type(error).__name__)
+
+
+def _log_cancel(future: "concurrent.futures.Future[None]") -> None:
+    if not future.cancelled() and (error := future.exception()) is not None:
+        logger.info("cancelling the prompts of a reply failed: %s", type(error).__name__)

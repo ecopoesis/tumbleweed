@@ -30,7 +30,7 @@ from tumbleweed.broker.daemon import BrokerDaemon, start_broker
 from tumbleweed.broker.owner import Owner
 from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, PromptAnswer
 from tumbleweed.broker.service import Sandbox
-from tumbleweed.core.ids import PromptId
+from tumbleweed.core.ids import PromptId, RunId, TaskId
 from tumbleweed.core.types import ByteCount, CanonicalPath
 from tumbleweed.ipc.connection import RequestHandler
 from tumbleweed.ipc.limits import IpcLimits
@@ -126,6 +126,7 @@ class ScriptedPrompts:
     def __init__(self, *answers: PromptAnswer) -> None:
         self.answers = list(answers)
         self.asked: list[GrantPrompt] = []
+        self.cancelled: list[tuple[TaskId, RunId]] = []  # what `cancel` was asked, in order
         self.hang = False
         self.explode = False
         # The user takes their time; what happens meanwhile (sync, or a coroutine function).
@@ -151,6 +152,10 @@ class ScriptedPrompts:
 
     def answer(self, owner: Owner, prompt: PromptId, answer: PromptAnswer, /) -> bool:
         return False  # nothing here is answered from outside: `ask` returns the answer itself
+
+    def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
+        self.cancelled.append((task, run))
+        return 0
 
 
 def replace_config(config: BrokerConfig, **changes: object) -> BrokerConfig:

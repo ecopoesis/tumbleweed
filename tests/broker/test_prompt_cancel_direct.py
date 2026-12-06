@@ -1,0 +1,204 @@
+"""`ShellPrompts.cancel` by itself (#189, D35): whose prompts it takes down, and what a late answer
+finds. Over a bare IPC pair."""
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from typing import final
+
+from tests.broker.fake_shell import FakeShell
+from tests.broker.rig import short_directory
+from tests.ipc.helpers import next_connection
+from tumbleweed.broker.capabilities import NetFull
+from tumbleweed.broker.grants import GrantScope
+from tumbleweed.broker.owner import Owner
+from tumbleweed.broker.prompts import Allowed, CrossingSubject, Denied, GrantPrompt, PromptAnswer
+from tumbleweed.broker.shellprompts import ShellPrompts
+from tumbleweed.core.ids import RunId, TaskId
+from tumbleweed.ipc.client import connect
+from tumbleweed.ipc.connection import Connection
+from tumbleweed.ipc.messages import RequestBody, ResponseBody, Role
+from tumbleweed.ipc.server import IpcServer
+from tumbleweed.ipc.sockdir import SocketDirectory
+
+CANCELLED = "request_cancelled"
+MINE = Owner(1)
+OTHER = Owner(2)
+
+
+def net(task: TaskId, run: RunId) -> GrantPrompt:
+    return GrantPrompt(
+        task=task,
+        run=run,
+        capability=NetFull(),
+        scopes=frozenset({GrantScope.ONCE, GrantScope.TASK}),
+        reason="x",
+    )
+
+
+def crossing(task: TaskId) -> GrantPrompt:
+    return GrantPrompt(
+        task=task,
+        run=RunId.new(),  # the broker's own: the requester's run is not in a connect_tools request
+        crossing=CrossingSubject(from_name="a", from_effect="fs", to_name="b", to_effect="net"),
+        scopes=frozenset({GrantScope.ONCE}),
+        reason="",
+    )
+
+
+async def _noop(request: RequestBody, connection: Connection, /) -> ResponseBody:
+    raise AssertionError("the broker end serves nothing in these tests")
+
+
+@final
+class Bench:
+    """Two owners on one connection, which is enough: the owner is what separates them."""
+
+    def __init__(self, shell: FakeShell, prompts: ShellPrompts) -> None:
+        self.shell = shell
+        self.prompts = prompts
+
+    async def asking(
+        self, prompt: GrantPrompt, owner: Owner = MINE
+    ) -> "asyncio.Task[PromptAnswer]":
+        pending = asyncio.create_task(self.prompts.ask(prompt, owner))
+        await self.shell.next_prompt()
+        return pending
+
+
+@asynccontextmanager
+async def bench() -> AsyncIterator[Bench]:
+    with short_directory() as directory:
+        socket = SocketDirectory(directory, create=True).socket_path("direct")
+        shell = FakeShell()
+        prompts = ShellPrompts(timeout=timedelta(seconds=60))
+        async with (
+            IpcServer(socket, _noop, role=Role.BROKER) as server,
+            await connect(socket, shell, role=Role.SHELL),
+        ):
+            connection = await next_connection(server)
+            prompts.attach(MINE, connection)
+            prompts.attach(OTHER, connection)
+            yield Bench(shell, prompts)
+            await prompts.close()
+
+
+def run(scenario: Callable[[Bench], Coroutine[object, object, None]]) -> None:
+    async def go() -> None:
+        async with bench() as made:
+            await scenario(made)
+
+    asyncio.run(asyncio.wait_for(go(), 20))
+
+
+def test_a_cancel_answers_the_waiting_ask_and_tells_the_shell_to_take_the_prompt_down() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+        pending = await b.asking(net(task, work))
+        (shown,) = b.shell.shown
+
+        assert b.prompts.cancel(MINE, task, work) == 1
+        answer = await asyncio.wait_for(pending, 5)
+        await b.shell.wait_closed()
+
+        assert answer == Denied(reason=CANCELLED, prompt=shown.prompt)
+        assert b.shell.closed == [shown.prompt]
+
+    run(scenario)
+
+
+def test_an_answer_after_the_cancel_finds_no_prompt() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+        pending = await b.asking(net(task, work))
+        (shown,) = b.shell.shown
+        b.prompts.cancel(MINE, task, work)
+        await pending
+
+        late = b.prompts.answer(MINE, shown.prompt, Allowed(scope=GrantScope.TASK))
+
+        assert late is False
+
+    run(scenario)
+
+
+def test_a_cancel_of_another_connection_leaves_the_prompt_waiting_and_answerable() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+        pending = await b.asking(net(task, work))
+        (shown,) = b.shell.shown
+
+        assert b.prompts.cancel(OTHER, task, work) == 0
+        await asyncio.sleep(0.05)
+
+        assert not pending.done()
+        assert b.shell.closed == []
+        assert b.prompts.answer(MINE, shown.prompt, Allowed(scope=GrantScope.ONCE))
+        assert isinstance(await pending, Allowed)
+
+    run(scenario)
+
+
+def test_a_cancel_of_one_task_or_one_run_leaves_the_others_prompts_alone() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+        other_task = await b.asking(net(TaskId.new(), work))  # same run id, another task
+        other_run = await b.asking(net(task, RunId.new()))  # same task, another run
+        mine = await b.asking(net(task, work))
+        theirs, same_task, wanted = (shown.prompt for shown in b.shell.shown)
+
+        assert b.prompts.cancel(MINE, task, work) == 1
+        assert (await asyncio.wait_for(mine, 5)).kind == "denied"
+        await asyncio.sleep(0.05)
+
+        assert not other_task.done()
+        assert not other_run.done()
+        assert b.shell.closed == [wanted]
+        for each in (theirs, same_task):
+            assert b.prompts.answer(MINE, each, Allowed(scope=GrantScope.ONCE))
+
+    run(scenario)
+
+
+def test_a_crossing_prompt_of_the_task_goes_with_the_cancel_and_another_tasks_does_not() -> None:
+    async def scenario(b: Bench) -> None:
+        task = TaskId.new()
+        ask_crossing = await b.asking(crossing(task))
+        elsewhere = await b.asking(crossing(TaskId.new()))
+
+        assert b.prompts.cancel(MINE, task, RunId.new()) == 1
+
+        answer = await asyncio.wait_for(ask_crossing, 5)
+        assert isinstance(answer, Denied)
+        assert answer.reason == CANCELLED
+        assert not elsewhere.done()
+
+    run(scenario)
+
+
+def test_a_prompt_asked_after_the_cancel_for_the_same_run_is_denied_and_never_shown() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+
+        assert b.prompts.cancel(MINE, task, work) == 0
+        answer = await b.prompts.ask(net(task, work), MINE)
+        later = await b.asking(net(task, RunId.new()))  # the next reply is asked as usual
+
+        assert answer == Denied(reason=CANCELLED)
+        assert len(b.shell.shown) == 1  # only the later one
+        assert not later.done()
+
+    run(scenario)
+
+
+def test_a_cancel_of_one_connection_does_not_deny_the_same_run_asked_by_another() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+        b.prompts.cancel(OTHER, task, work)
+
+        pending = await b.asking(net(task, work), MINE)
+
+        assert not pending.done()
+
+    run(scenario)

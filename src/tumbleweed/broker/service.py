@@ -285,9 +285,11 @@ from tumbleweed.ipc.messages import Echo, Ping, RequestBody, ResponseBody
 from tumbleweed.ipc.prompt_messages import (
     AllowDecision,
     AnswerPrompt,
+    CancelPrompts,
     ClosePrompt,
     DenyDecision,
     PromptAnswered,
+    PromptsCancelled,
     ShowPrompt,
 )
 from tumbleweed.ipc.tool_messages import (
@@ -380,6 +382,7 @@ _DENIAL_MESSAGES: Final = {
     "prompt_failed": "the user could not be asked: the prompt did not work",
     "scope_not_offered": "the answer was not one the prompt offered, so nothing was granted",
     "user_denied": "the user did not allow it",
+    "request_cancelled": "the request was cancelled before the user answered",
 }
 _DENIED: Final = "the request was denied"
 MAX_TOOL_GRANTS: Final = 100
@@ -1046,6 +1049,8 @@ class BrokerService:
                 return self._remove_connection(owner, request)
             case AnswerPrompt():
                 return self._answer_prompt(owner, request)
+            case CancelPrompts():
+                return self._cancel_prompts(owner, request)
             case ShowPrompt() | ClosePrompt() | Ping() | Echo():
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a broker request")
             case _:
@@ -1692,6 +1697,7 @@ class BrokerService:
             "crossing_denied",
             "crossing_rate_limited",
             "crossing_unavailable",
+            "crossing_cancelled",
         ],
         kind: RefusalReason,
         text: str,
@@ -1892,6 +1898,10 @@ class BrokerService:
         if reason in ("no_prompt_ui", "prompt_busy", "prompt_failed"):
             raise self._refuse_connection(
                 live, "crossing_unavailable", "denied", CROSSING_UNAVAILABLE_TEXT, asked
+            )
+        if reason == "request_cancelled":
+            raise self._refuse_connection(
+                live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
             )
         raise self._refuse_connection(
             live, "crossing_denied", "denied", CROSSING_DENIED_TEXT, asked
@@ -2191,6 +2201,14 @@ class BrokerService:
         if not self._prompts.answer(owner, request.prompt, answer):
             raise _Refuse("unknown_prompt", "no such prompt")
         return PromptAnswered(kind="prompt_answered")
+
+    def _cancel_prompts(self, owner: Owner, request: CancelPrompts) -> ResponseBody:
+        """The reply that asked for `request.task`'s prompts is over (#189, D35): take them down.
+        Only the owner of a live task can; a task of another connection is `unknown_task`, and
+        what is cancelled is looked up under the owner, never by the prompt's id alone."""
+        self._owned(owner, request.task)
+        count = self._prompts.cancel(owner, request.task, request.run)
+        return PromptsCancelled(kind="prompts_cancelled", count=min(count, 64))
 
     def _remember_allowance(self, live: _Live) -> None:
         """Keep an ended task's allowance for `prompt_window`, `_MAX_ENDED_PER_OWNER` per connection

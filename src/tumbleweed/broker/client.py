@@ -88,6 +88,7 @@ from tumbleweed.ipc.errors import (
 from tumbleweed.ipc.limits import IpcLimits
 from tumbleweed.ipc.messages import Ping, Pong, RequestBody, Response, Role
 from tumbleweed.ipc.peercred import PeerCredentialsProvider
+from tumbleweed.ipc.prompt_messages import CancelPrompts, PromptsCancelled
 from tumbleweed.ipc.sockdir import SocketPath
 from tumbleweed.ipc.tool_messages import (
     MAX_FOUND,
@@ -230,6 +231,13 @@ class BrokerClient:
         return await self._ask(
             StartTask(kind="start_task", previous=previous, fresh_context=fresh_context),
             TaskStarted,
+        )
+
+    async def cancel_prompts(self, task: TaskId, run: RunId) -> PromptsCancelled:
+        """The reply of `run` in `task` is over: the broker takes down the prompts it asked and
+        refuses a late answer (#189)."""
+        return await self._ask(
+            CancelPrompts(kind="cancel_prompts", task=task, run=run), PromptsCancelled
         )
 
     async def end_task(self, task: TaskId) -> TaskEnded:

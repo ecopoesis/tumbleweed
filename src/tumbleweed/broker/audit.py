@@ -342,6 +342,7 @@ class ConnectionRefused(_AuditModel):
         "crossing_denied",
         "crossing_rate_limited",
         "crossing_unavailable",
+        "crossing_cancelled",
     ]
     prompt: PromptId | None = None
 

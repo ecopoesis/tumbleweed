@@ -53,7 +53,7 @@ from tumbleweed.agent.responder import (
 )
 from tumbleweed.agent.tasks import TaskError, TaskSession
 from tumbleweed.agent.tools import ToolRegistry
-from tumbleweed.core.ids import SessionId, TaskId
+from tumbleweed.core.ids import RunId, SessionId, TaskId
 from tumbleweed.core.types import ModelName
 
 logger = logging.getLogger(__name__)
@@ -260,9 +260,11 @@ class AgentResponder:
         canvas: CanvasTurn | None,
     ) -> None:
         tasks = self._tasks
+        reply_run: RunId | None = None
+        finished = False
         try:
             if tasks is not None:
-                tasks.begin_reply()
+                reply_run = tasks.begin_reply()
                 if tasks.unverified:
                     # A restored chat: ask the broker whether the task its turns belong to is
                     # still known, which decides what of them the model may see (D26 (3)).
@@ -282,6 +284,7 @@ class AgentResponder:
                 lambda piece: self._post(run, ReplyDelta(text=piece)),
                 typed=canvas is None,
             )
+            finished = True
         except AgentError as exc:
             self._post(run, ReplyFailed(reason=str(exc), task=_tag(tasks)))
         except Exception as exc:  # noqa: BLE001  (the worker is a boundary)
@@ -291,6 +294,11 @@ class AgentResponder:
             self._post(run, ReplyFailed(reason=_INTERNAL_FAILURE, task=_tag(tasks)))
         else:
             self._post(run, ReplyFinished(task=_tag(tasks)))
+        finally:
+            # A reply that did not finish (cancel, timeout, failure) may leave a prompt of its
+            # own waiting at the broker: take it down, so that a late Allow grants nothing (#189).
+            if not finished and tasks is not None and reply_run is not None:
+                tasks.abandon_reply(reply_run)
 
     def _post(self, run: _Run, event: ReplyEvent) -> None:
         try:

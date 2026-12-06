@@ -192,7 +192,7 @@ concurrently, on that one connection.
   progress ends the connection. Which *prompt* an answer is for is a different matter, and not the
   transport's: the broker keeps each prompt under the connection it sent it to (I5, D25).
 - **Directions (#61, D25).** Requests go one way each. `BROKER_SERVES` are what the shell asks the
-  broker (including `answer_prompt`, the user's answer), `SHELL_SERVES` what the broker asks the
+  broker (including `answer_prompt`, the user's answer, and `cancel_prompts`, D35), `SHELL_SERVES` what the broker asks the
   shell (`show_prompt`, `close_prompt`); `ping` and `echo` go both ways. A connection made with a
   `Role` (the broker's server and the shell's client always are) answers a request of the other
   direction with `unsupported_request` before its handler sees it, and `call` refuses to send one
@@ -575,7 +575,11 @@ the broker imports the agent or an LLM (I2).
   `Refused(unknown_prompt)`, and the other connection's attempt leaves the prompt as it was. When
   the broker's timeout ends the wait it sends `close_prompt`, and so it does when a `show_prompt`
   failed after the shell may have taken it; when the shell's connection ends, whatever waits for it
-  is denied at once. **At most 5 prompts per task in 10 minutes** (`prompts_per_window`,
+  is denied at once. **A reply that ends takes its prompts with it (D35, #189):** when a reply is
+  cancelled, times out or fails, the agent sends `cancel_prompts(task, run)`; the broker answers
+  the waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`),
+  sends `close_prompt`, and refuses a late `answer_prompt` as `unknown_prompt`, so no grant is
+  issued for a reply that is gone. Only the connection that owns the task can cancel its prompts. **At most 5 prompts per task in 10 minutes** (`prompts_per_window`,
   `prompt_window`; a picker counts): the rest are denied without asking, with fixed text for the
   model, and audited (`rate_limited`). The allowance is the lineage's: a task started with
   `previous` has what is left of its predecessor's (`fresh_context` or not), whether the predecessor

@@ -72,9 +72,11 @@ from tumbleweed.ipc.connection_messages import (
 )
 from tumbleweed.ipc.prompt_messages import (
     AnswerPrompt,
+    CancelPrompts,
     ClosePrompt,
     PromptAnswered,
     PromptClosed,
+    PromptsCancelled,
     PromptShown,
     ShowPrompt,
 )
@@ -164,6 +166,7 @@ RequestBody = Annotated[
     | ListConnections
     | RemoveConnection
     | AnswerPrompt
+    | CancelPrompts
     | ShowPrompt
     | ClosePrompt,
     Field(discriminator="kind"),
@@ -197,6 +200,7 @@ ResponseBody = Annotated[
     | PromptShown
     | PromptClosed
     | PromptAnswered
+    | PromptsCancelled
     | Refused,
     Field(discriminator="kind"),
 ]
@@ -238,6 +242,7 @@ BROKER_SERVES: Final[tuple[type[Request], ...]] = (
     ListConnections,
     RemoveConnection,
     AnswerPrompt,
+    CancelPrompts,
 )
 """The requests the broker serves: what the shell (and `tumbleweed-tools`) asks it."""
 
