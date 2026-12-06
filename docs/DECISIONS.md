@@ -3024,7 +3024,18 @@ be scoped to the run.* A `connect_tools` request carries no run, so the prompt h
 `RunId`, and `cancel` ends the task's crossing prompts whatever the run. A cancel for reply R1 could
 thus end a crossing prompt of R2 only if R2 asked within the milliseconds the fire-and-forget cancel
 is in flight; the result is a denial (the safe side), and widening `ConnectTools` with a run for it
-was judged not worth a wire change.
+was judged not worth a wire change. (9) *Closed reasons, and a cancel that beat its prompt (#199).*
+`Denied.reason` is `DenialReason` (`broker/prompts.py`), a closed `Literal` matched exhaustively
+where the model's fixed text and the crossing's audit reason are chosen. The serialized values are
+the ones the log has always carried (`GrantDecision.reason` stays free text, since it also holds
+refusal kinds and rate limits); one value is added, `cancelled_unshown`: the prompt of a run that
+had already been cancelled, denied before it was shown (5). The model-side text and the crossing
+audit (`crossing_cancelled`) are those of `request_cancelled`. A prompt that was shown and then
+cancelled keeps `request_cancelled`, so the log tells the two apart without a new audit field.
+Left as they are: the crossing scope (8), for the reason given there; and `prompts_per_window`,
+which still counts a prompt that is cancelled or denied before it is shown: a refund would make
+the limit depend on the cancel, and the limit exists to bound what asks for the user's attention,
+so a cancel-and-ask loop must not reset it. Revisit if users hit the limit after cancels.
 **Tests.** `tests/broker/test_prompt_cancel_direct.py` (`ShellPrompts` by itself: owner, task, run,
 crossing, the remembered run, its bound, detach and expiry), `tests/broker/test_prompt_cancel.py`
 (real daemon and `FakeShell`: close sent, audit reason, late Allow refused and no grant row, another

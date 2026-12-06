@@ -11,8 +11,9 @@ import pytest
 
 from tests.broker.fake_shell import FakeShell, allow, deny
 from tests.broker.rig import running, until
+from tests.broker.test_connection_prompts import setup_crossing, shown_prompt
 from tests.ipc.bounded import run
-from tumbleweed.broker.audit import GrantDecision
+from tumbleweed.broker.audit import ConnectionRefused, GrantDecision
 from tumbleweed.broker.client import BrokerClient, BrokerRefused
 from tumbleweed.core.ids import RunId, TaskId
 from tumbleweed.ipc.broker_messages import GrantOutcome, Refused
@@ -152,7 +153,7 @@ def test_a_cancel_that_arrives_before_the_prompt_is_asked_denies_it_when_it_come
             assert not outcome.granted
             assert shell.shown == []  # the user was never asked
             (entry,) = rig.audit_of(GrantDecision)
-            assert entry.reason == "request_cancelled"
+            assert entry.reason == "cancelled_unshown"  # the log says it was never shown
             # The next reply of the task is asked as usual.
             again = await asking(client, task, RunId.new(), str(rig.home / "Photos"))
             await deny(client, await shell.next_prompt())
@@ -231,9 +232,6 @@ def test_another_connections_task_ending_leaves_this_connections_prompt_alone() 
 
 
 def test_a_cancelled_or_ended_crossing_is_refused_and_audited_as_such() -> None:
-    from tests.broker.test_connection_prompts import setup_crossing, shown_prompt
-    from tumbleweed.broker.audit import ConnectionRefused
-
     async def scenario() -> None:
         async with running(ask_shell=True) as rig:
             shell = FakeShell()
@@ -257,9 +255,6 @@ def test_a_cancelled_or_ended_crossing_is_refused_and_audited_as_such() -> None:
 
 
 def test_a_crossing_whose_task_ends_mid_prompt_is_audited_as_cancelled() -> None:
-    from tests.broker.test_connection_prompts import setup_crossing, shown_prompt
-    from tumbleweed.broker.audit import ConnectionRefused
-
     async def scenario() -> None:
         async with running(ask_shell=True) as rig:
             shell = FakeShell()

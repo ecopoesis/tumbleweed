@@ -183,6 +183,7 @@ from tumbleweed.broker.policy import (
 from tumbleweed.broker.prompts import (
     Allowed,
     CrossingSubject,
+    DenialReason,
     Denied,
     GrantPrompt,
     NoUndoSubject,
@@ -376,16 +377,7 @@ _MAX_ENDED_WITH_INSTANCES: Final = 32
 _DENIAL_MESSAGES: Final = {
     "rate_limited": "too many permission requests for this task; wait a while before asking again",
     "rate_limited_connection": "too many permission requests in all; wait a while before asking",
-    "prompt_timeout": "the user did not answer in time",
-    "no_prompt_ui": "there is nobody to ask here",
-    "prompt_busy": "the user could not be asked just now: too many questions are waiting",
-    "prompt_failed": "the user could not be asked: the prompt did not work",
-    "scope_not_offered": "the answer was not one the prompt offered, so nothing was granted",
-    "user_denied": "the user did not allow it",
-    "request_cancelled": "the request was cancelled before the user answered",
-    "task_ended": "the task ended before the user answered",
 }
-_DENIED: Final = "the request was denied"
 MAX_TOOL_GRANTS: Final = 100
 """Stored tool grants (I9): beyond it the prompt no longer offers `tool` (D30 (8))."""
 MAX_INSTANCES_PER_TASK: Final = 32
@@ -429,9 +421,32 @@ class Sandbox(Protocol):
 
 
 def _denial_message(reason: str) -> str:
-    """What the model is told when a request is denied: fixed text for the reasons that are ours
-    (never the user's words, never a path)."""
-    return _DENIAL_MESSAGES.get(reason, _DENIED)
+    """What the model is told when a request is denied by a rate limit: fixed text (never the
+    user's words, never a path)."""
+    return _DENIAL_MESSAGES.get(reason, "the request was denied")
+
+
+def _prompt_denial_message(reason: DenialReason) -> str:
+    """What the model is told when a prompt was not allowed: fixed text for each reason."""
+    match reason:
+        case "prompt_timeout":
+            return "the user did not answer in time"
+        case "no_prompt_ui":
+            return "there is nobody to ask here"
+        case "prompt_busy":
+            return "the user could not be asked just now: too many questions are waiting"
+        case "prompt_failed":
+            return "the user could not be asked: the prompt did not work"
+        case "scope_not_offered":
+            return "the answer was not one the prompt offered, so nothing was granted"
+        case "user_denied":
+            return "the user did not allow it"
+        case "request_cancelled" | "cancelled_unshown":
+            return "the request was cancelled before the user answered"
+        case "task_ended":
+            return "the task ended before the user answered"
+        case _:
+            assert_never(reason)
 
 
 class _Refuse(Exception):  # noqa: N818  (it is an answer, not a failure)
@@ -1895,19 +1910,23 @@ class BrokerService:
         answer = await self._ask(prompt, owner)
         if isinstance(answer, Allowed) and answer.scope is GrantScope.ONCE:
             return True, answer.prompt
-        reason = answer.reason if isinstance(answer, Denied) else ""
         asked = answer.prompt
-        if reason in ("no_prompt_ui", "prompt_busy", "prompt_failed"):
-            raise self._refuse_connection(
-                live, "crossing_unavailable", "denied", CROSSING_UNAVAILABLE_TEXT, asked
-            )
-        if reason in ("request_cancelled", "task_ended"):
-            raise self._refuse_connection(
-                live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
-            )
-        raise self._refuse_connection(
-            live, "crossing_denied", "denied", CROSSING_DENIED_TEXT, asked
-        )
+        reason = answer.reason if isinstance(answer, Denied) else "user_denied"  # not a clear yes
+        match reason:
+            case "no_prompt_ui" | "prompt_busy" | "prompt_failed":
+                raise self._refuse_connection(
+                    live, "crossing_unavailable", "denied", CROSSING_UNAVAILABLE_TEXT, asked
+                )
+            case "request_cancelled" | "cancelled_unshown" | "task_ended":
+                raise self._refuse_connection(
+                    live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
+                )
+            case "user_denied" | "prompt_timeout" | "scope_not_offered":
+                raise self._refuse_connection(
+                    live, "crossing_denied", "denied", CROSSING_DENIED_TEXT, asked
+                )
+            case _:
+                assert_never(reason)
 
     def _make_connection(
         self,
@@ -2339,7 +2358,7 @@ class BrokerService:
         answer = await self._ask(prompt, owner)
         if isinstance(answer, Denied):
             return self._denied(
-                request, capability, path_text, answer.reason, _denial_message(answer.reason)
+                request, capability, path_text, answer.reason, _prompt_denial_message(answer.reason)
             )
         try:
             return await self._issue_after_prompt(
@@ -2388,11 +2407,11 @@ class BrokerService:
         answer = await self._ask(prompt, owner)
         if isinstance(answer, Denied):
             return self._denied(
-                request, capability, None, answer.reason, _denial_message(answer.reason)
+                request, capability, None, answer.reason, _prompt_denial_message(answer.reason)
             )
         if answer.picked is None:  # a picker prompt is answered with a choice, or denied
             return self._denied(
-                request, capability, None, "prompt_failed", _denial_message("prompt_failed")
+                request, capability, None, "prompt_failed", _prompt_denial_message("prompt_failed")
             )
         picked_text: str | None = None  # what the audit says the user picked, once it is resolved
         try:
