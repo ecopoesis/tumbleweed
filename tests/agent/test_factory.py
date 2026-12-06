@@ -145,6 +145,27 @@ class TestChoice:
         assert message.error is not None
         assert "not valid TOML" in message.error
 
+    def test_a_long_config_path_does_not_hide_why_the_file_is_refused(
+        self, home: Path, agents: AgentFactory
+    ) -> None:
+        # The chat shows 200 characters; the reason must come before the path (mutant: the old
+        # "{path} is not valid TOML" shape, which a ~200-character path truncates).
+        long_home = home / ("d" * 100) / ("e" * 100)
+        long_home.mkdir(parents=True)
+        (long_home / "tumbleweed").mkdir(mode=0o700)
+        path = long_home / "tumbleweed" / "config.toml"
+        path.write_text("[agent\n")
+        path.chmod(0o600)
+        environ = environ_for(home, ANTHROPIC_API_KEY=CANARY)
+        environ["XDG_CONFIG_HOME"] = str(long_home)
+        assert len(str(path)) > 200
+
+        agent, dispatcher = agents(environ)
+
+        message = chat(agent, dispatcher).messages[1]
+        assert message.error is not None
+        assert message.error.startswith("The config is not valid TOML")
+
     def test_the_key_leaves_the_environment_whichever_responder_is_chosen(
         self, home: Path, agents: AgentFactory
     ) -> None:

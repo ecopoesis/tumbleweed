@@ -1,15 +1,23 @@
 """Copying, restoring, removing and measuring trees through descriptors (S21, I11)."""
 
+import errno
 import os
-import resource
 import shutil
 import stat
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from tests.broker.fsutil import make_fifo, make_socket, remove_chain
+from tests.broker.fsutil import (
+    can_search_denied_directories,
+    fail_listing,
+    make_fifo,
+    make_socket,
+    remove_chain,
+)
 from tests.broker.rig import scratch_home
 from tumbleweed.broker.errors import SnapshotError, SnapshotFault
 from tumbleweed.broker.treeops import (
@@ -793,19 +801,76 @@ def test_a_file_that_grows_while_it_is_copied_is_stopped_at_the_cap_chunk_by_chu
     assert len([n for n in reads if n]) <= 4  # stopped near the cap, not at the end of the file
 
 
+# Runs in a child that starts with few descriptors open, so the ones the pytest process holds
+# cannot trip the lowered limit. Mutant killed: a remove_chain that keeps one descriptor per level.
+_REMOVE_UNDER_A_LOW_LIMIT = """
+import resource, sys
+from pathlib import Path
+from tests.broker.fsutil import remove_chain
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))  # fewer than there are levels
+remove_chain(Path(sys.argv[1]), "deep")
+"""
+
+
 @pytest.mark.linux  # macOS resolves a chain that deep in quadratic time
 def test_remove_chain_needs_a_constant_number_of_descriptors(tmp_path: Path) -> None:
     parent = tmp_path / "p"
     parent.mkdir()
     chain(parent, "deep", 1500)
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))  # fewer than there are levels
+
+    root = Path(__file__).resolve().parents[2]
+    try:
+        done = subprocess.run(  # noqa: S603  (our own interpreter and script)
+            [sys.executable, "-c", _REMOVE_UNDER_A_LOW_LIMIT, str(parent)],
+            cwd=root,
+            env={"PYTHONPATH": str(root)},  # not the '' that -c adds, which PYTHONSAFEPATH drops
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        left = list(parent.iterdir())  # before the cleanup below, which would hide a short job
+    finally:
+        remove_chain(parent, "deep")  # only if the child failed: a chain left would break the
+        # next run's cleanup of this directory with RecursionError (#151)
+
+    assert done.returncode == 0, done.stderr
+    assert left == []
+
+
+@pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+def test_remove_chain_that_cannot_climb_a_level_does_not_raise(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Mutant killed: os.open("..") outside a try (the OSError escapes and masks a test failure).
+    parent = tmp_path / "p"
+    parent.mkdir()
+    chain(parent, "deep", 2)
+    deepest = parent / "deep" / "x" / "x"
+    deepest.chmod(0o400)  # listable, but not searchable: ".." cannot be opened from inside
     try:
         remove_chain(parent, "deep")
     finally:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        deepest.chmod(0o700)
 
-    assert list(parent.iterdir()) == []
+    assert deepest.exists()
+    assert "could not step above" in caplog.text
+
+
+def test_remove_chain_that_cannot_list_a_level_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Mutant killed: os.scandir outside a try (the OSError escapes and masks a test failure).
+    parent = tmp_path / "p"
+    parent.mkdir()
+    chain(parent, "deep", 2)
+    fail_listing(monkeypatch, parent / "deep" / "x", errno.EIO)
+
+    remove_chain(parent, "deep")
+
+    assert (parent / "deep" / "x").exists()
+    assert "could not list" in caplog.text
 
 
 @pytest.mark.linux  # macOS resolves a chain that deep in quadratic time

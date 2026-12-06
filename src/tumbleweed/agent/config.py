@@ -279,17 +279,17 @@ def parse_config(text: str, environ: Mapping[str, str], *, source: str) -> Tumbl
         data = tomllib.loads(text)
         agent = data.setdefault("agent", {})
         if not isinstance(agent, dict):
-            raise ConfigError(f"In {source}: [agent] must be a table.")
+            raise ConfigError(f"[agent] must be a table (in {source}).")
         for key, value in _env_overrides(environ).items():
             agent[key] = value
         data.pop("voice", None)  # read apart: `parse_voice_config`
         return TumbleweedConfig.model_validate_json(json.dumps(data))
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{source} is not valid TOML: {str(exc)[:200]}") from None
+        raise ConfigError(f"The config is not valid TOML: {str(exc)[:200]} (in {source})") from None
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ValidationError):
-            raise ConfigError(f"Invalid configuration in {source}: {_problems(exc)}") from None
-        raise ConfigError(f"{source} holds a value that cannot be used.") from None
+            raise ConfigError(f"Invalid configuration: {_problems(exc)} (in {source})") from None
+        raise ConfigError(f"The config holds a value that cannot be used (in {source}).") from None
 
 
 def _config_text(environ: Mapping[str, str]) -> tuple[str, str]:
@@ -352,16 +352,18 @@ def parse_voice_config(text: str, environ: Mapping[str, str], *, source: str) ->
     try:
         voice = tomllib.loads(text).get("voice", {})
         if not isinstance(voice, dict):
-            raise ConfigError(f"In {source}: [voice] must be a table.")
+            raise ConfigError(f"[voice] must be a table (in {source}).")
         if stt_url := environ.get("TUMBLEWEED_STT_URL"):
             voice["stt_url"] = stt_url
         if "tts_problem" in voice:
-            raise ConfigError(f"Invalid [voice] configuration in {source}: tts_problem is unknown.")
+            raise ConfigError(
+                f"Invalid [voice] configuration: tts_problem is unknown (in {source})."
+            )
         # [voice.tts] is judged apart: a mistake in it turns speech off and not the microphone.
         voice["tts"], voice["tts_problem"] = _tts_table(voice.pop("tts", {}), source)
         if "hands_free_problem" in voice:
             raise ConfigError(
-                f"Invalid [voice] configuration in {source}: hands_free_problem is unknown."
+                f"Invalid [voice] configuration: hands_free_problem is unknown (in {source})."
             )
         # [voice.vad] and [voice.wake] are judged apart too: a mistake in either turns hands-free
         # off (and the trimming of push-to-talk), not the microphone.
@@ -370,13 +372,13 @@ def parse_voice_config(text: str, environ: Mapping[str, str], *, source: str) ->
         )
         return VoiceConfig.model_validate_json(json.dumps(voice))
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{source} is not valid TOML: {str(exc)[:200]}") from None
+        raise ConfigError(f"The config is not valid TOML: {str(exc)[:200]} (in {source})") from None
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ValidationError):
             raise ConfigError(
-                f"Invalid [voice] configuration in {source}: {_problems(exc)}"
+                f"Invalid [voice] configuration: {_problems(exc)} (in {source})"
             ) from None
-        raise ConfigError(f"{source} holds a value that cannot be used.") from None
+        raise ConfigError(f"The config holds a value that cannot be used (in {source}).") from None
 
 
 def load_voice_config(environ: Mapping[str, str]) -> VoiceConfig:
@@ -389,7 +391,7 @@ def _key_from_text(raw: str, *, source: str) -> ApiKey:
     try:
         return ApiKey(raw.strip())
     except InvalidValueError as exc:
-        raise ConfigError(f"The API key in {source} is not usable: {exc}") from None
+        raise ConfigError(f"The API key is not usable: {exc} (in {source})") from None
 
 
 def take_api_key(environ: MutableMapping[str, str], config: AgentConfig) -> ApiKey:
