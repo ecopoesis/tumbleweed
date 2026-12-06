@@ -642,17 +642,27 @@ default (closed).
 
 **Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
 entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to (for the
-links it looks at: those in your home, in each hidden directory and in `~/.local/{share,state,bin}`;
-deeper ones are #180), nor to a folder that contains such a target: if `~/.local/bin/tool` is a
+links it looks at: those in your home and up to three levels below each hidden directory, such as
+`~/.config/nvim/lua`, or `~/.local/share/applications`; `~/.cache` and `~/.local/share/Trash`
+are never read, the other
+folders of `~/.local` are listed one level only, and deeper links are not followed, which includes
+the files of `stow --no-folding`, vim packs such as `~/.vim/pack/<x>/start/<plugin>`, and links
+inside a linked folder), nor to a folder that contains
+such a target: if `~/.local/bin/tool` is a
 link to `~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because
 a grant of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even
 shown, and the message only says the place is protected and carries the rule's label (never a
 path). To see which rule it was, read the
 broker's journal (`journalctl --user -u tumbleweed-broker`): it has a line for each such refusal
 naming the rule; the audit log (`~/.local/share/tumbleweed/broker/audit.jsonl`) records the
-refusal as `static_deny`. A hidden directory of your own that cannot be listed (a `chmod 000` one,
-or a FUSE mount that has died, whoever mounted it) blocks grants anywhere in your home until you fix it
-(`chmod u+rwx`, `fusermount -u`); the journal names it. Root's own (`~/.docker` after `sudo docker
+refusal as `static_deny`. A hidden directory of yours that cannot be listed (a `chmod 000` one, a FUSE mount of your own
+that has died, or any dead mount) blocks grants anywhere in your home until you fix it (`chmod
+u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 4096 links in the places
+it looks at. The journal names the cause; move a ccache or maildir tree out of your hidden
+folders (or deeper than three levels below one), or reduce the links, and the block ends. Looking costs a few milliseconds per decision (7 ms on a
+home of 2,800 names). A link to `/` or to a folder that holds your home (Wine's
+`~/.wine/dosdevices/z:`) is left out, so that it does not block everything; the journal names it.
+Root's own (`~/.docker` after `sudo docker
 login`) is left out of the scan.
 
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own

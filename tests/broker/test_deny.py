@@ -5,10 +5,11 @@ import logging
 import os
 import posixpath
 import pwd as accounts
+import shutil
 import sys
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -18,6 +19,7 @@ from tests.broker.expected_deny import EXPECTED_HOME_DENY, EXPECTED_SYSTEM_DENY
 from tests.broker.fsutil import (
     can_search_denied_directories,
     fail_listing,
+    fail_opening,
     owned_by_someone_else,
 )
 from tests.broker.support import World, resolve
@@ -36,7 +38,13 @@ from tumbleweed.broker import (
     StoredPath,
     deny_entries,
 )
-from tumbleweed.broker.deny import SHARED_DIRECTORY, DenyEntry, DenyForm, SkipLog
+from tumbleweed.broker.deny import (
+    SHARED_DIRECTORY,
+    UNCHECKED_HOME,
+    DenyEntry,
+    DenyForm,
+    SkipLog,
+)
 from tumbleweed.core.types import CanonicalPath
 
 EQUAL, INSIDE, ANCESTOR = DenyRelation.EQUAL, DenyRelation.INSIDE, DenyRelation.ANCESTOR
@@ -494,14 +502,30 @@ class TestIdentity:
         def forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("a check must not touch the file system")
 
-        # The one access is the listing of each home, for its hidden links (D33 (11)): with no
-        # link in it, nothing is resolved.
-        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir"):
-            monkeypatch.setattr(os, name, forbidden)
+        real_open = os.open
 
-        assert world.rules.check(inside) is not None
-        assert world.rules.check(clean) is None
-        assert world.rules.check_text(stored) is not None
+        def directories_only(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            if not flags & os.O_DIRECTORY:
+                forbidden()
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+        # The one access is the walk of each home, for its hidden links (D33 (11)): directories
+        # opened and listed, and with no link in it nothing is resolved. Undone before the
+        # teardown, which needs the file system (a mutant that touches it fails the test only).
+        with monkeypatch.context() as patched:
+            for name in ("stat", "lstat", "fstat", "statvfs", "fstatvfs", "listdir"):
+                patched.setattr(os, name, forbidden)
+            patched.setattr(os, "open", directories_only)
+
+            result = (
+                world.rules.check(inside),
+                world.rules.check(clean),
+                world.rules.check_text(stored),
+            )
+
+        assert result[0] is not None
+        assert result[1] is None
+        assert result[2] is not None
 
 
 class TestMatchingByIdentityAlone:
@@ -1204,8 +1228,20 @@ class TestAHomeThatCannotBeChecked:
 
         assert relation_of(world, target / "nvim") == ("hidden entries of the home", INSIDE)
 
-    def test_more_links_than_are_resolved_refuse_the_whole_home(self, world: World) -> None:
-        for number in range(1100):
+    def test_a_home_with_as_many_links_as_the_cap_is_checked(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 40)
+        for number in range(40):
+            (world.home / f".link{number}").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Photos") is None
+
+    def test_more_links_than_are_resolved_refuse_the_whole_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 40)
+        for number in range(41):
             (world.home / f".link{number}").symlink_to(world.home / "Documents")
 
         found = relation_of(world, world.home / "Photos")
@@ -1217,10 +1253,7 @@ class TestAHomeThatCannotBeChecked:
     def test_a_home_that_cannot_be_listed_refuses_every_request_inside_it(
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def refuse(path: object) -> None:
-            raise PermissionError(errno.EACCES, "denied")
-
-        monkeypatch.setattr(os, "scandir", refuse)
+        fail_listing(monkeypatch, world.home, errno.EACCES)
 
         found = relation_of(world, world.home / "Documents")
         assert found is not None
@@ -1280,15 +1313,6 @@ class TestNestedAndDanglingLinks:
 
         assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
 
-    def test_a_link_three_deep_is_not_followed_yet(self, world: World) -> None:
-        """Documented limit (D33 (11)): this asserts today's behaviour, so a change is noticed."""
-        target = world.home / "dotfiles" / "deep"
-        target.mkdir(parents=True)
-        (world.home / ".config" / "a").mkdir(exist_ok=True)
-        (world.home / ".config" / "a" / "b").symlink_to(target)
-
-        assert relation_of(world, target / "f") is None
-
     def test_the_cache_is_not_listed(self, world: World) -> None:
         target = world.home / "dotfiles" / "c"
         target.mkdir(parents=True)
@@ -1320,6 +1344,1245 @@ class TestNestedAndDanglingLinks:
             path=str(world.home / "dotfiles" / "later" / "f"), identity=FsIdentity(fsid=1, ino=2)
         )
         assert world.rules.check_text(stored) is not None
+
+
+class TestLinksDeeperInHiddenDirectories:
+    """Stow folds a package at the highest directory it can, so a link may be `~/.config/a/b`
+    (#180): the walk goes `_MAX_DEPTH` (3) levels below each hidden directory."""
+
+    HIDDEN = "hidden entries of the home"
+
+    def target(self, world: World, name: str = "t") -> Path:
+        target = world.home / "dotfiles" / name
+        target.mkdir(parents=True)
+        return target
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            ".config/a/b",
+            ".config/a/b/c",
+            ".config/nvim/lua/plugins",
+            ".mozilla-like/a/b/c",  # a hidden directory the list of names knows nothing of
+            ".local/share/a/b/c",  # as deep below `share` as `~/.config/a/b/c` below `.config`
+            ".local/state/a/b/c",
+            ".local/bin/a/b/c",
+        ],
+    )
+    def test_a_link_up_to_the_limit_is_followed(self, world: World, where: str) -> None:
+        target = self.target(world)
+        link = world.home / where
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+
+        assert relation_of(world, target) == (self.HIDDEN, EQUAL)
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, target.parent) == (self.HIDDEN, ANCESTOR)  # a grant is a tree
+        assert relation_of(world, link) is not None  # by its hidden name
+        assert relation_of(world, world.home / "dotfiles" / "unrelated") is None
+        stored = StoredPath(path=str(target / "f"), identity=FsIdentity(fsid=1, ino=2))
+        assert world.rules.check_text(stored) is not None
+
+    @pytest.mark.parametrize("where", [".config/a/b/c/d", ".local/share/a/b/c/d", ".x/a/b/c/d"])
+    def test_a_link_past_the_limit_is_not_followed_yet(self, world: World, where: str) -> None:
+        """Documented limit (D33 (11), #192): asserted, so a change of the depth is noticed."""
+        target = self.target(world)
+        link = world.home / where
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+
+        assert relation_of(world, target / "f") is None
+
+    def test_the_rest_of_dot_local_is_not_walked(self, world: World) -> None:
+        """Only `share`, `state` and `bin` of `~/.local` go deep; the other directories are
+        listed one level, as the home's hidden directories were before."""
+        target = self.target(world)
+        (world.home / ".local" / "lib" / "x").mkdir(parents=True)
+        (world.home / ".local" / "lib" / "x" / "y").symlink_to(target)
+        direct = self.target(world, "direct")
+        (world.home / ".local" / "direct").symlink_to(direct)
+
+        assert relation_of(world, target / "f") is None
+        assert relation_of(world, direct / "f") == (self.HIDDEN, INSIDE)
+
+    def test_the_cache_is_not_walked_at_any_depth(self, world: World) -> None:
+        target = self.target(world)
+        (world.home / ".cache" / "a" / "b").mkdir(parents=True)
+        (world.home / ".cache" / "a" / "b" / "c").symlink_to(target)
+
+        assert relation_of(world, target / "f") is None
+
+    def test_a_relocated_xdg_home_is_walked_as_deep(self, world: World) -> None:
+        moved = world.base / "elsewhere" / "cfg"
+        (moved / "a" / "b").mkdir(parents=True)
+        (moved / "a" / "b" / "c").mkdir()
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=str(moved),
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        rules = DenyRules.build(context)
+        near, far = self.target(world, "near"), self.target(world, "far")
+        (moved / "a" / "b" / "link").symlink_to(near)
+        (moved / "a" / "b" / "c" / "link").symlink_to(far)
+
+        assert rules.check(resolve(near / "f")) is not None
+        assert rules.check(resolve(far / "f")) is None
+
+    def test_a_dangling_deep_link_refuses_the_text_of_its_target(self, world: World) -> None:
+        (world.home / ".config" / "a" / "b").mkdir(parents=True)
+        (world.home / ".config" / "a" / "b" / "later").symlink_to(world.home / "dotfiles" / "later")
+
+        assert relation_of(world, world.home / "dotfiles" / "later" / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_link_to_a_directory_is_recorded_and_not_walked(self, world: World) -> None:
+        """Documented: the linked directory is protected as a whole, but the links inside what
+        a link leads to are not looked at (only real directories are walked)."""
+        linked = self.target(world, "linked")
+        inner = self.target(world, "inner")
+        (linked / "b").symlink_to(inner)
+        (world.home / ".config" / "a").symlink_to(linked)
+
+        assert relation_of(world, linked / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, inner / "f") is None
+
+    def test_names_below_the_first_level_count_against_the_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 50)
+        deep = world.home / ".config" / "a" / "b"
+        deep.mkdir(parents=True)
+        for number in range(60):
+            (deep / f"f{number}").touch()
+
+        assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
+
+    def test_names_just_under_the_cap_are_checked(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        deep = world.home / ".config" / "a" / "b"
+        deep.mkdir(parents=True)
+        for number in range(20):
+            (deep / f"f{number}").touch()
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 500)  # the home has ~100 names
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_links_below_the_first_level_count_against_the_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 5)
+        deep = world.home / ".config" / "a" / "b"
+        deep.mkdir(parents=True)
+        for number in range(6):
+            (deep / f"l{number}").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Photos") == (UNCHECKED_HOME, INSIDE)
+
+    def test_a_directory_below_the_first_level_that_cannot_be_listed_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        deep = world.home / ".config" / "a" / "b"
+        deep.mkdir(parents=True)
+        fail_listing(monkeypatch, deep, errno.ENOSPC)
+
+        assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
+
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    @pytest.mark.parametrize("o_path", [True, False], ids=["with-O_PATH", "without-O_PATH"])
+    def test_a_foreign_unreadable_directory_below_the_first_level_is_skipped(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, o_path: bool
+    ) -> None:
+        if not o_path:
+            monkeypatch.setattr("tumbleweed.broker.deny._O_PATH", None)
+        locked = world.home / ".config" / "a" / "b"
+        locked.mkdir(parents=True)
+        locked.chmod(0o000)
+        owned_by_someone_else(monkeypatch, locked)
+        try:
+            assert relation_of(world, world.home / "Documents") is None
+        finally:
+            locked.chmod(0o700)
+
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_the_users_own_unreadable_directory_below_the_first_level_refuses_the_home(
+        self, world: World
+    ) -> None:
+        locked = world.home / ".config" / "a" / "b"
+        locked.mkdir(parents=True)
+        locked.chmod(0o000)
+        try:
+            assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
+        finally:
+            locked.chmod(0o700)
+
+
+def swap_when_opened(monkeypatch: pytest.MonkeyPatch, name: str, swap: Callable[[], None]) -> None:
+    """Run `swap` just before the scan first opens the directory called `name` of a parent: the
+    moment between the listing that saw a real directory and the scan of it (#187)."""
+    real = os.open
+    done: list[bool] = []
+
+    def hooked(path: str, flags: int, *args: int, dir_fd: int | None = None) -> int:
+        if dir_fd is not None and path == name and not done:
+            done.append(True)
+            swap()
+        return real(path, flags, *args, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", hooked)
+
+
+class TestADirectorySwappedForALinkIsNotScannedThrough:
+    """A real directory when listed, a link when it is scanned (#187): it is recorded as a link,
+    and what it leads to is not read (the scan opens each directory once, `O_NOFOLLOW`)."""
+
+    HIDDEN = "hidden entries of the home"
+
+    def decoy(self, world: World) -> tuple[Path, Path]:
+        """A directory D holding a link `evil -> U`; returns D and U."""
+        decoy = world.home / "decoy"
+        decoy.mkdir()
+        unreached = world.home / "unreached"
+        unreached.mkdir()
+        (decoy / "evil").symlink_to(unreached)
+        return decoy, unreached
+
+    def swap_for_link(self, directory: Path, to: Path) -> Callable[[], None]:
+        def swap() -> None:
+            directory.rmdir()
+            directory.symlink_to(to)
+
+        return swap
+
+    @pytest.mark.parametrize("depth", [1, 2])  # deeper names are listed, never opened
+    def test_the_link_is_recorded_and_not_followed(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, depth: int
+    ) -> None:
+        decoy, unreached = self.decoy(world)
+        parent = world.home / ".swaps"
+        for level in range(1, depth):
+            parent = parent / f"d{level}"
+        parent.mkdir(parents=True)
+        swapped = parent / "swapped"
+        swapped.mkdir()
+        swap_when_opened(monkeypatch, "swapped", self.swap_for_link(swapped, decoy))
+
+        assert relation_of(world, decoy / "f") == (self.HIDDEN, INSIDE)  # the link is a form
+        assert relation_of(world, unreached / "f") is None  # and was not read through
+
+    def test_a_swap_in_the_hidden_directory_of_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoy, unreached = self.decoy(world)
+        swapped = world.home / ".swapped-top"
+        swapped.mkdir()
+        swap_when_opened(monkeypatch, ".swapped-top", self.swap_for_link(swapped, decoy))
+
+        assert relation_of(world, decoy / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, unreached / "f") is None
+
+    def test_a_swap_for_a_file_or_for_nothing_is_not_an_error(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (world.home / ".config" / "gone").mkdir()
+        (world.home / ".config" / "file").mkdir()
+
+        def to_file() -> None:
+            (world.home / ".config" / "file").rmdir()
+            (world.home / ".config" / "file").write_text("x")
+
+        swap_when_opened(monkeypatch, "gone", (world.home / ".config" / "gone").rmdir)
+        swap_when_opened(monkeypatch, "file", to_file)
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_the_swapped_link_is_recorded_even_when_dangling(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        swapped = world.home / ".config" / "swapped"
+        swapped.mkdir()
+        later = world.home / "dotfiles" / "later"
+        swap_when_opened(monkeypatch, "swapped", self.swap_for_link(swapped, later))
+
+        assert relation_of(world, later / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_home_that_is_itself_a_link_is_still_scanned(self, tmp_path: Path) -> None:
+        """The home is the one place a link is followed (it is the user's configured path)."""
+        from tests.broker.support import make_world
+
+        real_base = tmp_path.resolve() / "real"
+        real_base.mkdir()
+        built = make_world(real_base)
+        alias = real_base / "alias"
+        alias.symlink_to(built.home)
+        target = built.home / "dotfiles"
+        target.mkdir()
+        (built.home / ".config" / "a").symlink_to(target)
+        context = DenyContext(
+            homes=(str(alias),),
+            config_home=str(alias / ".config"),
+            data_home=str(alias / ".local" / "share"),
+            state_home=str(alias / ".local" / "state"),
+            cache_home=str(alias / ".cache"),
+            runtime_dir=built.context.runtime_dir,
+        )
+
+        assert DenyRules.build(context).check(resolve(target / "f")) is not None
+
+    def test_a_root_owned_link_in_a_skipped_dot_local_is_not_followed_out(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """root's `~/.local` (`--x`) cannot be listed; the user's `bin` in it is reached by name.
+        A link in its place is root's, not the user's to follow out: it is not recorded."""
+        local = world.home / ".local"
+        theirs = world.home / "rootsbin"
+        theirs.mkdir()
+        shutil.rmtree(local / "share" / "tumbleweed")  # leave `share` a real directory
+        (local / "bin").symlink_to(theirs)
+        local.chmod(0o111)
+        owned_by_someone_else(monkeypatch, local)
+        try:
+            found = relation_of(world, theirs / "f")
+        finally:
+            local.chmod(0o700)
+
+        assert found is None
+
+    def test_a_link_in_a_listed_dot_local_bin_is_followed(self, world: World) -> None:
+        """The control of the test above: the same link in a `~/.local` the user can list."""
+        local = world.home / ".local"
+        theirs = world.home / "mybin"
+        theirs.mkdir()
+        (local / "bin").symlink_to(theirs)
+
+        assert relation_of(world, theirs / "f") == (self.HIDDEN, INSIDE)
+
+    @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH is Linux")
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_the_second_open_of_an_unreadable_directory_does_not_follow_a_link_either(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The directory cannot be read, and is swapped for a link between the open that failed
+        and the `O_PATH` one: the link is recorded and what it leads to is not read."""
+        decoy = world.home / "decoy"
+        unreached = world.home / "unreached"
+        decoy.mkdir()
+        unreached.mkdir()
+        (decoy / "evil").symlink_to(unreached)
+        swapped = world.home / ".config" / "locked"
+        swapped.mkdir()
+        swapped.chmod(0o000)
+        real = os.open
+        done: list[bool] = []
+
+        def hooked(path: str, flags: int, *args: int, dir_fd: int | None = None) -> int:
+            try:
+                return real(path, flags, *args, dir_fd=dir_fd)
+            except PermissionError:
+                if dir_fd is not None and path == "locked" and not done:
+                    done.append(True)
+                    swapped.rmdir()
+                    swapped.symlink_to(decoy)
+                raise
+
+        monkeypatch.setattr(os, "open", hooked)
+
+        assert relation_of(world, decoy / "f") == ("hidden entries of the home", INSIDE)
+        assert relation_of(world, unreached / "f") is None
+        assert done
+
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_without_o_path_a_foreign_directory_that_cannot_be_read_is_still_skipped(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On macOS the directory is examined by `lstat` of its name, as it was before #187."""
+        locked = world.home / ".docker"
+        locked.mkdir()
+        locked.chmod(0o000)
+        real = os.lstat
+
+        def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
+            found = real(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
+            if str(path).endswith(".docker"):
+                fields = list(found)
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return found
+
+        monkeypatch.setattr("tumbleweed.broker.deny._O_PATH", None)
+        monkeypatch.setattr(os, "lstat", lstat)
+        try:
+            assert relation_of(world, world.home / "Documents") is None
+        finally:
+            locked.chmod(0o700)
+
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_without_o_path_the_users_own_directory_that_cannot_be_read_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        locked = world.home / ".mine"
+        locked.mkdir()
+        locked.chmod(0o000)
+        monkeypatch.setattr("tumbleweed.broker.deny._O_PATH", None)
+        try:
+            assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
+        finally:
+            locked.chmod(0o700)
+
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    @pytest.mark.parametrize("o_path", [True, False], ids=["with-O_PATH", "without-O_PATH"])
+    def test_the_owner_and_the_access_are_those_of_the_open_directory(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, o_path: bool
+    ) -> None:
+        """No path is looked at again for the skip. With `O_PATH` the owner is `fstat` and the
+        access `faccessat` of the descriptor. Without it (macOS) every look is by the name in the
+        parent's descriptor (`dir_fd=`), never by a path: either way a path-based `stat` or
+        `access` would see what a swap put there."""
+        if o_path and not hasattr(os, "O_PATH"):
+            pytest.skip("O_PATH is Linux")
+        if not o_path:
+            monkeypatch.setattr("tumbleweed.broker.deny._O_PATH", None)
+        locked = world.home / ".docker"
+        locked.mkdir()
+        locked.chmod(0o000)
+        owned_by_someone_else(monkeypatch, locked)
+        seen: list[tuple[str, str, bool]] = []
+        real_access, real_lstat = os.access, os.lstat
+
+        def access(path: str, mode: int, **kwargs: object) -> bool:
+            seen.append(("access", str(path), isinstance(kwargs.get("dir_fd"), int)))
+            return real_access(path, mode, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+        def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
+            seen.append(("lstat", str(path), isinstance(kwargs.get("dir_fd"), int)))
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            raise AssertionError("a path was looked at again")
+
+        clean = resolve(world.home / "Documents")
+        try:
+            with monkeypatch.context() as patched:  # undone before the teardown needs `stat`
+                patched.setattr(os, "access", access)
+                patched.setattr(os, "stat", forbidden)
+                patched.setattr(os, "lstat", lstat if not o_path else forbidden)
+                match = world.rules.check(clean)
+        finally:
+            locked.chmod(0o700)
+
+        assert match is None
+        assert seen
+        if o_path:
+            assert all(entry == ("access", ".", True) for entry in seen)
+        else:
+            lookups = {entry for entry in seen if entry[1] == ".docker"}
+            assert {kind for kind, _, _ in lookups} == {"access", "lstat"}  # by name, and only
+            assert all(entry[2] and "/" not in entry[1] for entry in seen), seen
+
+
+class TestTheLinkCache:
+    """Resolving a link costs 0.4 ms, so the form of each is kept across decisions, and served
+    only while the link and its target look as they did."""
+
+    HIDDEN = "hidden entries of the home"
+
+    @pytest.fixture
+    def resolved(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The links that were resolved (not served from the cache), in order."""
+        from tumbleweed.broker.deny import _link_form as real
+
+        seen: list[str] = []
+
+        def counting(path: str) -> DenyForm | None:
+            seen.append(path)
+            return real(path)
+
+        monkeypatch.setattr("tumbleweed.broker.deny._link_form", counting)
+        return seen
+
+    def rules(self, world: World, log: SkipLog) -> DenyRules:
+        return DenyRules.build(world.context, log=log)
+
+    def link(self, world: World, name: str = "a") -> tuple[Path, Path]:
+        target = world.home / "dotfiles" / name
+        target.mkdir(parents=True)
+        link = world.home / ".config" / name
+        link.symlink_to(target)
+        return link, target
+
+    def test_an_unchanged_link_is_resolved_once_across_decisions(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        link, target = self.link(world)
+        log = SkipLog()
+
+        for _ in range(3):
+            found = self.rules(world, log).check(resolve(target / "f"))
+            assert found is not None
+            assert found.entry == self.HIDDEN
+
+        assert resolved == [str(link)]
+
+    def test_rules_with_no_shared_log_do_not_share_the_cache(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        self.link(world)
+
+        for _ in range(2):
+            DenyRules.build(world.context).check(resolve(world.home / "Documents"))
+
+        assert len(resolved) == 2
+
+    def test_a_retargeted_link_is_never_served_stale(self, world: World) -> None:
+        link, old = self.link(world)
+        new = world.home / "dotfiles" / "new"
+        new.mkdir()
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(old / "f")) is not None
+
+        link.unlink()
+        link.symlink_to(new)
+
+        assert self.rules(world, log).check(resolve(old / "f")) is None
+        assert self.rules(world, log).check(resolve(new / "f")) is not None
+
+    def test_a_link_replaced_by_a_directory_or_removed_is_dropped(self, world: World) -> None:
+        link, target = self.link(world)
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(target / "f")) is not None
+
+        link.unlink()
+        assert self.rules(world, log).check(resolve(target / "f")) is None
+        link.mkdir()
+        assert self.rules(world, log).check(resolve(target / "f")) is None
+
+    def test_a_target_replaced_by_another_directory_is_resolved_again(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        _, target = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+        before = list(resolved)
+
+        target.rename(target.with_name("moved"))
+        target.mkdir()  # the link now leads to a different directory of the same name
+        forms = self.rules(world, log)._link_forms()[0]  # noqa: SLF001  (the forms are the subject)
+
+        assert len(resolved) == len(before) + 1
+        assert [form.target for form in forms] == [resolve(target).identity]
+
+    def test_a_link_changed_is_resolved_again(self, world: World, resolved: list[str]) -> None:
+        """The link's own change time is in the signature: a retarget that reuses the inode
+        number is still a change (here a rename and back, which changes only that time)."""
+        link, _ = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        link.rename(link.with_name("away"))
+        link.with_name("away").rename(link)
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert resolved == [str(link), str(link)]
+
+    def test_a_target_changed_is_resolved_again(self, world: World, resolved: list[str]) -> None:
+        """The target's change time is in the signature: a directory renamed or replaced with
+        the same inode number looks different."""
+        link, target = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        target.chmod(0o750)
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert resolved == [str(link), str(link)]
+
+    PROBES = ("repos", "repos/dotfiles", "repos/dotfiles/nvim", "dotfiles", "dotfiles/nvim")
+
+    def outcomes(self, rules: DenyRules, world: World) -> list[tuple[str, DenyRelation] | None]:
+        found = [rules.check(resolve(world.home / each)) for each in self.PROBES]
+        return [None if one is None else (one.entry, one.relation) for one in found]
+
+    def test_a_repository_moved_with_a_compatibility_link_left_behind(self, world: World) -> None:
+        """`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`: the link and its
+        target keep their inodes and times, and the route of the target changes."""
+        (world.home / "dotfiles" / "nvim").mkdir(parents=True)
+        (world.home / "repos").mkdir()
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(world.home / "dotfiles")) is not None
+
+        (world.home / "dotfiles").rename(world.home / "repos" / "dotfiles")
+        (world.home / "dotfiles").symlink_to("repos/dotfiles")
+
+        cached = self.outcomes(self.rules(world, log), world)
+        assert cached == self.outcomes(DenyRules.build(world.context), world)  # a fresh cache
+        assert cached[0] == (self.HIDDEN, ANCESTOR)  # ~/repos holds the target now
+        stored = StoredPath(path=str(world.home / "repos"), identity=FsIdentity(fsid=1, ino=2))
+        assert self.rules(world, log).check_text(stored) is not None
+
+    def test_a_link_to_a_link_to_a_repository_that_is_moved(self, world: World) -> None:
+        """`~/.config/nvim -> ~/cur/nvim`, `~/cur -> ~/dotfiles`; then `mv ~/dotfiles ~/dots` and
+        `ln -sfn ~/dots ~/cur`: the shared cache gives what a fresh one does."""
+        (world.home / "dotfiles" / "nvim").mkdir(parents=True)
+        (world.home / "cur").symlink_to(world.home / "dotfiles")
+        (world.home / ".config" / "nvim").symlink_to(world.home / "cur" / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(world.home / "dotfiles")) is not None
+
+        (world.home / "dotfiles").rename(world.home / "dots")
+        (world.home / "cur").unlink()
+        (world.home / "cur").symlink_to(world.home / "dots")
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in ("dots", "dots/nvim", "dotfiles", "cur"):
+            path = world.home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+        stored = StoredPath(path=str(world.home / "dots"), identity=FsIdentity(fsid=1, ino=2))
+        assert shared.check_text(stored) is not None
+        assert shared.check(resolve(world.home / "dots")) is not None
+
+    def test_the_last_component_of_the_target_is_itself_a_link_that_is_moved(
+        self, world: World
+    ) -> None:
+        """`~/.config/nvim -> ~/dotfiles/nvim`, `~/dotfiles/nvim -> ~/x/nvim`; then
+        `mv ~/x ~/repos/x; ln -s repos/x ~/x`."""
+        (world.home / "x" / "nvim").mkdir(parents=True)
+        (world.home / "dotfiles").mkdir()
+        (world.home / "repos").mkdir()
+        (world.home / "dotfiles" / "nvim").symlink_to(world.home / "x" / "nvim")
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(world.home / "x")) is not None
+
+        (world.home / "x").rename(world.home / "repos" / "x")
+        (world.home / "x").symlink_to("repos/x")
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in ("repos", "repos/x", "repos/x/nvim", "x", "x/nvim", "dotfiles"):
+            path = world.home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+        assert shared.check(resolve(world.home / "repos")) is not None
+
+    def test_a_chain_of_store_links_to_a_repository_that_is_moved(self, world: World) -> None:
+        """home-manager's `mkOutOfStoreSymlink`: `~/.config/nvim -> store/a -> store/b ->
+        ~/dotfiles/nvim`; then `~/dotfiles` is moved and a compatibility link left."""
+        home = world.home
+        (home / "dotfiles" / "nvim").mkdir(parents=True)
+        (home / "store").mkdir()
+        (home / "repos").mkdir()
+        (home / "store" / "b").symlink_to(home / "dotfiles" / "nvim")
+        (home / "store" / "a").symlink_to(home / "store" / "b")
+        (home / ".config" / "nvim").symlink_to(home / "store" / "a")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(home / "dotfiles")) is not None
+
+        (home / "dotfiles").rename(home / "repos" / "dotfiles")
+        (home / "dotfiles").symlink_to("repos/dotfiles")
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in ("repos", "repos/dotfiles", "repos/dotfiles/nvim", "dotfiles", "store"):
+            path = home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+        assert shared.check(resolve(home / "repos")) is not None
+
+    def compare(self, world: World, log: SkipLog, probes: tuple[str, ...]) -> None:
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in probes:
+            path = world.home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+
+    def test_a_store_outside_the_home_in_the_middle_of_the_chain(self, world: World) -> None:
+        """`~/.config/nvim -> <store outside the home>/nvim -> ~/dotfiles/nvim`."""
+        home = world.home
+        (home / "dotfiles" / "nvim").mkdir(parents=True)
+        (home / "repos").mkdir()
+        store = world.base / "store"
+        store.mkdir()
+        (store / "nvim").symlink_to(home / "dotfiles" / "nvim")
+        (home / ".config" / "nvim").symlink_to(store / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(home / "dotfiles")) is not None
+
+        (home / "dotfiles").rename(home / "repos" / "dotfiles")
+        (home / "dotfiles").symlink_to("repos/dotfiles")
+
+        self.compare(world, log, ("repos", "repos/dotfiles", "dotfiles", "dotfiles/nvim"))
+        assert self.rules(world, log).check(resolve(home / "repos")) is not None
+
+    def test_the_hop_is_re_pointed_with_a_link_forced_over_it(self, world: World) -> None:
+        """`~/.config/nvim -> ~/nvim-current -> ~/dotfiles/nvim`; then `mv ~/dotfiles
+        ~/code/dotfiles; ln -sfn ~/code/dotfiles/nvim ~/nvim-current`."""
+        home = world.home
+        (home / "dotfiles" / "nvim").mkdir(parents=True)
+        (home / "code").mkdir(exist_ok=True)
+        (home / "nvim-current").symlink_to(home / "dotfiles" / "nvim")
+        (home / ".config" / "nvim").symlink_to(home / "nvim-current")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(home / "dotfiles")) is not None
+
+        (home / "dotfiles").rename(home / "code" / "dotfiles")
+        (home / "nvim-current").unlink()
+        (home / "nvim-current").symlink_to(home / "code" / "dotfiles" / "nvim")
+
+        self.compare(world, log, ("code", "code/dotfiles", "code/dotfiles/nvim", "dotfiles"))
+        assert self.rules(world, log).check(resolve(home / "code")) is not None
+        stored = StoredPath(path=str(home / "code"), identity=FsIdentity(fsid=1, ino=2))
+        assert self.rules(world, log).check_text(stored) is not None
+
+    @pytest.mark.parametrize("moved", ["d1", "d2"])
+    def test_links_in_different_directories_are_routed_apart(
+        self, world: World, moved: str
+    ) -> None:
+        """Two links whose targets have the same name in different directories, one decision
+        reading both: only the directory that moved changes, and a route shared between them
+        (keyed by the name, or by one key) would serve the other's old form."""
+        home = world.home
+        for name in ("d1", "d2", "repos"):
+            (home / name / "t").mkdir(parents=True, exist_ok=True)
+        (home / ".config" / "l1").symlink_to(home / "d1" / "t")
+        (home / ".config" / "pkg").mkdir()
+        (home / ".config" / "pkg" / "l2").symlink_to(home / "d2" / "t")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(home / "Documents"))
+
+        (home / moved).rename(home / "repos" / moved)
+        (home / moved).symlink_to(home / "repos" / moved)
+
+        self.compare(world, log, ("repos", f"repos/{moved}", "d1", "d2", "d1/t", "d2/t"))
+        assert self.rules(world, log).check(resolve(home / "repos")) is not None
+
+    @pytest.mark.parametrize("ending", ["/..", "/.", "/"])
+    def test_the_route_of_a_target_text_ending_in_dots_or_a_slash_is_the_real_path(
+        self, world: World, ending: str
+    ) -> None:
+        """The last name is `..`, `.` or empty: it names no component to test for being a link,
+        so the whole text is resolved (a lexical join would leave the `..` in the route)."""
+        from tumbleweed.broker.deny import LinkCache
+
+        (world.home / "proj" / "sub").mkdir(parents=True)
+        link = world.home / ".config" / "l"
+        link.symlink_to(str(world.home / "proj" / "sub") + ending)
+
+        route = LinkCache._route(str(link), {})  # noqa: SLF001  (the route is the subject)
+
+        assert route == os.path.realpath(link)
+        assert route is not None
+        assert ".." not in route.split("/")
+
+    @pytest.mark.parametrize("moved", ["a", "b", "c"])
+    def test_a_chain_of_three_links_with_any_part_moved_behind_a_compatibility_link(
+        self, world: World, moved: str
+    ) -> None:
+        """`~/.config/l -> ~/a/l`, `~/a/l -> ~/b/l`, `~/b/l -> ~/c/l`, `~/c/l` a directory: move
+        each of the three parents in turn, leaving a link behind, and the warm cache says what a
+        fresh one does."""
+        home = world.home
+        for name in ("a", "b", "c", "repos"):
+            (home / name).mkdir()
+        (home / "c" / "l").mkdir()
+        (home / "b" / "l").symlink_to(home / "c" / "l")
+        (home / "a" / "l").symlink_to(home / "b" / "l")
+        (home / ".config" / "l").symlink_to(home / "a" / "l")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(home / "Documents"))
+
+        (home / moved).rename(home / "repos" / moved)
+        (home / moved).symlink_to(home / "repos" / moved)
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        every = ("repos", "repos/a", "repos/b", "repos/c", "repos/c/l", "a", "b", "c", "c/l")
+        for each in every:
+            path = home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+
+    def test_a_parent_directory_renamed_without_a_link_leaves_no_old_form(
+        self, world: World
+    ) -> None:
+        (world.home / "dotfiles" / "nvim").mkdir(parents=True)
+        (world.home / "repos").mkdir()
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "dotfiles"))
+
+        (world.home / "dotfiles").rename(world.home / "repos" / "dotfiles")
+
+        cached = self.outcomes(self.rules(world, log), world)
+        assert cached == self.outcomes(DenyRules.build(world.context), world)
+
+    def test_a_link_in_the_middle_of_the_path_pointed_elsewhere(self, world: World) -> None:
+        """`~/dotfiles` is a link that is pointed at another place that holds the same target
+        (a hard-to-see change: the target's own inode and times do not move)."""
+        real = world.home / "real" / "nvim"
+        real.mkdir(parents=True)
+        (world.home / "dotfiles").symlink_to(world.home / "real")
+        (world.home / "repos").mkdir()
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "dotfiles"))
+
+        (world.home / "real").rename(world.home / "repos" / "real")
+        (world.home / "dotfiles").unlink()
+        (world.home / "dotfiles").symlink_to(world.home / "repos" / "real")
+
+        cached = self.outcomes(self.rules(world, log), world)
+        assert cached == self.outcomes(DenyRules.build(world.context), world)
+        assert cached[0] == (self.HIDDEN, ANCESTOR)
+
+    def test_a_target_that_goes_away_is_resolved_again_as_dangling(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        _, target = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        target.rmdir()
+
+        assert self.rules(world, log).check(resolve(target / "f")) is not None  # by its text
+        assert len(resolved) == 2
+
+    def test_a_dangling_link_is_never_cached(self, world: World, resolved: list[str]) -> None:
+        link = world.home / ".config" / "later"
+        link.symlink_to(world.home / "dotfiles" / "later")
+        log = SkipLog()
+
+        for _ in range(3):
+            self.rules(world, log).check(resolve(world.home / "Documents"))
+        (world.home / "dotfiles" / "later").mkdir(parents=True)  # now it exists
+        found = self.rules(world, log).check(resolve(world.home / "dotfiles" / "later" / "f"))
+
+        assert len(resolved) == 4
+        assert found is not None
+
+    def test_the_cache_is_bounded(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_CACHED", 3)
+        for number in range(8):
+            self.link(world, f"l{number}")
+        log = SkipLog()
+
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert len(log.links._items) == 3  # noqa: SLF001  (the bound is what is tested)
+
+    def test_a_refusal_names_the_link_in_the_journal_only(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tumbleweed.broker.policy import StaticDeny, describe
+
+        link, target = self.link(world)
+        log = SkipLog()
+
+        with caplog.at_level("INFO", logger="tumbleweed.broker.deny"):
+            found = self.rules(world, log).check(resolve(target / "f"))
+            self.rules(world, log).check(resolve(target / "f"))  # served from the cache
+
+        assert found is not None
+        assert str(link) not in describe(StaticDeny(entry=found.entry, relation=found.relation))
+        lines = [r.getMessage() for r in caplog.records if "hidden link" in r.getMessage()]
+        assert lines == [f"refused as the target of the hidden link {str(link)!r}"] * 2
+
+    def test_many_links_are_resolved_once_not_per_decision(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        """Not a timing test (CI machines differ): the second decision resolves none of them."""
+        deep = world.home / ".config" / "pkg" / "lib"
+        deep.mkdir(parents=True)
+        (world.home / "dotfiles").mkdir()
+        for number in range(300):
+            target = world.home / "dotfiles" / f"f{number}"
+            target.touch()
+            (deep / f"l{number}").symlink_to(target)
+        log = SkipLog()
+
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+        first = len(resolved)
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert first == 300
+        assert len(resolved) == 300
+
+
+class TestTheTrashIsNotWalked:
+    HIDDEN = "hidden entries of the home"
+
+    def test_a_link_in_the_trash_protects_nothing(self, world: World) -> None:
+        target = world.home / "code" / "proj"
+        target.mkdir(parents=True)
+        files = world.home / ".local" / "share" / "Trash" / "files"
+        files.mkdir(parents=True)
+        (files / "x").symlink_to(target)
+
+        assert relation_of(world, target / "f") is None
+        assert relation_of(world, world.home / "code") is None
+
+    def test_the_trash_does_not_count_against_the_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 50)
+        files = world.home / ".local" / "share" / "Trash" / "files"
+        files.mkdir(parents=True)
+        for number in range(80):
+            (files / f"f{number}").touch()
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_a_directory_called_trash_elsewhere_is_walked(self, world: World) -> None:
+        target = world.home / "code" / "proj"
+        target.mkdir(parents=True)
+        elsewhere = world.home / ".config" / "x" / "Trash"
+        elsewhere.mkdir(parents=True)
+        (elsewhere / "l").symlink_to(target)
+        share = world.home / ".local" / "state" / "Trash"
+        share.mkdir(parents=True)
+        (share / "l").symlink_to(target)
+
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_trash_directory_of_another_place_is_walked(self, world: World) -> None:
+        """Only `~/.local/share/Trash` of a home is skipped, not the same suffix elsewhere: a
+        relocated data home outside the home, which ends in `/.local/share`, is walked whole."""
+        target = world.home / "code" / "proj"
+        target.mkdir(parents=True)
+        moved = world.base / "x" / ".local" / "share"
+        (moved / "Trash").mkdir(parents=True)
+        (moved / "Trash" / "l").symlink_to(target)
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=world.context.config_home,
+            data_home=str(moved),
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+
+        assert DenyRules.build(context).check(resolve(target / "f")) is not None
+
+    def test_a_name_with_a_control_character_cannot_forge_a_journal_line(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        target = world.home / "code"
+        target.mkdir()
+        link = world.home / ".config" / "a\nWARNING forged"
+        link.symlink_to(target)
+
+        with caplog.at_level("INFO", logger="tumbleweed.broker.deny"):
+            world.rules.check(resolve(target / "f"))
+
+        assert all("\n" not in r.getMessage() for r in caplog.records)
+
+    def test_the_same_link_beside_the_trash_is_followed(self, world: World) -> None:
+        target = world.home / "code" / "proj"
+        target.mkdir(parents=True)
+        other = world.home / ".local" / "share" / "Trashy" / "files"
+        other.mkdir(parents=True)
+        (other / "x").symlink_to(target)
+
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+
+
+class TestAFailedOpenIsJudgedLikeAFailedListing:
+    """A FUSE mount that fails at `opendir` (not only at the listing) is skipped if it is another
+    user's and refuses the home if it is the user's (#184 rules, cr-opus of #190)."""
+
+    UNCHECKED = (UNCHECKED_HOME, INSIDE)
+
+    @pytest.mark.parametrize("where", [".gvfs", ".config/mnt", ".config/a/mnt"])
+    @pytest.mark.parametrize("code", [errno.EIO, errno.ESTALE, errno.ENODEV])
+    def test_another_users_broken_mount_is_skipped(
+        self,
+        world: World,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        where: str,
+        code: int,
+    ) -> None:
+        mount = world.home / where
+        mount.mkdir(parents=True)
+        fail_opening(monkeypatch, mount, code)
+        owned_by_someone_else(monkeypatch, mount)
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            assert relation_of(world, world.home / "Documents") is None
+
+        assert "is not listed for hidden links" in caplog.text
+
+    @pytest.mark.parametrize("where", [".gvfs", ".config/mnt"])
+    @pytest.mark.parametrize("code", [errno.EIO, errno.ESTALE, errno.ENODEV, errno.ENOTCONN])
+    def test_the_users_own_broken_mount_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, where: str, code: int
+    ) -> None:
+        mount = world.home / where
+        mount.mkdir(parents=True)
+        fail_opening(monkeypatch, mount, code)
+
+        assert relation_of(world, world.home / "Documents") == self.UNCHECKED
+
+    @pytest.mark.parametrize("code", [errno.ENOTCONN, errno.ENOSPC])
+    def test_another_error_of_another_users_mount_still_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, code: int
+    ) -> None:
+        mount = world.home / ".mnt"
+        mount.mkdir()
+        fail_opening(monkeypatch, mount, code)
+        owned_by_someone_else(monkeypatch, mount)
+
+        assert relation_of(world, world.home / "Documents") == self.UNCHECKED
+
+    def test_a_home_that_is_a_regular_file_has_nothing_to_check(self, tmp_path: Path) -> None:
+        home = tmp_path.resolve() / "home"
+        home.write_text("not a directory")
+        context = DenyContext(
+            homes=(str(home),),
+            config_home=str(home / ".config"),
+            data_home=str(home / ".local" / "share"),
+            state_home=str(home / ".local" / "state"),
+            cache_home=str(home / ".cache"),
+        )
+
+        rules = DenyRules.build(context)
+        stored = StoredPath(path=str(home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
+        assert rules.check(resolve(tmp_path.resolve() / "elsewhere")) is None
+        assert rules.check_text(stored) is None  # not "unchecked": there is nothing in it
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="counts descriptors through /proc")
+class TestNoDescriptorIsLeft:
+    """Every directory the scan opens is closed, on the paths that skip and the ones that fail."""
+
+    @staticmethod
+    def descriptors() -> int:
+        return len(list(Path("/proc/self/fd").iterdir()))
+
+    def count_for(self, world: World) -> int:
+        rules = DenyRules.build(world.context)
+        before = self.descriptors()
+        for _ in range(3):
+            rules._link_forms()  # noqa: SLF001  (the walk is what is measured)
+        return self.descriptors() - before
+
+    def deep_tree(self, world: World) -> None:
+        for where in (".config/a/b/c", ".local/share/x/y/z", ".mozilla-like/a/b", ".local/bin"):
+            (world.home / where).mkdir(parents=True, exist_ok=True)
+        (world.home / ".config" / "a" / "b" / "l").symlink_to(world.home / "Documents")
+
+    def test_a_deep_tree(self, world: World) -> None:
+        self.deep_tree(world)
+
+        assert self.count_for(world) == 0
+
+    def test_a_relocated_xdg_home(self, world: World) -> None:
+        moved = world.base / "elsewhere" / "cfg"
+        (moved / "a" / "b").mkdir(parents=True)
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=str(moved),
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        rules = DenyRules.build(context)
+        before = self.descriptors()
+        for _ in range(3):
+            rules._link_forms()  # noqa: SLF001  (the walk is what is measured)
+
+        assert self.descriptors() == before
+
+    def test_a_directory_swapped_for_nothing_a_file_or_a_link(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.deep_tree(world)
+        for name in ("one", "two", "three"):
+            (world.home / ".config" / name).mkdir()
+
+        config = world.home / ".config"
+
+        def to_file() -> None:
+            (config / "two").rmdir()
+            (config / "two").write_text("x")
+
+        def to_link() -> None:
+            (config / "three").rmdir()
+            (config / "three").symlink_to(world.home / "Documents")
+
+        swap_when_opened(monkeypatch, "one", (config / "one").rmdir)
+        swap_when_opened(monkeypatch, "two", to_file)
+        swap_when_opened(monkeypatch, "three", to_link)
+        assert self.count_for(world) == 0
+
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_a_skipped_and_an_unreadable_directory(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.deep_tree(world)
+        locked = world.home / ".config" / "a" / "locked"
+        locked.mkdir()
+        locked.chmod(0o000)
+        owned_by_someone_else(monkeypatch, locked)  # skipped; the O_PATH descriptor is closed
+        try:
+            assert self.count_for(world) == 0
+        finally:
+            locked.chmod(0o700)
+
+    def test_a_home_that_cannot_be_checked(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.deep_tree(world)
+        fail_listing(monkeypatch, world.home / ".config" / "a" / "b", errno.ENOSPC)
+
+        assert self.count_for(world) == 0
+
+    def test_a_directory_that_fails_to_open_and_a_budget_overrun(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.deep_tree(world)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_ENTRIES", 5)
+
+        assert self.count_for(world) == 0
+
+
+class TestLinksThatLeadToTheWholeFileSystem:
+    """Wine's `dosdevices/z: -> /` is at level 2 of `~/.wine`: a target that contains the home
+    protects nothing meaningful, and refusing it would refuse every grant."""
+
+    HIDDEN = "hidden entries of the home"
+
+    def wine(self, world: World, prefix: str = ".wine") -> Path:
+        dos = world.home / prefix / "dosdevices"
+        dos.mkdir(parents=True)
+        drive_c = world.home / prefix / "drive_c"
+        drive_c.mkdir()
+        (dos / "c:").symlink_to("../drive_c")
+        (dos / "z:").symlink_to("/")
+        return drive_c
+
+    @pytest.mark.parametrize("prefix", [".wine", ".wine-games", ".cxoffice/bottle"])
+    def test_a_wine_prefix_protects_its_drive_and_not_the_whole_system(
+        self, world: World, prefix: str
+    ) -> None:
+        drive_c = self.wine(world, prefix)
+
+        assert relation_of(world, drive_c / "f") is not None
+        assert relation_of(world, world.home / "Documents") is None
+        assert relation_of(world, world.base / "elsewhere") is None
+        assert relation_of(world, Path("/usr")) is None
+
+    def test_the_link_is_named_once_in_the_journal(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self.wine(world)
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            for _ in range(3):
+                world.rules.check(resolve(world.home / "Documents"))
+
+        lines = [r.getMessage() for r in caplog.records if "z:" in r.getMessage()]
+        assert len(lines) == 1
+        assert "not treated as a protected target" in lines[0]
+
+    def test_a_link_to_the_home_itself_is_left_out(self, world: World) -> None:
+        (world.home / ".back").symlink_to(world.home)
+
+        assert relation_of(world, world.home / "Documents") is None
+
+    def test_a_link_to_a_parent_of_the_home_is_left_out(self, world: World) -> None:
+        (world.home / ".config" / "up").symlink_to(world.home.parent)
+
+        assert relation_of(world, world.base / "elsewhere") is None
+
+    def test_a_link_to_a_sibling_directory_is_still_a_target(self, world: World) -> None:
+        sibling = world.home.parent / "sibling"
+        sibling.mkdir()
+        (world.home / ".config" / "s").symlink_to(sibling)
+
+        assert relation_of(world, sibling / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_link_to_a_directory_that_contains_a_relocated_xdg_root_is_left_out(
+        self, world: World
+    ) -> None:
+        moved = world.base / "elsewhere" / "cfg"
+        moved.mkdir(parents=True)
+        (moved / "up").symlink_to(world.base / "elsewhere")
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=str(moved),
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+
+        assert DenyRules.build(context).check(resolve(world.base / "elsewhere" / "x")) is None
+
+
+class TestLinksAboveAnyHomeOfTheRules:
+    """Every home of the rules is the same user's: a link to a place that contains any of them
+    protects nothing meaningful, and refusing it would refuse everything in that home."""
+
+    def two_homes(self, world: World) -> tuple[Path, DenyRules]:
+        other = world.base / "x" / "hb"
+        (other / ".config").mkdir(parents=True)
+        (world.base / "x" / "repo").mkdir()
+        context = DenyContext(
+            homes=(str(world.home), str(other)),
+            config_home=world.context.config_home,
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        return other, DenyRules.build(context)
+
+    def test_a_link_to_a_directory_that_contains_another_home_is_left_out(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _, rules = self.two_homes(world)
+        (world.home / ".config" / "l").symlink_to(world.base / "x")
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            assert rules.check(resolve(world.base / "x" / "repo")) is None
+
+        assert "not treated as a protected target" in caplog.text
+
+    def test_a_link_to_a_sibling_of_the_other_home_is_still_recorded(self, world: World) -> None:
+        _, rules = self.two_homes(world)
+        sibling = world.base / "x" / "sibling"
+        sibling.mkdir()
+        (world.home / ".config" / "l").symlink_to(sibling)
+
+        match = rules.check(resolve(sibling / "f"))
+
+        assert match is not None
+        assert match.entry == "hidden entries of the home"
+
+
+class TestALinkOutsideTheHomeToTheHome:
+    def test_a_link_in_a_relocated_xdg_root_to_the_home_is_left_out(self, world: World) -> None:
+        moved = world.base / "elsewhere" / "cfg"
+        moved.mkdir(parents=True)
+        (moved / "home").symlink_to(world.home)
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=str(moved),
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+
+        assert DenyRules.build(context).check(resolve(world.home / "Documents")) is None
 
 
 class TestTheAncestorsOfLinkTargets:
@@ -1426,7 +2689,7 @@ class TestAnUnreadableHiddenDirectory:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (world.home / ".gvfs").mkdir()
-        fail_listing(monkeypatch, ".gvfs", errno.EIO)
+        fail_listing(monkeypatch, world.home / ".gvfs", errno.EIO)
         owned_by_someone_else(monkeypatch, world.home / ".gvfs")
 
         assert relation_of(world, world.home / "Documents") is None
@@ -1436,7 +2699,7 @@ class TestAnUnreadableHiddenDirectory:
         self, world: World, monkeypatch: pytest.MonkeyPatch, code: int
     ) -> None:
         (world.home / ".gvfs").mkdir()
-        fail_listing(monkeypatch, ".gvfs", code)
+        fail_listing(monkeypatch, world.home / ".gvfs", code)
 
         assert relation_of(world, world.home / "Documents") == (
             "home whose links are unchecked",
@@ -1447,16 +2710,7 @@ class TestAnUnreadableHiddenDirectory:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (world.home / ".odd").mkdir()
-        real = os.scandir
-
-        def broken(path: str) -> object:
-            if str(path).endswith(".odd"):
-                raise OSError(
-                    errno.ENOSPC, "something else"
-                )  # not EACCES, not a FUSE error, on any platform
-            return real(path)
-
-        monkeypatch.setattr(os, "scandir", broken)
+        fail_listing(monkeypatch, world.home / ".odd", errno.ENOSPC)  # not EACCES, not FUSE
 
         found = relation_of(world, world.home / "Documents")
         assert found == ("home whose links are unchecked", INSIDE)
@@ -1524,17 +2778,8 @@ class TestSurvivingMutants:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (world.home / ".theirs").mkdir()
-        real = os.scandir
-
-        def denied(path: str) -> object:
-            if str(path).endswith(".theirs"):
-                raise PermissionError(errno.EACCES, "denied")
-            return real(path)
-
-        monkeypatch.setattr(os, "scandir", denied)
-        monkeypatch.setattr(
-            "tumbleweed.broker.deny._not_the_users", lambda directory, follow=False: True
-        )
+        fail_listing(monkeypatch, world.home / ".theirs", errno.EACCES)
+        monkeypatch.setattr("tumbleweed.broker.deny._not_the_users", lambda anchor: True)
 
         assert relation_of(world, world.home / "Documents") is None
 
@@ -1542,14 +2787,9 @@ class TestSurvivingMutants:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (world.home / ".mine").mkdir()
-        real = os.scandir
-
-        def denied(path: str) -> object:
-            if str(path).endswith(".mine"):
-                raise PermissionError(errno.EACCES, "denied")
-            return real(path)
-
-        monkeypatch.setattr(os, "scandir", denied)  # searchable, owned: `_not_the_users` is False
+        fail_listing(
+            monkeypatch, world.home / ".mine", errno.EACCES
+        )  # searchable, owned: `_not_the_users` is False
 
         found = relation_of(world, world.home / "Documents")
         assert found == ("home whose links are unchecked", INSIDE)
@@ -1623,16 +2863,7 @@ class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
 
         odd = world.home / ".distinctive-secret-dir-name"
         odd.mkdir()
-        real = os.scandir
-
-        def denied(path: str) -> object:
-            if str(path).endswith("distinctive-secret-dir-name"):
-                raise OSError(
-                    errno.ENOSPC, "other"
-                )  # not EACCES, not a FUSE error, on any platform
-            return real(path)
-
-        monkeypatch.setattr(os, "scandir", denied)
+        fail_listing(monkeypatch, odd, errno.ENOSPC)  # not EACCES, not a FUSE error
 
         with caplog.at_level("WARNING"):
             match = world.rules.check(resolve(world.home / "Documents"))
@@ -1645,13 +2876,10 @@ class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
     def test_a_home_nobody_can_list_refuses_everything_in_it(
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def denied(path: object) -> object:
-            raise PermissionError(errno.EACCES, "denied")
-
-        monkeypatch.setattr(os, "scandir", denied)  # a mode-000 home, as far as the scan sees
+        fail_listing(monkeypatch, world.home, errno.EACCES)  # a mode-000 home, to the scan
         # Not searchable and not the user's either: were the home scanned like a sub-directory
         # (the mutant), both skips would apply to it and nothing would refuse.
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: False)
         owned_by_someone_else(monkeypatch, world.home)
         stored = StoredPath(path=str(world.home / "Documents"), identity=FsIdentity(fsid=1, ino=2))
 
@@ -1661,23 +2889,21 @@ class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
         assert match.entry == "home whose links are unchecked"
 
     def test_a_directory_that_is_not_the_users_but_writable_is_not_skipped(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from tumbleweed.broker.deny import _Dir, _not_the_users
 
-        from tumbleweed.broker.deny import _not_the_users
+        owned_by_someone_else(monkeypatch, world.home)
+        anchor = _Dir(os.open(world.home, os.O_RDONLY | os.O_DIRECTORY), True)
+        try:
+            monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: True)
+            # someone else's, but the user can write: a link may be in it
+            assert not _not_the_users(anchor)
 
-        monkeypatch.setattr(
-            os,
-            "stat",
-            lambda path, **kwargs: SimpleNamespace(st_uid=os.getuid() + 1, st_mode=0o040755),
-        )
-        monkeypatch.setattr(os, "access", lambda path, mode: True)
-        assert not _not_the_users(
-            "/anywhere"
-        )  # someone else's, but the user can write: a link may be in it
-
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
-        assert _not_the_users("/anywhere")
+            monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: False)
+            assert _not_the_users(anchor)
+        finally:
+            anchor.close()
 
 
 @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
@@ -1730,7 +2956,7 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         self, world: World, monkeypatch: pytest.MonkeyPatch, code: int
     ) -> None:
         (world.home / ".mount").mkdir()
-        fail_listing(monkeypatch, ".mount", code)
+        fail_listing(monkeypatch, world.home / ".mount", code)
         owned_by_someone_else(monkeypatch, world.home / ".mount")
 
         assert relation_of(world, world.home / "Documents") is None
@@ -1740,7 +2966,7 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         self, world: World, monkeypatch: pytest.MonkeyPatch, code: int
     ) -> None:
         (world.home / ".mount").mkdir()
-        fail_listing(monkeypatch, ".mount", code)
+        fail_listing(monkeypatch, world.home / ".mount", code)
         owned_by_someone_else(monkeypatch, world.home / ".mount")
 
         assert relation_of(world, world.home / "Documents") == self.UNCHECKED
@@ -1749,29 +2975,10 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (world.home / ".mount").mkdir()
-        fail_listing(monkeypatch, ".mount", errno.ENOTCONN)
+        fail_listing(monkeypatch, world.home / ".mount", errno.ENOTCONN)
         owned_by_someone_else(monkeypatch, world.home / ".mount")
 
         assert relation_of(world, world.home / "Documents") == self.UNCHECKED
-
-    def test_a_directory_replaced_by_a_link_to_a_foreign_one_is_not_skipped(
-        self, world: World, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The listing said "real directory"; by the time of the scan it is a link to root's."""
-        from tumbleweed.broker.deny import _Budget, _scan_sub, _Unchecked
-
-        foreign = world.base / "foreign"
-        foreign.mkdir()
-        foreign.chmod(0o000)
-        link = world.home / ".swapped"
-        link.symlink_to(foreign)
-        owned_by_someone_else(monkeypatch, foreign)
-        try:
-            with pytest.raises(_Unchecked):
-                _scan_sub(str(link), forms=[], budget=_Budget(), skipped=[])
-            assert _scan_sub(str(foreign), forms=[], budget=_Budget(), skipped=[]) == []  # control
-        finally:
-            foreign.chmod(0o700)
 
     def test_a_search_only_local_of_another_user_still_has_its_children_scanned(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1792,51 +2999,44 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
 
         assert found == ("hidden entries of the home", ANCESTOR)
 
-    def test_a_link_is_never_another_users_even_if_it_belongs_to_them(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from tumbleweed.broker.deny import _not_owned
-
-        monkeypatch.setattr(
-            os,
-            "stat",
-            lambda path, **kwargs: SimpleNamespace(st_uid=os.getuid() + 1, st_mode=0o120777),
-        )
-
-        assert not _not_owned("/anywhere", follow=False)  # a root-made link in the user's home
-
     def test_a_dead_mount_that_cannot_be_examined_refuses_the_home(
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """`stat` of a disconnected FUSE mount fails with ENOTCONN: nobody can say it is not the
         user's, so the home is refused."""
         (world.home / ".mount").mkdir()
-        fail_listing(monkeypatch, ".mount", errno.ENOTCONN)
-        real = os.stat
+        mount = world.home / ".mount"
+        fail_listing(monkeypatch, mount, errno.ENOTCONN)
+        target = (mount.stat().st_dev, mount.stat().st_ino)
+        real = os.fstat
 
-        def dead(path: str, *args: object, **kwargs: object) -> object:
-            if str(path).endswith(".mount"):
+        def dead(fd: int) -> os.stat_result:
+            found = real(fd)
+            if (found.st_dev, found.st_ino) == target:
                 raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
-            return real(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
+            return found
 
-        monkeypatch.setattr(os, "stat", dead)
+        monkeypatch.setattr(os, "fstat", dead)
 
         assert relation_of(world, world.home / "Documents") == self.UNCHECKED
 
     def test_ownership_that_cannot_be_read_is_taken_to_be_the_users(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from tumbleweed.broker.deny import _not_owned, _not_the_users
+        from tumbleweed.broker.deny import _Dir, _not_owned, _not_the_users
 
-        def gone(path: str, *args: object, **kwargs: object) -> object:
+        def gone(fd: int) -> object:
             raise OSError(errno.EIO, "fault")
 
-        monkeypatch.setattr(os, "stat", gone)
-        monkeypatch.setattr(os, "lstat", gone)
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        anchor = _Dir(os.open(world.home, os.O_RDONLY | os.O_DIRECTORY), True)
+        try:
+            monkeypatch.setattr(os, "fstat", gone)
+            monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: False)
 
-        assert not _not_owned("/anywhere", follow=True)
-        assert not _not_the_users("/anywhere")  # not writable, and still not skipped
+            assert not _not_owned(anchor)
+            assert not _not_the_users(anchor)  # not writable, and still not skipped
+        finally:
+            anchor.close()
 
     def test_a_relocated_xdg_home_that_is_a_link_is_judged_by_its_target(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1856,8 +3056,8 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
             runtime_dir=world.context.runtime_dir,
         )
         rules = DenyRules.build(context)
-        fail_listing(monkeypatch, "/cfg", errno.EACCES)  # the link is what is listed
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        fail_listing(monkeypatch, target, errno.EACCES)  # what the link leads to is listed
+        monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: False)
         owned_by_someone_else(monkeypatch, target)
 
         assert rules.check(resolve(world.home / "Documents")) is None
@@ -1878,8 +3078,8 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
             runtime_dir=world.context.runtime_dir,
         )
         rules = DenyRules.build(context)
-        fail_listing(monkeypatch, "/cfg", errno.EACCES)
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        fail_listing(monkeypatch, target, errno.EACCES)
+        monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: False)
 
         match = rules.check(resolve(world.home / "Documents"))
 
@@ -1967,7 +3167,7 @@ class TestEachRulesObjectLogsWhatItSkipsOnce:
         self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         (world.home / ".odd").mkdir()
-        fail_listing(monkeypatch, ".odd", errno.ENOSPC)
+        fail_listing(monkeypatch, world.home / ".odd", errno.ENOSPC)
 
         with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
             for _ in range(3):
@@ -2003,7 +3203,7 @@ class TestSurvivorsOfTheLastReview:
 
         name = ".caf\u00e9-\u79d8\u5bc6"
         (world.home / name).mkdir()
-        fail_listing(monkeypatch, name, errno.ENOSPC)
+        fail_listing(monkeypatch, world.home / name, errno.ENOSPC)
 
         with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
             match = world.rules.check(resolve(world.home / "Documents"))
@@ -2020,8 +3220,8 @@ class TestSurvivorsOfTheLastReview:
     ) -> None:
         name = ".d\u00f6cker"
         (world.home / name).mkdir()
-        fail_listing(monkeypatch, name, errno.EACCES)
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        fail_listing(monkeypatch, world.home / name, errno.EACCES)
+        monkeypatch.setattr(os, "access", lambda path, mode, **kwargs: False)
         owned_by_someone_else(monkeypatch, world.home / name)
 
         with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
@@ -2160,3 +3360,35 @@ class TestTheSkipLog:
             moved.chmod(0o700)
 
         assert [line for line in self.lines(caplog) if "moved-config" in line]
+
+
+class TestTheSkipLogCap:
+    def lines(self, caplog: pytest.LogCaptureFixture, text: str) -> list[str]:
+        return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
+    def test_the_cap_is_said_once_however_many_overflow(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LOGGED", 1)
+        log = SkipLog()
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            log.record("/home/a", ["m1", "m2", "m3", "m4"])
+            log.record("/home/a", ["m1", "m2", "m3", "m4"])
+
+        assert len(self.lines(caplog, "are not logged")) == 1
+        assert self.lines(caplog, "m1") == ["m1"]
+
+    def test_the_cap_is_said_again_after_room_was_freed(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LOGGED", 1)
+        log = SkipLog()
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            log.record("/home/a", ["m1", "m2"])
+            log.record("/home/a", [])  # recovered
+            log.record("/home/a", ["m3", "m4"])
+
+        assert len(self.lines(caplog, "are not logged")) == 2
+        assert self.lines(caplog, "m3") == ["m3"]

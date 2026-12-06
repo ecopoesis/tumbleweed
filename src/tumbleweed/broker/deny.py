@@ -28,14 +28,14 @@ and so is one on `~/.aws` after the symlink is replaced by a directory. On macOS
 held under `/System/Volumes/Data`, where the data volume is mounted and from where `/Users` and
 `/private` are the same directories (firmlinks, which are not symlinks).
 
-Cost. `check` and `check_text` are not pure: each reads the names in a few directories of every
-home to follow the links that lead out of the hidden namespace to their targets (`DenyRules.
-_link_forms`, D33 (11)): the home, the direct children of each real hidden directory (not
-`~/.cache`) and of `~/.local/share`, `~/.local/state` and `~/.local/bin`. Names only (`os.scandir`,
-no `stat` per entry); a few milliseconds for a heavy home (Steam, flatpak and browsers under
-`~/.local/share`), and the caps are 100,000 names and 1024 links per home and check. A home that
-cannot be read, or is over a cap, refuses every request inside it. A link deeper than the direct
-children of a hidden directory (`~/.config/a/b -> elsewhere`) is not followed.
+Cost. `check` and `check_text` are not pure: each reads the names in the directories of every
+home that can hold a link out of the hidden namespace (`DenyRules._link_forms`, D33 (11)): the
+home, and each real hidden directory (not `~/.cache`; of `~/.local` only `share`, `state` and
+`bin`) down to `_MAX_DEPTH` (3) levels, so `~/.config/a/b/c` is looked at and `~/.config/a/b/c/d`
+is not. Names only (`os.scandir` of a directory opened once, no `stat` per entry): 7 ms for a
+home of 2,800 names, 18 ms for a fake one of 8,500 (Steam, flatpak, 200 apps in `~/.config`),
+and the caps are 100,000 names and 4096 links per home and check. A home that cannot be read,
+or is over a cap, refuses every request inside it. A link deeper than that is not followed.
 
 Limits.
 
@@ -51,6 +51,7 @@ Limits.
   exact fold.
 """
 
+import contextlib
 import errno
 import logging
 import os
@@ -60,10 +61,10 @@ import pwd
 import stat
 import threading
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Final, Self, final
+from typing import Annotated, Final, NamedTuple, Self, final
 
 from pydantic import Field
 
@@ -293,7 +294,7 @@ _XDG: Final = (
 _DATA_VOLUME: Final = ("system", "volumes", "data")  # folded, as the forms hold them
 _MAX_HOMES: Final = 4
 _MAX_ENTRIES: Final = 100_000  # names read per home and check, over every directory scanned
-_MAX_LINKS: Final = 1024  # links resolved per home and check; past either cap the home is unchecked
+_MAX_LINKS: Final = 4096  # links resolved per home and check; past either cap the home is unchecked
 _MAX_EXTRA: Final = 64
 _LABEL_PATTERN: Final = r"[ -~]{1,64}"  # printable ASCII: a label goes into logs and prompts
 
@@ -464,6 +465,7 @@ class DenyForm:
     folded: tuple[str, ...]
     chain: frozenset[FsIdentity] = frozenset()
     target: FsIdentity | None = None
+    origin: str = field(default="", compare=False)  # the link it came from, for the journal
 
 
 @final
@@ -526,7 +528,11 @@ def _link_form(path: str) -> DenyForm | None:
     when the target does not exist yet (text of the target, no identity: a grant could create
     it later). Only where that refuses (a link loop, too many links, an invalid name) is the
     link read and its target made absolute against the link's directory and normalised, its
-    existing prefix resolved; if that fails too there is no form."""
+    existing prefix resolved; if that fails too there is no form.
+
+    It is resolved by the text of the path, after the listing that saw the link: a link replaced
+    in between is looked at as it is now, which only adds or drops its own form (no directory is
+    scanned through it), and the next check sees whatever came after."""
     try:
         resolved = ResolvedPath.resolve(path)
     except PathError:
@@ -546,7 +552,7 @@ class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error
     """A directory that could not be scanned: where, and why (an `OSError`, or the budget)."""
 
     def __init__(self, directory: str, cause: OSError) -> None:
-        super().__init__(f"{directory}: {cause}")
+        super().__init__(f"{directory!r}: {cause}")
         self.directory = directory
         self.cause = cause
 
@@ -554,18 +560,238 @@ class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error
 # `ENOTCONN` is not here: a dead mount cannot be `stat`ed, so nobody can show it is not the
 # user's and it fails closed whoever mounted it.
 _FUSE_ERRORS: Final = frozenset({errno.EIO, errno.ENODEV, errno.ESTALE})
-_MAX_LOGGED: Final = 1024  # what one `DenyRules` remembers having logged
+_MAX_LOGGED: Final = 1024  # problems a `SkipLog` remembers having logged, in all its homes
 
 
-def _scan_directory(
-    directory: str, *, hidden_only: bool, forms: list[DenyForm], budget: _Budget
-) -> list[str]:
-    """Collect the forms of the links directly in `directory` (only the hidden names if
-    `hidden_only`); the real directories found are returned. A directory that is not there is
-    empty; any other failure, and the budget, raise `_Unchecked`."""
-    directories: list[str] = []
+_DIRECTORY: Final = os.O_DIRECTORY | os.O_CLOEXEC
+_O_PATH: Final = getattr(os, "O_PATH", None)  # Linux: a descriptor that needs no permission
+_MAX_DEPTH: Final = 3  # levels below each hidden directory whose names are read (see _link_forms)
+
+
+class _Dir(NamedTuple):
+    """A directory opened once: every look at it (listing, owner, access) goes through `fd`.
+    `listable` is False where it could be opened only by `O_PATH`, as a directory that cannot
+    be read is, which still lets `fstat` and `faccessat` say whose it is. Where there is no
+    `O_PATH` (macOS) `fd` is None for such a directory, and it is examined by `lstat` of its
+    name in `parent` (the same race as a swap between two scans, #187); `name` is then its path
+    if `parent` is None."""
+
+    fd: int | None
+    listable: bool
+    parent: int | None = None
+    name: str = ""
+
+    def uid(self) -> int:
+        if self.fd is not None:
+            return os.fstat(self.fd).st_uid
+        return os.lstat(self.name, dir_fd=self.parent).st_uid
+
+    def access(self, mode: int) -> bool:
+        if self.fd is not None:
+            return os.access(".", mode, dir_fd=self.fd)
+        return os.access(self.name, mode, dir_fd=self.parent)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+_MAX_CACHED: Final = 2 * _MAX_LINKS  # links whose resolved form is kept (all homes)
+
+
+@final
+class LinkCache:
+    """Where each link of the homes led, kept across decisions: resolving a link costs about
+    0.4 ms (a walk of its target), and a home-manager profile or a cursor theme has hundreds.
+    Meant to live as long as the service, like `SkipLog`; used from several threads, hence the
+    lock; at most `_MAX_CACHED` links are kept (the oldest inserted goes first: FIFO, not LRU).
+
+    An entry is served only while the link and what it leads to look as they did: the link's
+    device, inode and change time (`lstat`; a change of the modification time changes it too),
+    the target's device, inode and change time (`stat`, which follows), and **the route**: where
+    the target really is now (`realpath` of the target text: a link in any component of it, the
+    last included, moves it; the directory that holds it is resolved once per decision). The
+    route is what a directory moved with a compatibility link left behind (`mv ~/dotfiles
+    ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) changes while the link and the target
+    keep their inodes and times; the form holds the old chain of directories and would not
+    protect `~/repos`. Anything different makes the link resolved again; a dangling link, which
+    is cheap to resolve and depends on text, is never cached."""
+
+    __slots__ = ("_items", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, tuple[tuple[int, ...], str, DenyForm]] = {}
+
+    @staticmethod
+    def _signature(link: str) -> tuple[int, ...] | None:
+        try:
+            # pathlib parses the path again each time, which costs more than the call itself
+            own, target = os.lstat(link), os.stat(link)  # noqa: PTH116
+        except OSError:
+            return None
+        return (
+            own.st_dev,
+            own.st_ino,
+            own.st_ctime_ns,
+            target.st_dev,
+            target.st_ino,
+            target.st_ctime_ns,
+        )
+
+    @staticmethod
+    def _route(link: str, routes: dict[str, str]) -> str | None:
+        """Where the target of `link` really is, with every link on the way resolved. The
+        directory that holds it is resolved once per decision for all the links in it (`routes`);
+        its own name is the one component that may be a link, and then the whole is resolved."""
+        try:
+            text = os.readlink(link)  # noqa: PTH115  (pathlib parses again: see `_signature`)
+        except OSError:
+            return None
+        joined = posixpath.join(posixpath.dirname(link), text)
+        parent, name = posixpath.split(joined)
+        if name in ("", ".", ".."):
+            return os.path.realpath(joined)
+        if parent not in routes:
+            routes[parent] = os.path.realpath(parent)
+        route = posixpath.join(routes[parent], name)
+        return os.path.realpath(route) if posixpath.islink(route) else route
+
+    def form(self, link: str, routes: dict[str, str]) -> DenyForm | None:
+        signature = self._signature(link)
+        route = self._route(link, routes) if signature is not None else None
+        if route is not None:
+            with self._lock:
+                hit = self._items.get(link)
+            if hit is not None and hit[:2] == (signature, route):
+                return hit[2]
+        form = _link_form(link)
+        if form is not None:
+            form = replace(form, origin=link)
+        if signature is not None and route is not None and form is not None:
+            with self._lock:
+                self._items.pop(link, None)
+                while len(self._items) >= _MAX_CACHED:
+                    del self._items[next(iter(self._items))]
+                self._items[link] = (signature, route, form)
+        return form
+
+
+@final
+class _Forms:
+    """The forms of the links found in one home, and the links left out.
+
+    A link whose target is, or contains, the link's own directory, or contains a home of the
+    rules (`z: -> /` in a Wine prefix, `~/.x -> ~`), protects nothing meaningful: every path
+    would be inside it and every grant refused. It is not recorded; the link is named in
+    `ignored`, for the journal."""
+
+    __slots__ = ("_routes", "_scoped", "cache", "homes", "ignored", "items")
+
+    def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache) -> None:
+        self.homes = homes
+        self.cache = cache
+        self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
+        self._routes: dict[str, str] = {}  # the directories of targets, resolved once
+        self.items: list[DenyForm] = []
+        self.ignored: list[str] = []
+
+    def add_link(self, link: str) -> None:
+        """Record where the link at `link` leads (see `LinkCache`)."""
+        form = self.cache.form(link, self._routes)
+        if form is not None:
+            self.add(form, link)
+
+    def _scopes(self, directory: str) -> tuple[tuple[str, ...], ...]:
+        """The places a link in `directory` may not lead to or above: its own, and the homes."""
+        if directory not in self._scoped:
+            scopes = list(self.homes)
+            with contextlib.suppress(InvalidValueError):  # a name no path may hold: the homes only
+                scopes.append(tuple(fold_name(name) for name in components_of(directory)))
+            self._scoped[directory] = tuple(scopes)
+        return self._scoped[directory]
+
+    def add(self, form: DenyForm, link: str) -> None:
+        wide = len(form.folded)
+        if any(scope[:wide] == form.folded for scope in self._scopes(posixpath.dirname(link))):
+            self.ignored.append(
+                f"{link!r} leads to a place that contains it or the home: not treated as a "
+                "protected target"
+            )
+            return
+        self.items.append(form)
+
+
+def _foreign_by_name(parent: int | None, target: str) -> bool:
+    """`target` (never followed) is a directory of another user, as `lstat` of its name says."""
     try:
-        with os.scandir(directory) as listing:
+        found = os.lstat(target, dir_fd=parent)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(found.st_mode) and found.st_uid != os.getuid()
+
+
+def _open_anchor(
+    parent: int | None,
+    name: str,
+    path: str,
+    *,
+    follow: bool,
+    forms: _Forms | None,
+    skipped: list[str] | None = None,
+) -> _Dir | None:
+    """Open the directory `name` of `parent` (`name` is the absolute `path` if `parent` is None)
+    **once**, without following a link unless `follow` (a home or a relocated XDG home, which may
+    be one), so that a directory swapped for a link after it was listed is never scanned through
+    (#187). None if it is not there, or is not a directory any more; a link found in its place
+    has its form added to `forms` (unless that is None: a link of someone else's is not the
+    user's to follow out). A directory that cannot be read is opened by `O_PATH` where the
+    system has it (a second open of the same name, taken only after the first failed, and not
+    followed either); elsewhere, and for any other failure, `_Unchecked`, except that a broken
+    FUSE mount of another user's (`EIO`, `ESTALE`, `ENODEV` at the open, judged by `lstat` of
+    its name, never followed) is skipped as `_scan_sub` skips one that fails at the listing,
+    and noted in `skipped` (given for the directories below a home, not for the home). A home
+    that is not a directory has nothing to check."""
+    flags = _DIRECTORY | (0 if follow else os.O_NOFOLLOW)
+    target = path if parent is None else name
+    try:
+        try:
+            return _Dir(os.open(target, flags | os.O_RDONLY, dir_fd=parent), True)
+        except PermissionError:
+            if _O_PATH is not None:
+                return _Dir(os.open(target, flags | _O_PATH, dir_fd=parent), False)
+            return _Dir(None, False, parent, target)  # no `O_PATH`: examined by name
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if follow and error.errno == errno.ENOTDIR:
+            return None
+        if error.errno in _FUSE_ERRORS and skipped is not None and _foreign_by_name(parent, target):
+            skipped.append(f"{path!r} is not listed for hidden links ({error}): skipped")
+            return None
+        if follow or error.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise _Unchecked(path, error) from error
+    # A link, or something that is not a directory, where the listing saw a directory.
+    try:
+        swapped = stat.S_ISLNK(os.lstat(target, dir_fd=parent).st_mode)
+    except OSError:
+        return None
+    if swapped and forms is not None:
+        forms.add_link(path)
+    return None
+
+
+def _list_directory(
+    anchor: _Dir, directory: str, *, hidden_only: bool, forms: _Forms, budget: _Budget
+) -> list[str]:
+    """Collect the forms of the links directly in the open directory (only the hidden names if
+    `hidden_only`); the names of the real directories found are returned. A directory that is
+    gone is empty; any other failure, and the budget, raise `_Unchecked`."""
+    directories: list[str] = []
+    if not anchor.listable or anchor.fd is None:
+        raise _Unchecked(directory, PermissionError(errno.EACCES, "cannot be read"))
+    try:
+        with os.scandir(anchor.fd) as listing:  # `fd` is set when `listable`
             for entry in listing:
                 budget.entries += 1
                 if budget.entries > _MAX_ENTRIES:
@@ -576,11 +802,10 @@ def _scan_directory(
                     budget.links += 1
                     if budget.links > _MAX_LINKS:
                         raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
-                    form = _link_form(entry.path)
-                    if form is not None:
-                        forms.append(form)
+                    link = posixpath.join(directory, entry.name)
+                    forms.add_link(link)
                 elif entry.is_dir(follow_symlinks=False):
-                    directories.append(entry.path)
+                    directories.append(entry.name)
     except (FileNotFoundError, NotADirectoryError):
         return []
     except OSError as error:
@@ -588,37 +813,29 @@ def _scan_directory(
     return directories
 
 
-def _not_owned(directory: str, *, follow: bool) -> bool:
-    """The directory belongs to another user, by the uid `stat` reports (a FUSE file system
-    chooses what it reports: sshfs with `idmap=none` shows the remote uids). With `follow` a link
-    is judged by what it leads to (a relocated XDG home); without, a link is never another
-    user's: a real directory of a listing that was replaced by a link since is the user's doing.
-    What cannot be examined (a dead mount, `ENOTCONN`) is taken to be the user's, so that the
-    caller fails closed."""
+def _not_owned(anchor: _Dir) -> bool:
+    """The open directory belongs to another user, by the uid `fstat` reports (a FUSE file system
+    chooses what it reports: sshfs with `idmap=none` shows the remote uids). What cannot be
+    examined (a dead mount, `ENOTCONN`) is taken to be the user's, so that the caller fails
+    closed."""
     try:
-        found = Path(directory).stat(follow_symlinks=follow)
+        return anchor.uid() != os.getuid()
     except OSError:
         return False
-    return not stat.S_ISLNK(found.st_mode) and found.st_uid != os.getuid()
 
 
-def _not_the_users(directory: str, *, follow: bool = False) -> bool:
-    """The directory is neither owned by this user nor writable by them."""
-    return _not_owned(directory, follow=follow) and not os.access(directory, os.W_OK)
+def _not_the_users(anchor: _Dir) -> bool:
+    """The open directory is neither owned by this user nor writable by them."""
+    return _not_owned(anchor) and not anchor.access(os.W_OK)
 
 
 def _scan_sub(
-    directory: str,
-    *,
-    forms: list[DenyForm],
-    budget: _Budget,
-    skipped: list[str],
-    follow: bool = False,
+    anchor: _Dir, directory: str, *, forms: _Forms, budget: _Budget, skipped: list[str]
 ) -> list[str]:
-    """Scan a real hidden sub-directory of a home, skipping the cases in which there is nothing
-    to refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory
-    **the user does not own**; one they own that cannot be searched or listed (a mode `000`, a
-    FUSE mount of their own failing with `EIO`) refuses the home, because they can restore it
+    """List an open real directory below a home, skipping the cases in which there is nothing to
+    refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory **the
+    user does not own**; one they own that cannot be searched or listed (a mode `000`, a FUSE
+    mount of their own failing with `EIO`) refuses the home, because they can restore it
     (`chmod`, a remount) and a link inside, not followed while it was skipped, is live again.
 
     - **Not the user's and not searchable** (`EACCES` and no `x` for this user: a root-owned
@@ -630,68 +847,156 @@ def _scan_sub(
     - **Not the user's and a broken FUSE mount** (`EIO`, `ESTALE`, `ENODEV`: a mount made by
       another user, e.g. with `allow_other`): only its owner can remount it. A mount of the
       user's own fails closed, and so does `ENOTCONN` whoever mounted it (a dead mount cannot be
-      `stat`ed to show who owns it): `fusermount -u` clears it.
+      `fstat`ed to show who owns it): `fusermount -u` clears it.
 
-    Ownership is judged without following a link (`follow` is for a relocated XDG home, which
-    may be one): a directory of the listing that was replaced by a link since is not skipped.
-
-    A directory the user owns or can write, with `x` but not `r`, is not skipped either: a link
-    inside can be followed by name, and cannot be listed. The home itself never takes this
-    path. Each skip is appended to `skipped` (the caller logs it, once)."""
+    The owner and the access are those of the directory that was opened (`anchor`), the one
+    that was listed. A directory the user owns or can write, with `x` but not `r`, is not skipped
+    either: a link inside can be followed by name, and cannot be listed. Each skip is appended to
+    `skipped` (the caller logs it, once)."""
     try:
-        return _scan_directory(directory, hidden_only=False, forms=forms, budget=budget)
+        return _list_directory(anchor, directory, hidden_only=False, forms=forms, budget=budget)
     except _Unchecked as failure:
         cause = failure.cause
         if isinstance(cause, PermissionError):
-            denied = _not_the_users(directory, follow=follow) or (
-                _not_owned(directory, follow=follow) and not os.access(directory, os.X_OK)
-            )
+            denied = _not_the_users(anchor) or (_not_owned(anchor) and not anchor.access(os.X_OK))
         else:
-            denied = cause.errno in _FUSE_ERRORS and _not_owned(directory, follow=follow)
+            denied = cause.errno in _FUSE_ERRORS and _not_owned(anchor)
         if not denied:
             raise
-        skipped.append(f"{directory} is not listed for hidden links ({cause}): skipped")
+        skipped.append(f"{directory!r} is not listed for hidden links ({cause}): skipped")
         return []
 
 
+def _walk(
+    anchor: _Dir,
+    directory: str,
+    levels: int,
+    *,
+    forms: _Forms,
+    budget: _Budget,
+    skipped: list[str],
+    skip: frozenset[str] = frozenset(),
+) -> None:
+    """Scan the open directory, then each real directory in it, `levels` levels in all: with 1,
+    only the names directly in it. The paths in `skip` are not walked."""
+    names = _scan_sub(anchor, directory, forms=forms, budget=budget, skipped=skipped)
+    if levels > 1:
+        _descend(
+            anchor,
+            directory,
+            names,
+            levels - 1,
+            forms=forms,
+            budget=budget,
+            skipped=skipped,
+            record_swaps=True,
+            skip=skip,
+        )
+
+
+def _descend(
+    anchor: _Dir,
+    directory: str,
+    names: Sequence[str],
+    levels: int,
+    *,
+    forms: _Forms,
+    budget: _Budget,
+    skipped: list[str],
+    record_swaps: bool,
+    skip: frozenset[str] = frozenset(),
+) -> None:
+    """`_walk` each of `names`, real directories of the open `directory`, opened from its
+    descriptor without following a link."""
+    for name in names:
+        path = posixpath.join(directory, name)
+        if path in skip:
+            continue
+        child = _open_anchor(
+            anchor.fd,
+            name,
+            path,
+            follow=False,
+            forms=forms if record_swaps else None,
+            skipped=skipped,
+        )
+        if child is None:
+            continue
+        try:
+            _walk(child, path, levels, forms=forms, budget=budget, skipped=skipped, skip=skip)
+        finally:
+            child.close()
+
+
 _LOCAL_CHILDREN: Final = ("share", "state", "bin")
+# What the user deleted: the freedesktop trash keeps links nothing follows, and can be big.
+# Skipped like `~/.cache`, but only `~/.local/share/Trash` of a home as listed (a relocated data
+# home is not told, and a `Trash` anywhere else is walked).
+_TRASH: Final = "Trash"
 
 
-def _is_real_directory(path: str) -> bool:
+def _scan_hidden(
+    top: _Dir, home: str, name: str, forms: _Forms, budget: _Budget, skipped: list[str]
+) -> None:
+    """One real hidden directory of a home: `_MAX_DEPTH` levels of it, except `~/.local`, where
+    only `share`, `state` and `bin` are walked (as deep, counted from each): the rest of it is
+    programs and libraries, not configuration."""
+    path = posixpath.join(home, name)
+    anchor = _open_anchor(top.fd, name, path, follow=False, forms=forms, skipped=skipped)
+    if anchor is None:
+        return
     try:
-        return stat.S_ISDIR(os.lstat(path).st_mode)
-    except OSError:
-        return False
+        if name != ".local":
+            _walk(anchor, path, _MAX_DEPTH, forms=forms, budget=budget, skipped=skipped)
+            return
+        before = len(skipped)
+        names = _scan_sub(anchor, path, forms=forms, budget=budget, skipped=skipped)
+        listed = len(skipped) == before
+        if not listed and anchor.access(os.X_OK):
+            # Not listable (root's `--x`), but searchable: the user's own `bin`, `share` and
+            # `state` in it are reached by name, and a link in them is theirs. A link in their
+            # place is root's, not the user's to follow out.
+            names = list(_LOCAL_CHILDREN)
+        _descend(
+            anchor,
+            path,
+            [each for each in names if each in _LOCAL_CHILDREN],
+            _MAX_DEPTH,
+            forms=forms,
+            budget=budget,
+            skipped=skipped,
+            record_swaps=listed,
+            skip=frozenset({posixpath.join(path, "share", _TRASH)}),
+        )
+    finally:
+        anchor.close()
 
 
 def _scan_home(
     home: str,
     xdg_roots: Sequence[str],
-    forms: list[DenyForm],
+    forms: _Forms,
     budget: _Budget,
     skipped: list[str],
 ) -> None:
     """The scan `DenyRules._link_forms` describes."""
-    for hidden in _scan_directory(home, hidden_only=True, forms=forms, budget=budget):
-        name = posixpath.basename(hidden)
-        if name == ".cache":
-            continue
-        before = len(skipped)
-        children = _scan_sub(hidden, forms=forms, budget=budget, skipped=skipped)
-        if name == ".local":
-            if len(skipped) > before and os.access(hidden, os.X_OK):
-                # Not listable (root's `--x`), but searchable: the user's own `bin`, `share`
-                # and `state` in it are reached by name, and a link in them is theirs.
-                children = [
-                    path
-                    for path in (posixpath.join(hidden, each) for each in _LOCAL_CHILDREN)
-                    if _is_real_directory(path)
-                ]
-            for child in children:
-                if posixpath.basename(child) in _LOCAL_CHILDREN:
-                    _scan_sub(child, forms=forms, budget=budget, skipped=skipped)
+    top = _open_anchor(None, home, home, follow=True, forms=None)
+    if top is not None:
+        try:
+            hidden = _list_directory(top, home, hidden_only=True, forms=forms, budget=budget)
+            for name in hidden:
+                if name != ".cache":
+                    _scan_hidden(top, home, name, forms, budget, skipped)
+        finally:
+            top.close()
     for root in xdg_roots:
-        _scan_sub(root, forms=forms, budget=budget, skipped=skipped, follow=True)
+        anchor = _open_anchor(None, root, root, follow=True, forms=None)
+        if anchor is None:
+            continue
+        try:
+            _walk(anchor, root, _MAX_DEPTH, forms=forms, budget=budget, skipped=skipped)
+        finally:
+            anchor.close()
 
 
 @final
@@ -700,19 +1005,23 @@ class SkipLog:
     problem until its home is clean again. Meant to live as long as the service (a rules object
     is built per request) and used from worker threads and the event loop, hence the lock."""
 
-    __slots__ = ("_capped", "_lock", "_logged")
+    __slots__ = ("_capped", "_lock", "_logged", "links")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._logged: set[tuple[str, str]] = set()
         self._capped = False
+        self.links = LinkCache()  # the other state of the scans that lives as long as the service
 
     def record(self, home: str, messages: list[str]) -> None:
         """Log what is new in `messages` for `home`, and forget what no longer happens there, so
-        a home that recovers and fails again is logged again. At most `_MAX_LOGGED` are kept."""
+        a home that recovers and fails again is logged again. At most `_MAX_LOGGED` are kept;
+        past that one line says the rest are not logged, once, until room is free again."""
         current = {(home, message) for message in messages}
         with self._lock:
             self._logged -= {key for key in self._logged if key[0] == home and key not in current}
+            if len(self._logged) < _MAX_LOGGED:
+                self._capped = False  # room again: the next overflow is announced
             for key in sorted(current - self._logged):
                 if len(self._logged) < _MAX_LOGGED:
                     self._logged.add(key)
@@ -769,15 +1078,22 @@ class DenyRules:
         started is caught. The places looked at: the hidden entries of a home that are links
         (`~/.config -> ~/dotfiles/config`), and the **direct children** of each real hidden
         directory (`~/.local/bin -> ~/dotfiles/local/bin`, `~/.config/nvim -> ~/dotfiles/nvim`,
-        stow's default layout), of `~/.local/share`, `~/.local/state` and `~/.local/bin`, and of
-        a relocated XDG home; `~/.cache` is skipped. **Not covered:** a link deeper than that
-        (`~/.config/a/b -> elsewhere`): #180, D33 (11). Every name in those directories is
-        read (names only, no `stat` per entry) and only links are resolved, so the cost is one
-        `readdir` of each: a few milliseconds for a heavy home. A dangling link names a target
-        that does not exist yet: it is refused by the text of its target, which a grant could
-        otherwise create. More than `_MAX_ENTRIES` names or `_MAX_LINKS` links in a home, or a
-        directory that cannot be read (anything but "it is not there"), makes the home
-        **unchecked: every request inside it is refused** (`UNCHECKED_HOME`)."""
+        stow's default layout) and, below them, of each real directory down to `_MAX_DEPTH`
+        levels (`~/.config/a/b -> ~/dotfiles/a/b`, as stow makes with a folded package), of
+        `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
+        relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
+        `~/.local`. **Not covered:** a link more than `_MAX_DEPTH` levels below one of those
+        (`~/.config/a/b/c/d`, #192).
+        Every directory is opened once, without following a link (a directory swapped for a link
+        since it was listed is recorded as a link, never scanned through: #187); every name in
+        it is read (names only, no `stat` per entry) and only links are resolved, so the cost is
+        one `readdir` of each directory: a few milliseconds for a heavy home. A link whose target
+        contains the link's directory or a home (Wine's `z: -> /`) is left out (`_Forms`).
+        A dangling link names a target that does not exist yet: it is refused by the text of its
+        target, which a grant could otherwise create. More than `_MAX_ENTRIES` names or
+        `_MAX_LINKS` links in a home, or a directory that cannot be read (anything but "it is not
+        there"), makes the home **unchecked: every request inside it is refused**
+        (`UNCHECKED_HOME`)."""
         if self._snapshot is not None:
             return self._snapshot
         forms: list[DenyForm] = []
@@ -785,14 +1101,17 @@ class DenyRules:
         for home in self._home_paths:
             budget = _Budget()
             messages: list[str] = []
+            found = _Forms(self._homes, self._log.links)
             try:
-                _scan_home(home, self._xdg_roots, forms, budget, messages)
+                _scan_home(home, self._xdg_roots, found, budget, messages)
             except _Unchecked as failure:
                 # The directory is named in the journal only: the entry is fixed text (it reaches
                 # the model in the refusal, which names the rule and never a path).
-                messages.append(f"home {home} could not be checked for hidden links: {failure}")
+                messages.append(f"home {home!r} could not be checked for hidden links: {failure}")
                 for form in _forms_of("home", home):
                     unchecked.append((form.folded, UNCHECKED_HOME))
+            forms.extend(found.items)
+            messages.extend(found.ignored)
             self._log.record(home, messages)
         return tuple(forms), tuple(unchecked)
 
@@ -813,6 +1132,8 @@ class DenyRules:
         for form in forms:
             relation = _relation(form, folded, chain, identity)
             if relation is not None:
+                # Journal only: which link made the target protected (a refusal names the rule).
+                _LOG.info("refused as the target of the hidden link %r", form.origin)
                 return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)
         return None
 

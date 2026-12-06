@@ -4,7 +4,6 @@ import contextlib
 import logging
 import os
 import socket
-import stat
 from pathlib import Path
 
 import pytest
@@ -68,12 +67,19 @@ def remove_chain(parent: Path, name: str) -> None:
         os.close(here)
 
 
-def fail_listing(monkeypatch: pytest.MonkeyPatch, suffix: str, code: int) -> None:
-    """Make listing a directory whose path ends in `suffix` fail with `code`."""
+def _identity(place: Path | int) -> tuple[int, int]:
+    found = os.fstat(place) if isinstance(place, int) else place.stat()
+    return found.st_dev, found.st_ino
+
+
+def fail_listing(monkeypatch: pytest.MonkeyPatch, place: Path, code: int) -> None:
+    """Make listing the directory `place` (any way it is reached) fail with `code`. The scan
+    lists an open descriptor, so the directory is told by its identity."""
+    target = _identity(place)
     real = os.scandir
 
-    def broken(path: str) -> object:
-        if str(path).endswith(suffix):
+    def broken(path: int | str) -> object:
+        if isinstance(path, int) and _identity(path) == target:
             raise OSError(code, os.strerror(code))
         return real(path)
 
@@ -81,21 +87,40 @@ def fail_listing(monkeypatch: pytest.MonkeyPatch, suffix: str, code: int) -> Non
 
 
 def owned_by_someone_else(monkeypatch: pytest.MonkeyPatch, *places: Path) -> None:
-    """Make `os.stat` report another uid for each of `places`, and for a link to one **when it
-    follows the link**: a root-owned directory, which a test cannot create. What `lstat` says
-    about a link stays the user's."""
-    targets = {os.path.realpath(place) for place in places}
-    real = os.stat
+    """Make `os.fstat` and `os.lstat` report another uid for each of `places`: a root-owned
+    directory, which a test cannot create. The scan examines the directory it opened, by
+    descriptor, and by `lstat` of its name where the open failed or there is no `O_PATH`."""
+    targets = {_identity(place) for place in places}
+    real_fstat, real_lstat = os.fstat, os.lstat
 
-    def fake(path: str, *args: object, **kwargs: object) -> os.stat_result:
-        found = real(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through of the call
-        follows = kwargs.get("follow_symlinks", True)
-        if os.path.realpath(str(path)) in targets and (
-            follows or not stat.S_ISLNK(os.lstat(path).st_mode)
-        ):
+    def foreign(found: os.stat_result) -> os.stat_result:
+        if (found.st_dev, found.st_ino) in targets:
             fields = list(found)
             fields[4] = os.getuid() + 1  # st_uid
             return os.stat_result(fields)
         return found
 
-    monkeypatch.setattr(os, "stat", fake)
+    def fstat(fd: int) -> os.stat_result:
+        return foreign(real_fstat(fd))
+
+    def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
+        return foreign(real_lstat(path, *args, **kwargs))  # type: ignore[arg-type]  # pass-through
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def fail_opening(monkeypatch: pytest.MonkeyPatch, place: Path, code: int) -> None:
+    """Make opening the directory `place` (by its name in its parent, or by its path) fail with
+    `code`: a FUSE mount that fails at `opendir`, before there is a descriptor to list."""
+    target = _identity(place)
+    real = os.open
+
+    def broken(path: str, flags: int, *args: int, dir_fd: int | None = None) -> int:
+        opened = real(path, flags, *args, dir_fd=dir_fd)
+        if flags & os.O_DIRECTORY and _identity(opened) == target:
+            os.close(opened)
+            raise OSError(code, os.strerror(code))
+        return opened
+
+    monkeypatch.setattr(os, "open", broken)
