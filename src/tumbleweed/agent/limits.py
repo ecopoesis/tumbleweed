@@ -25,6 +25,7 @@ DEFAULT_TURN_OUTPUT_TOKENS: Final = TokenCount(16_000)
 
 MAX_ITERATIONS_CEILING: Final = 32
 MAX_REPLY_TIMEOUT_SECONDS: Final = 600
+MAX_PROMPT_WAIT_SECONDS: Final = 1800
 MAX_TOOL_CALLS_PER_ITERATION: Final = 16
 MAX_TOOL_INPUT_BYTES: Final = ByteCount(64 * 1024)
 MAX_TOOL_RESULT_BYTES: Final = ByteCount(16 * 1024)
@@ -42,7 +43,12 @@ class AgentLimits(BaseModel):
     max_turn_output_tokens: TokenCount = DEFAULT_TURN_OUTPUT_TOKENS
     """Output tokens (thinking included) over all the calls of one reply."""
     reply_timeout_seconds: int = Field(default=120, ge=1, le=MAX_REPLY_TIMEOUT_SECONDS)
-    """Wall-clock time of the whole reply, retries and tool calls included."""
+    """Wall-clock time of the whole reply, retries and tool calls included, except the time spent
+    waiting for the user to decide on a prompt (`prompt_wait_seconds`, D34)."""
+    prompt_wait_seconds: int = Field(default=300, ge=0, le=MAX_PROMPT_WAIT_SECONDS)
+    """How long, in all, the reply's deadline stands still while the user decides on prompts. Past
+    it, waiting counts against `reply_timeout_seconds` again, so a reply lasts at most the two
+    added up however many prompts the model raises. 0 turns the pause off."""
 
     @model_validator(mode="after")
     def _tokens_are_in_range(self) -> Self:

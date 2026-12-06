@@ -23,12 +23,14 @@ Limits (I9), each ending the reply with a `LimitError` whose message says which:
   this limit is about cost and time, not about size;
 - `MAX_REPLY_BYTES` of reply text, checked before each delta is passed on: the hard guarantee that
   a reply fits a transcript message (no number of tokens bounds bytes);
-- the reply timeout, around the whole run, tool calls included.
+- the reply timeout, around the whole run, tool calls included. The time a tool spends waiting for
+  the user on a trusted prompt (`waits_for_user`) does not count, up to `prompt_wait_seconds` in
+  all (D34); the user can cancel the reply at any time.
 """
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never, final
 
@@ -91,6 +93,45 @@ def _scrubbed(message: LlmMessage, before: int | None = None) -> LlmMessage:
 
 
 @final
+class _PromptPause:
+    """Holds a reply's deadline still while a tool waits for the user, within a budget (D34).
+
+    The deadline is moved out by the most the wait may last at its start, and back to what was
+    really used when it ends, so a reply never outlives `reply_timeout` plus the budget."""
+
+    def __init__(self, deadline: asyncio.Timeout, budget: float) -> None:
+        self._deadline = deadline
+        self._budget = budget
+        self._start_budget = budget
+
+    @property
+    def spent(self) -> float:
+        """Seconds the deadline has stood still so far."""
+        return self._start_budget - self._budget
+
+    @contextlib.contextmanager
+    def waiting(self, bound: float | None) -> Iterator[None]:
+        when = self._deadline.when()
+        if bound is None or when is None or self._budget <= 0:
+            yield
+            return
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        if when <= start:  # already due, only its callback has not run: nothing to extend
+            yield
+            return
+        extra = min(self._budget, bound)
+        self._deadline.reschedule(when + extra)
+        try:
+            yield
+        finally:
+            used = min(loop.time() - start, extra)
+            self._budget -= used
+            if not self._deadline.expired():
+                self._deadline.reschedule(when + used)
+
+
+@final
 class AgentLoop:
     def __init__(
         self,
@@ -125,14 +166,21 @@ class AgentLoop:
         `typed` says the user wrote `user_text`; a message the shell wrote from a canvas event is
         not kept across a fresh start (D26 (4))."""
         deadline = asyncio.timeout(self._limits.reply_timeout_seconds)
+        pause = _PromptPause(deadline, self._limits.prompt_wait_seconds)
         try:
             async with deadline:
-                return await self._run(history, user_text, on_text, deadline, typed)
+                return await self._run(history, user_text, on_text, deadline, pause, typed)
         except TimeoutError:
             if not deadline.expired():
                 raise
+            waited = round(pause.spent)
+            note = (
+                f" (not counting {waited} seconds spent waiting for you on prompts)"
+                if waited
+                else ""
+            )
             raise ReplyTimeoutError(
-                f"The reply took longer than {self._limits.reply_timeout_seconds} seconds "
+                f"The reply took longer than {self._limits.reply_timeout_seconds} seconds{note} "
                 "and was stopped."
             ) from None
 
@@ -142,6 +190,7 @@ class AgentLoop:
         user_text: str,
         on_text: Callable[[str], None],
         deadline: asyncio.Timeout,
+        pause: _PromptPause,
         typed: bool,
     ) -> str:
         turn = LlmMessage(role="user", content=(TextBlock(text=user_text),))
@@ -188,7 +237,7 @@ class AgentLoop:
                     if not calls:
                         raise ProviderError("The model asked for a tool but named none.")
                     assistant = LlmMessage(role="assistant", content=done.content)
-                    results, switch = await self._run_tools(calls)
+                    results, switch = await self._run_tools(calls, pause)
                     if switch is None:
                         messages.extend((assistant, results))
                     else:
@@ -248,7 +297,9 @@ class AgentLoop:
             return [turn, LlmMessage(role="assistant", content=calls), results]
         return [*(_scrubbed(message) for message in messages), assistant, results]
 
-    async def _run_tools(self, calls: list[ToolUseBlock]) -> tuple[LlmMessage, _Switch | None]:
+    async def _run_tools(
+        self, calls: list[ToolUseBlock], pause: _PromptPause
+    ) -> tuple[LlmMessage, _Switch | None]:
         results: list[ToolResultBlock] = []
         switch: _Switch | None = None
         for index, call in enumerate(calls):
@@ -267,7 +318,8 @@ class AgentLoop:
                 results.append(ToolResultBlock(tool_use_id=call.id, content=NOT_RUN, is_error=True))
                 continue
             generation = None if self._tasks is None else self._tasks.generation
-            outcome = await self._registry.call(call.name, call.input)
+            with pause.waiting(self._registry.user_wait_seconds(call.name)):
+                outcome = await self._registry.call(call.name, call.input)
             if self._tasks is not None and self._tasks.generation != generation:
                 fresh = self._tasks.last_switch_fresh or (switch is not None and switch.fresh)
                 switch = _Switch(index, fresh)

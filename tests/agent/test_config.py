@@ -76,6 +76,7 @@ class TestFile:
             max_iterations = 3
             max_turn_output_tokens = 1000
             reply_timeout_seconds = 30
+            prompt_wait_seconds = 45
             """
         )
 
@@ -86,6 +87,7 @@ class TestFile:
         )
         assert (config.effort, str(config.models.chat)) == ("low", "claude-haiku-5-5")
         assert (config.limits.max_iterations, config.limits.max_turn_output_tokens) == (3, 1000)
+        assert (config.limits.reply_timeout_seconds, config.limits.prompt_wait_seconds) == (30, 45)
 
     def test_the_environment_overrides_the_file(self) -> None:
         config = agent(

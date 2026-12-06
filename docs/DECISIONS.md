@@ -1354,7 +1354,7 @@ has no hook that grants. The symlink, swap-after-grant and outside-grant negativ
 model tools against a real daemon. **Not done.** #86 (which grant failed) is about `run_in_sandbox`:
 it goes with S20/S24, commented on the issue. Reads over 512 KiB and reading in windows are #154; a
 reply timeout that waits while the user decides (a 120 s reply timeout can run out during a long
-prompt) is #155. The development default of starting a broker on demand (`TUMBLEWEED_BROKER_SPAWN`)
+prompt) is #155 (done in D34). The development default of starting a broker on demand (`TUMBLEWEED_BROKER_SPAWN`)
 is off on the target: the S27 service must set it (#156). **Consequences.** After a restart the new
 task inherits the taint of the newest tagged turn's task, which may be more than the model's real
 lineage had (safe, and the model may then be unable to get the network until it starts a fresh
@@ -2879,3 +2879,33 @@ kiosk, never the session chosen last.
 stops being true. The image is a kiosk with a password chosen at its first boot and no network service: it is a
 development and demo VM, not a hardened appliance (the user can open a terminal by design, I1). The
 real-hardware bring-up (drivers, secure boot) is out of scope (PLAN backlog).
+
+## D34 — The reply deadline stands still while the user decides on a prompt, within a budget (2026-12-06, accepted)
+
+**Context.** `reply_timeout_seconds` (120 s) covers the whole reply, tool calls included, and
+`request_access` (D26) and `connect_tools` (D31) wait up to the broker's `PROMPT_WAIT` (150 s, D25)
+for the user. A slow decision failed the reply (#155), although the person was the one taking the
+time and the broker already bounds the prompt.
+
+**Decision.** (1) *Pause, not a longer deadline.* A tool registered with `waits_for_user=True`
+(`request_access`, `connect_tools`; it must also give its own `timeout_seconds`, which bounds one
+wait) runs with the reply's deadline held still: when it starts the deadline moves out by
+`min(budget left, the tool's timeout)`, and when it ends the deadline is set to the original plus
+the time actually used. Model time and every other tool still count in full, and the unused part of
+the extension is never kept, so a short prompt does not buy the model extra time. A fixed longer
+reply timeout was rejected because it would let a hung model run as long as a prompt may; a separate
+budget for the tool alone was rejected because the reply deadline would still fire around it.
+(2) *Bounded in total.* `AgentLimits.prompt_wait_seconds` (default 300, at most 1800, half an
+hour: longer is a stuck reply, not a decision; 0 turns the pause off) is the most the deadline stands still in all, over every prompt of one reply. When it is
+spent, waiting counts against `reply_timeout_seconds` again, so a reply lasts at most
+`reply_timeout_seconds + prompt_wait_seconds` and a model that raises prompt after prompt cannot
+hold a reply open (each prompt is also bounded by the broker, I9). The default is two prompts at
+the broker's longest wait. (3) *Cancel.* The pause does not touch cancellation: the user's cancel
+cancels the reply task and the pending wait with it (tested). (4) *No new trust.* The prompt, its
+decision and its timeout stay the broker's (D25); this only changes which clock the agent counts
+the wait on. **Tests** run on a virtual-time event loop (`tests/agent/test_reply_deadline.py`): a
+reply survives a prompt longer than the reply timeout; a non-prompt wait still times out; the
+deadline is pulled back when a prompt ends early; one prompt and several prompts are cut off at
+exactly `reply_timeout + prompt_wait`; cancel works mid-prompt; a registration test pins which
+tools pause. **Consequences.** A reply with prompts can take up to `prompt_wait_seconds` longer than
+`reply_timeout_seconds`; the UI shows no difference (it waits for the reply either way).

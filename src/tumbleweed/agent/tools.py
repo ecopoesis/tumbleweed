@@ -94,11 +94,16 @@ def _problems(error: ValidationError) -> str:
 @final
 class _Entry:
     def __init__(
-        self, spec: ToolSpec, invoke: Callable[[str], Awaitable[str]], timeout: float | None
+        self,
+        spec: ToolSpec,
+        invoke: Callable[[str], Awaitable[str]],
+        timeout: float | None,
+        waits_for_user: bool,
     ) -> None:
         self.spec = spec
         self.invoke = invoke
         self.timeout = timeout
+        self.waits_for_user = waits_for_user
 
 
 @final
@@ -117,10 +122,15 @@ class ToolRegistry:
         handler: Callable[[I], Awaitable[str]],
         *,
         timeout_seconds: float | None = None,
+        waits_for_user: bool = False,
     ) -> None:
         """Add a tool. The name must be new, and `input_model` must forbid extra fields.
 
-        `timeout_seconds` replaces the registry's for a tool that waits for a person."""
+        `timeout_seconds` replaces the registry's for a tool that waits for a person.
+        `waits_for_user` says the tool's time is spent on a trusted prompt: the loop pauses the
+        reply's deadline for it (D34); it needs a `timeout_seconds` of its own."""
+        if waits_for_user and timeout_seconds is None:
+            raise InvalidValueError(f"the tool {name} waits for the user and needs its own timeout")
         if name in self._entries:
             raise InvalidValueError(f"tool {excerpt(str(name))} is already registered")
         if len(self._entries) >= MAX_TOOLS:
@@ -133,10 +143,17 @@ class ToolRegistry:
             return await handler(input_model.model_validate_json(raw))
 
         spec = ToolSpec(name=str(name), description=description, input_schema=schema)
-        self._entries[str(name)] = _Entry(spec, invoke, timeout_seconds)
+        self._entries[str(name)] = _Entry(spec, invoke, timeout_seconds, waits_for_user)
 
     def specs(self) -> tuple[ToolSpec, ...]:
         return tuple(entry.spec for entry in self._entries.values())
+
+    def user_wait_seconds(self, name: str) -> float | None:
+        """The longest the tool `name` may wait for the user, or None if it is not such a tool."""
+        entry = self._entries.get(name)
+        if entry is None or not entry.waits_for_user:
+            return None
+        return entry.timeout
 
     async def call(self, name: str, tool_input: dict[str, JsonValue]) -> ToolOutcome:
         """Run the tool `name` on `tool_input`; see the module docstring for what is returned."""
