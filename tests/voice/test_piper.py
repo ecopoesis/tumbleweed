@@ -354,9 +354,11 @@ class TestBargeIn:
         thread.start()
         pids_file = Path(f"{model}.pids")
         deadline = time.monotonic() + 10
-        while not pids_file.exists() and time.monotonic() < deadline:
+        # The file exists as soon as it is opened and holds both pids only once it is written.
+        while (not pids_file.exists() or len(pids_file.read_text().split()) < 2) and (
+            time.monotonic() < deadline
+        ):
             time.sleep(0.005)
-        time.sleep(0.1)
         parent, child = (int(p) for p in pids_file.read_text().split())
         assert alive(parent)
         assert alive(child)

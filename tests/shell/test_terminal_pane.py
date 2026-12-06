@@ -611,7 +611,13 @@ class TestTheEmbeddedTerminal:
         assert pump_until(lambda: pane.child_pid is not None)
         pid = child_of(pane)
         home = tmp_path / HOSTILE_NAME
-        assert Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:2] == [b"/bin/sh", b"-l"]
+        # The child is forked before it execs: wait for the final cmdline, not the fork's copy.
+        login_argv = [b"/bin/sh", b"-l"]
+
+        def cmdline() -> list[bytes]:
+            return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:2]
+
+        assert pump_until(lambda: cmdline() == login_argv, timeout=DEADLINE), cmdline()
         assert Path(f"/proc/{pid}/cwd").resolve() == home.resolve()
         assert str(Path(f"/proc/{pid}/fd/0").readlink()).startswith("/dev/pts/")  # a terminal
         assert pump_until(lambda: focus_in(shell, pane))
@@ -641,14 +647,20 @@ class TestTheEmbeddedTerminal:
         assert pump_until(lambda: pane.child_pid is not None)
         pid = child_of(pane)
 
-        raw = Path(f"/proc/{pid}/environ").read_bytes()
-        environment = dict(
-            entry.decode().split("=", 1) for entry in raw.split(b"\0") if b"=" in entry
-        )
-
         settings = fake_settings(tmp_path)
         target = resolve_target(settings.account)
         expected = child_environment(settings.environment, target)
+
+        def read() -> tuple[bytes, dict[str, str]]:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+            return raw, dict(
+                entry.decode().split("=", 1) for entry in raw.split(b"\0") if b"=" in entry
+            )
+
+        # Until the exec the child still has the environment of the fork (ours, secret included):
+        # wait for the final one, then check it.
+        assert pump_until(lambda: read()[1] == expected, timeout=DEADLINE), read()[1]
+        raw, environment = read()
         assert environment == expected
         assert SECRET.encode() not in raw
         for name in SECRET_ENVIRONMENT:

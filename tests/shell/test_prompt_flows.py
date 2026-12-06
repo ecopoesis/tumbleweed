@@ -25,6 +25,7 @@ from tumbleweed.core.ids import RunId
 from tumbleweed.ipc.connection import Connection, RequestHandler
 from tumbleweed.ipc.messages import RequestBody, ResponseBody
 from tumbleweed.ipc.prompt_messages import ShowPrompt
+from tumbleweed.shell.viewmodel.prompts import PromptCard
 
 if TYPE_CHECKING:
     from tumbleweed.shell._gi import Gtk
@@ -166,19 +167,35 @@ class TestAGrant:
         self, build_prompt_shell: Builder
     ) -> None:
         shell = build_prompt_shell()
+        controller = shell.window.broker_prompts.controller
+        offered: list[bool] = []
+        real_offer = controller.offer
+
+        def recording(card: PromptCard, expires_in: float) -> bool:
+            taken = real_offer(card, expires_in)
+            current = controller.current  # offer presents at once: it is what is on screen
+            offered.append(taken and current is not None and current.prompt == card.prompt)
+            return taken
+
+        # The prompt may come and go between two looks of the pump on a slow host; what the test
+        # waits on is the record of its having been put up, not a poll that can miss it.
+        controller.offer = recording  # type: ignore[method-assign]  # a seam to record
         with live(
             shell, lambda c: replace_config(c, prompt_timeout=timedelta(milliseconds=300))
         ) as broker:
             pending = broker.submit(
                 broker.client.request_read(broker.task, RunId.new(), home_path(broker), "x")
             )
-            assert pump_until(lambda: shown(shell))
 
             outcome = broker.wait(pending)
 
+            assert pump_until(lambda: bool(offered))
+            assert offered == [True]  # it was shown, to nobody who answered
             assert not outcome.granted
             assert outcome.message == "the user did not answer in time"
-            assert pump_until(lambda: not shown(shell))  # ClosePrompt took it down
+            assert pump_until(
+                lambda: not shown(shell)
+            )  # down unanswered: ClosePrompt (the shell's timers are fake and never fire)
             assert not shell.window.prompt_banner.get_visible()
             assert shell.window.canvas.is_sensitive()
 
