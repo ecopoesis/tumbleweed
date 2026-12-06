@@ -2043,6 +2043,24 @@ class TestTheLinkCache:
         self.compare(world, log, ("repos", f"repos/{moved}", "d1", "d2", "d1/t", "d2/t"))
         assert self.rules(world, log).check(resolve(home / "repos")) is not None
 
+    @pytest.mark.parametrize("ending", ["/..", "/.", "/"])
+    def test_the_route_of_a_target_text_ending_in_dots_or_a_slash_is_the_real_path(
+        self, world: World, ending: str
+    ) -> None:
+        """The last name is `..`, `.` or empty: it names no component to test for being a link,
+        so the whole text is resolved (a lexical join would leave the `..` in the route)."""
+        from tumbleweed.broker.deny import LinkCache
+
+        (world.home / "proj" / "sub").mkdir(parents=True)
+        link = world.home / ".config" / "l"
+        link.symlink_to(str(world.home / "proj" / "sub") + ending)
+
+        route = LinkCache._route(str(link), {})  # noqa: SLF001  (the route is the subject)
+
+        assert route == os.path.realpath(link)
+        assert route is not None
+        assert ".." not in route.split("/")
+
     @pytest.mark.parametrize("moved", ["a", "b", "c"])
     def test_a_chain_of_three_links_with_any_part_moved_behind_a_compatibility_link(
         self, world: World, moved: str
