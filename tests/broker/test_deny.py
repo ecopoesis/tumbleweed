@@ -4318,6 +4318,33 @@ class TestLinksBelowLevelFour:
 
         assert relation_of(world, appdata / "f") == (self.HIDDEN, INSIDE)
 
+    @pytest.mark.parametrize("configured_through_the_link", [False, True])
+    def test_a_home_reached_through_a_linked_parent_skips_the_workspaces(
+        self, world: World, configured_through_the_link: bool
+    ) -> None:
+        """Silverblue: `/home -> /var/home`. The walk reaches the workspaces by one spelling and
+        the configuration names them by the other (either way round): by identity they are the
+        same directory, so a workspace link protects nothing and 5,000 of them lock nothing."""
+        alias = world.base / "alias"
+        alias.symlink_to(world.base)  # `alias/home` is `home`
+        workspaces = world.home / ".local" / "share" / "tumbleweed" / "workspaces"
+        workspace = workspaces / "tsk_1"
+        workspace.mkdir(parents=True)
+        shared = self.target(world, "ws")
+        for number in range(5000):
+            (workspace / f"l{number}").symlink_to(shared)
+        (workspace / "evil").symlink_to(world.home / "Documents")
+        named = alias / "home" / ".local" / "share" / "tumbleweed" / "workspaces"
+        if configured_through_the_link:  # the home is the real one, the configuration the link
+            context = context_for(world.base, unscanned=(str(named),))
+        else:  # the home is the link, the configuration the real path
+            context = context_for(alias, unscanned=(str(workspaces),))
+        rules = DenyRules.build(context)
+
+        assert rules.check(resolve(world.home / "Documents")) is None
+        assert rules.check(resolve(world.home / "Photos")) is None  # not locked
+        assert rules.check(resolve(shared / "f")) is None
+
     def test_the_brokers_directories_are_matched_by_identity_too(self, world: World) -> None:
         """The configured path may be a link to the directory (a data home reached through a
         link); a directory of the same name that is another one is still scanned."""
