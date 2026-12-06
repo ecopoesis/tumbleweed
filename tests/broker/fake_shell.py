@@ -20,9 +20,11 @@ from tumbleweed.ipc.prompt_messages import (
     ClosePrompt,
     DenyDecision,
     DenyReason,
+    NoticeShown,
     PromptAnswered,
     PromptClosed,
     PromptShown,
+    ShowNotice,
     ShowPrompt,
 )
 
@@ -36,6 +38,8 @@ class FakeShell:
     def __init__(self) -> None:
         self.shown: list[ShowPrompt] = []
         self.closed: list[PromptId] = []
+        self.notices: list[ShowNotice] = []
+        self.hang_notices = False  # a shell that takes notices and never answers
         self.busy = False
         self.delay = 0.0  # how long it takes to acknowledge a prompt it has taken
         self.fail_with: ErrorCode | None = None  # answer a prompt with this error instead
@@ -54,6 +58,11 @@ class FakeShell:
                 if self.delay:
                     await asyncio.sleep(self.delay)
                 return PromptShown(kind="prompt_shown")
+            case ShowNotice():
+                self.notices.append(request)
+                if self.hang_notices:
+                    await asyncio.Event().wait()
+                return NoticeShown(kind="notice_shown")
             case ClosePrompt():
                 self.closed.append(request.prompt)
                 self._closed_event.set()

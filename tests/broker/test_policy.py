@@ -55,12 +55,14 @@ from tumbleweed.broker import (
 )
 from tumbleweed.broker.policy import (
     BadExpiry,
+    NoticeReason,
     ScopeUnavailable,
     StaticDeny,
     TaintConflict,
     TaskEnded,
     TaskMismatch,
     Ungrantable,
+    tool_grant_notices,
 )
 from tumbleweed.core.errors import InvalidValueError
 from tumbleweed.core.ids import GrantId, RunId, TaskId, ToolId
@@ -1967,3 +1969,123 @@ class TestTheFileSystemCostOfADecisionDoesNotGrowWithTheGrants:
             return lambda: select_grants(task, run_context(), grants, rules=world.rules, now=NOW)
 
         assert self.calls_during(select_with()) == one
+
+
+class TestToolGrantNotices:
+    """What the user is told about a tool grant that exists and was not applied (#167)."""
+
+    def notices(
+        self, world: World, task: TaskState, run: RunContext, grants: list[Grant]
+    ) -> list[tuple[ToolId, NoticeReason]]:
+        selection = select_grants(task, run, grants, rules=world.rules, now=NOW)
+        return [(n.tool, n.reason) for n in tool_grant_notices(grants, selection, run, now=NOW)]
+
+    def grant(
+        self,
+        world: World,
+        tool: ToolId,
+        *,
+        path: Path | None = None,
+        content_hash: ContentHash = HASH_A,
+        now: dt.datetime = NOW,
+    ) -> ToolGrant:
+        return TestToolGrants().tool_grant(
+            world, tool, path=path, content_hash=content_hash, now=now
+        )
+
+    def test_a_new_version_is_told(self, world: World, task: TaskState) -> None:
+        tool = ToolId.new()
+        grant = self.grant(world, tool, content_hash=HASH_A)
+
+        found = self.notices(world, task, tool_run(tool, content_hash=HASH_B), [grant])
+
+        assert found == [(tool, NoticeReason.NEW_VERSION)]
+
+    def test_an_older_grant_is_no_news_when_this_version_is_granted_too(
+        self, world: World, task: TaskState
+    ) -> None:
+        (world.home / "Docs").mkdir(exist_ok=True)
+        tool = ToolId.new()
+        old = self.grant(world, tool, content_hash=HASH_A)
+        new = self.grant(world, tool, content_hash=HASH_B, path=world.home / "Docs")
+
+        found = self.notices(world, task, tool_run(tool, content_hash=HASH_B), [old, new])
+
+        assert found == []
+
+    @pytest.mark.parametrize(
+        "trigger", [RunTrigger.MODEL, RunTrigger.STATE_PATCH, RunTrigger.CONNECTION]
+    )
+    def test_a_run_the_user_did_not_start_is_told(
+        self, world: World, task: TaskState, trigger: RunTrigger
+    ) -> None:
+        tool = ToolId.new()
+        grant = self.grant(world, tool)
+
+        found = self.notices(world, task, run_context(trigger, tool=tool), [grant])
+
+        assert found == [(tool, NoticeReason.NOT_USER_TRIGGERED)]
+
+    def test_a_withheld_grant_is_told_as_a_taint_conflict(
+        self, world: World, task: TaskState
+    ) -> None:
+        tool = ToolId.new()
+        grant = self.grant(world, tool)
+        net_task = TaskState(task=task.task, taint=NET)
+
+        found = self.notices(world, net_task, tool_run(tool), [grant])
+
+        assert found == [(tool, NoticeReason.TAINT_CONFLICT)]
+
+    def test_a_grant_over_a_place_now_protected_is_told(
+        self, world: World, task: TaskState
+    ) -> None:
+        tool = ToolId.new()
+        grant = ToolGrant(
+            id=GrantId.new(),
+            capability=FsRead(path=StoredPath.record(resolve(world.home / ".ssh"))),
+            origin=GrantOrigin.PROMPT,
+            issued_at=NOW,
+            tool=tool,
+            content_hash=HASH_A,
+        )
+
+        found = self.notices(world, task, tool_run(tool), [grant])
+
+        assert found == [(tool, NoticeReason.PROTECTED_PLACE)]
+
+    def test_nothing_is_told_when_there_is_nothing_to_tell(
+        self, world: World, task: TaskState
+    ) -> None:
+        tool = ToolId.new()
+        grant = self.grant(world, tool)
+
+        applied = self.notices(world, task, tool_run(tool), [grant])
+        no_grant = self.notices(world, task, tool_run(tool), [])
+        other_tool = self.notices(world, task, tool_run(ToolId.new()), [grant])
+        no_binding = self.notices(world, task, run_context(RunTrigger.MODEL), [grant])
+        unbound_user = self.notices(world, task, run_context(RunTrigger.USER_EVENT), [grant])
+
+        assert applied == no_grant == other_tool == no_binding == unbound_user == []
+
+    def test_an_expired_grant_is_gone_and_says_nothing(self, world: World, task: TaskState) -> None:
+        tool = ToolId.new()
+        grant = self.grant(world, tool, now=NOW - 2 * MINUTE)
+        expired = ToolGrant.model_validate(grant.model_dump() | {"expires_at": NOW - MINUTE})
+
+        found = self.notices(world, task, tool_run(tool, content_hash=HASH_B), [expired])
+
+        assert found == []
+
+    def test_two_grants_skipped_for_one_reason_are_told_once(
+        self, world: World, task: TaskState
+    ) -> None:
+        (world.home / "Docs").mkdir(exist_ok=True)
+        tool = ToolId.new()
+        first = self.grant(world, tool)
+        second = self.grant(world, tool, path=world.home / "Docs")
+        run = run_context(RunTrigger.MODEL, tool=tool, content_hash=HASH_B)
+
+        found = self.notices(world, task, run, [first, second])
+
+        assert found == [(tool, NoticeReason.NOT_USER_TRIGGERED)]

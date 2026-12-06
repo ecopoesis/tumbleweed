@@ -2131,6 +2131,24 @@ task the network (the refusal says why and what to do). Revert is cheap but adds
 time; the 100-version cap is the bound. The `user_event` claim rests on the shell, as every
 decision of the chrome does.
 
+**Amendment (#167): the user is told when a tool grant that exists is not applied.** The broker,
+and only the broker, decides it, from the `select_grants` result of a run whose binding it verified
+(`policy.tool_grant_notices`): a grant for that tool, unexpired, that was skipped gives a notice with
+a closed reason, `new_version` (granted for another version, and this one has none of its own),
+`not_user_triggered` (the run is bound but a model, patch or connection started it), `taint_conflict`
+(withheld by I12) or `protected_place` (the granted place is now on the deny list). The broker sends
+`ShowNotice(task, tool, tool_name, reason)` over the owner's connection (the shell serves it, the
+broker refuses it, so no agent path makes one); the shell answers `NoticeShown`, shows **our own fixed
+sentence** per reason (no path, nothing about what the task read) and the tool's name from the
+broker's index, plain, capped and set apart as the tool's words (I5). A run with **no binding**
+(`run_code`, D30 (2)(c)) names no tool, so it tells nothing: that is the reading of "model-triggered
+run" in #167, since otherwise a notice for a tool with no grant, or one that names no tool, would
+fire on every model run. Rate: once per (tool, reason) per task (the task remembers 32, oldest
+forgotten), at most 4 notices in flight per connection, each with a 5 s timeout, never awaited on
+the run's path (a hanging shell or a failing sink never delays or fails a run), and the shell keeps
+the newest 4 without repeats. `SkipReason` is unchanged and the audit has no new entry: a notice is
+a display of a decision the broker already made, and grants nothing.
+
 
 ## D31 — Tool composition: the broker records every connection and decides it from its own records; values route in the UI runtime, files by a read-only mount, taint before anything flows, one trusted prompt for the one crossing v1 offers (2026-11-15, accepted)
 

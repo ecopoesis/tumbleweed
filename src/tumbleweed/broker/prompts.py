@@ -29,6 +29,7 @@ from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.model import PolicyModel
 from tumbleweed.broker.owner import Owner
 from tumbleweed.broker.paths import StoredPath
+from tumbleweed.broker.policy import ToolNotice
 from tumbleweed.core.ids import PromptId, RunId, TaskId, ToolId
 
 MAX_REASON_CHARS: Final = 500
@@ -174,3 +175,21 @@ class AutoDeny:
 
     def task_ended(self, owner: Owner, task: TaskId, /) -> int:
         return 0
+
+
+class NoticeInterface(Protocol):
+    """Tells the user something the broker decided (#167). Nothing is asked and nothing waits."""
+
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> None:
+        """Tell the user of `owner`'s connection that a grant of the tool was not applied. Never
+        blocks, never raises, and a notice that cannot be sent (no shell, too many in flight, a
+        shell that does not answer) is dropped: it must not delay or fail the run it is about."""
+        ...
+
+
+@final
+class NoNotices:
+    """The notice interface with nobody to tell."""
+
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> None:
+        return

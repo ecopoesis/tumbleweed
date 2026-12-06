@@ -34,11 +34,14 @@ from tumbleweed.ipc.messages import RequestBody, Response, ResponseBody
 from tumbleweed.ipc.prompt_messages import (
     AnswerPrompt,
     ClosePrompt,
+    NoticeShown,
     PromptClosed,
     PromptDecision,
     PromptShown,
+    ShowNotice,
     ShowPrompt,
 )
+from tumbleweed.shell.viewmodel.notices import NoticeController
 from tumbleweed.shell.viewmodel.prompts import PromptController, PromptView, card_of
 
 if TYPE_CHECKING:
@@ -93,8 +96,10 @@ class BrokerPrompts:
         scheduler: Scheduler,
         clock: Callable[[], float] = time.monotonic,
         titles: Callable[[TaskId], str | None] = lambda _task: None,
+        notices: NoticeController | None = None,
     ) -> None:
         self._titles = titles
+        self._notices = notices
         self.controller = PromptController(view, self._answered, scheduler, clock)
         self._dispatcher = dispatcher
         # Where each prompt came from, so that its answer goes back on that connection. Main thread.
@@ -125,6 +130,12 @@ class BrokerPrompts:
             case ClosePrompt():
                 await on_main_thread(self._dispatcher, lambda: self._withdraw(request.prompt))
                 return PromptClosed(kind="prompt_closed")
+            case ShowNotice():
+                if self._notices is None:
+                    raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "no place for a notice")
+                notices = self._notices
+                await on_main_thread(self._dispatcher, lambda: self._notice(notices, request))
+                return NoticeShown(kind="notice_shown")
             case _:
                 # The connection's role has already refused what the shell never serves.
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a shell request")
@@ -177,6 +188,10 @@ class BrokerPrompts:
             return False
         self._routes[card.prompt] = (connection, loop)
         return True
+
+    def _notice(self, notices: NoticeController, request: ShowNotice) -> None:
+        if not self._closed:
+            notices.offer(request)
 
     def _withdraw(self, prompt: PromptId) -> None:
         self._routes.pop(prompt, None)

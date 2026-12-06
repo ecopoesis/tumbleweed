@@ -167,6 +167,7 @@ from tumbleweed.broker.policy import (
     GrantSelection,
     Issued,
     NeedsPrompt,
+    NoticeReason,
     Refusal,
     ScopeUnavailable,
     StaticDeny,
@@ -179,6 +180,7 @@ from tumbleweed.broker.policy import (
     issue_grant,
     open_granted,
     select_grants,
+    tool_grant_notices,
 )
 from tumbleweed.broker.prompts import (
     Allowed,
@@ -186,6 +188,8 @@ from tumbleweed.broker.prompts import (
     DenialReason,
     Denied,
     GrantPrompt,
+    NoNotices,
+    NoticeInterface,
     NoUndoSubject,
     PromptAnswer,
     PromptInterface,
@@ -291,6 +295,7 @@ from tumbleweed.ipc.prompt_messages import (
     DenyDecision,
     PromptAnswered,
     PromptsCancelled,
+    ShowNotice,
     ShowPrompt,
 )
 from tumbleweed.ipc.tool_messages import (
@@ -379,6 +384,8 @@ type RateLimitReason = Literal["rate_limited", "rate_limited_connection"]
 values are the strings the audit has always carried."""
 MAX_TOOL_GRANTS: Final = 100
 """Stored tool grants (I9): beyond it the prompt no longer offers `tool` (D30 (8))."""
+MAX_NOTICES_PER_TASK: Final = 32
+"""Grant notices a task remembers sending: each (tool, reason) is told once (#167, I9)."""
 MAX_INSTANCES_PER_TASK: Final = 32
 """Stored tools a task has opened and may still name in a binding (D30 (4))."""
 MAX_SAVES_PER_TASK: Final = 20
@@ -499,6 +506,7 @@ class _Live:
     running: set["asyncio.Future[ResponseBody]"] = field(default_factory=set)
     instances: dict[ToolInstanceId, "_OpenedTool"] = field(default_factory=dict)
     connections: dict[ConnectionId, "_Connection"] = field(default_factory=dict)
+    told: dict[tuple[ToolId, NoticeReason], None] = field(default_factory=dict)  # #167, I9
     saves: int = 0  # saves, refinements and reverts this task has made (not inherited)
     root: TaskId | None = None  # the root of its context (None: itself), which holds the bit budget
 
@@ -774,6 +782,7 @@ class BrokerService:
         fs: FsWorker,
         sandbox: Sandbox,
         prompts: PromptInterface,
+        notices: NoticeInterface | None = None,
         environ: Mapping[str, str],
         snapshots: SnapshotManager,
         clock: Callable[[], datetime] = utc_now,
@@ -794,6 +803,7 @@ class BrokerService:
         self._fs = fs
         self._sandbox = sandbox
         self._prompts = prompts
+        self._notices: NoticeInterface = NoNotices() if notices is None else notices
         self._clock = clock
         self._deny = config.deny_context(environ)
         self._skip_log = SkipLog()  # one for all requests: a skipped directory is logged once
@@ -1072,7 +1082,7 @@ class BrokerService:
                 return self._answer_prompt(owner, request)
             case CancelPrompts():
                 return self._cancel_prompts(owner, request)
-            case ShowPrompt() | ClosePrompt() | Ping() | Echo():
+            case ShowPrompt() | ClosePrompt() | ShowNotice() | Ping() | Echo():
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a broker request")
             case _:
                 assert_never(request)
@@ -1294,6 +1304,28 @@ class BrokerService:
                 "the stored tool's handler run is not acceptable",
                 f"bound_{error.fault}",
             ) from None
+
+    def _tell_of_unapplied(
+        self, live: _Live, context: RunContext, selection: GrantSelection
+    ) -> None:
+        """Tell the user, once per (tool, reason) in a task, that a grant that exists for this
+        tool did not apply to this run (#167). The broker's own selection decides, the run is
+        never waited for, and a failure to tell is never the run's."""
+        try:
+            notices = tool_grant_notices(
+                self._grants_for(live), selection, context, now=self._now()
+            )
+            _tool, name = self._tool_of(live, context)
+            for notice in notices:
+                key = (notice.tool, notice.reason)
+                if key in live.told or name is None:
+                    continue
+                if len(live.told) >= MAX_NOTICES_PER_TASK:
+                    del live.told[next(iter(live.told))]
+                live.told[key] = None
+                self._notices.notify(live.owner, live.state.task, notice, name)
+        except Exception:  # noqa: BLE001  (a notice is never the run's failure)
+            _log.warning("a notice about a tool grant could not be sent", exc_info=True)
 
     @staticmethod
     def _tool_of(live: _Live, context: RunContext) -> tuple[ToolId | None, str | None]:
@@ -2951,6 +2983,7 @@ class BrokerService:
             selection = select_grants(
                 live.state, context, self._grants_for(live), rules=rules, now=self._now()
             )
+            self._tell_of_unapplied(live, context, selection)
             mounts = disjoint_mounts(
                 [
                     Mount(

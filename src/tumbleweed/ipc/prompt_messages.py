@@ -145,3 +145,35 @@ class PromptsCancelled(Response):
 
     kind: Literal["prompts_cancelled"]
     count: Annotated[int, Field(ge=0, le=64)]
+
+
+# --- notices (#167): the broker tells the user; nothing is asked --------------------------------
+
+GrantNoticeReason = Literal[
+    "new_version",  # the tool has a grant, for another version of it
+    "not_user_triggered",  # the run was not started by the user's own event
+    "taint_conflict",  # I12: withheld because of what the task already holds
+    "protected_place",  # the granted place is now on the deny list
+]
+"""Why a stored tool's grant was not applied to a run. The broker's own reading of its policy; the
+shell shows its own fixed sentence for each and nothing the model or the run said."""
+
+
+@final
+class ShowNotice(Request):
+    """Tell the user that a grant that exists for `tool` was not applied to a run of `task`.
+    Nothing is asked and nothing is answered but `NoticeShown`. `tool_name` is the tool's own text
+    from the broker's index: shown plain, capped and as the tool's, never as ours (I5)."""
+
+    kind: Literal["show_notice"]
+    task: TaskId
+    tool: ToolId
+    tool_name: Annotated[str, Field(min_length=1, max_length=64)]
+    reason: GrantNoticeReason
+
+
+@final
+class NoticeShown(Response):
+    """The shell has the notice (shown, or dropped as a repeat)."""
+
+    kind: Literal["notice_shown"]

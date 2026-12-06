@@ -1384,7 +1384,10 @@ Each invariant names where it is enforced. Reviews check every change against th
   buttons ignore input for the first 750 ms; at most one prompt is shown at a time, and
   prompts per task are rate-limited (beyond the limit, requests are auto-denied and the model
   is told why). Prompt IDs are unguessable and single-use. The broker accepts an answer only
-  from the connection it sent the prompt to.
+  from the connection it sent the prompt to. **Notices (#167, D30)**: when a grant the user gave a
+  stored tool is not applied to a run, the broker's own selection says so with a closed reason and
+  the chrome shows our fixed sentence for it plus the tool's name (plain, capped, labelled as the
+  tool's); only the broker sends one and it grants nothing.
   **The prompt (S18, D25).** `tumbleweed.shell.viewmodel.prompts.PromptController` (no GTK) holds
   the rules and `tumbleweed.shell.prompt_chrome.PromptBanner` draws them in the chrome region. *What
   is shown*: our heading, "From task ..." (and the tool's own name, when a verified binding names a stored tool: S24), one sentence

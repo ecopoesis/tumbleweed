@@ -39,6 +39,7 @@ from tumbleweed.shell.canvas_tools import CanvasTools
 from tumbleweed.shell.chat_panel import ChatPanel
 from tumbleweed.shell.chrome import ChromeRegion
 from tumbleweed.shell.dispatch import GlibDispatcher, GlibScheduler
+from tumbleweed.shell.notice_chrome import NoticeBanner
 from tumbleweed.shell.prompt_chrome import FilePicker, PromptBanner
 from tumbleweed.shell.prompt_guard import PromptGuard
 from tumbleweed.shell.speech_feed import SpeechFeed
@@ -217,12 +218,15 @@ class ShellWindow(Adw.ApplicationWindow):
         )
         self.prompt_banner = PromptBanner(self, self.prompt_guard, wiring.picker)
         self.chrome.append(self.prompt_banner)
+        self.notice_banner = NoticeBanner()  # what the broker tells the user (#167)
+        self.chrome.append(self.notice_banner)
         self.broker_prompts = BrokerPrompts(
             self.prompt_banner,
             GlibDispatcher(),
             wiring.scheduler,
             wiring.clock,
             (lambda _task: None) if tasks is None else tasks.title_of,
+            self.notice_banner.controller,
         )
         self.prompt_banner.bind(self.broker_prompts.controller)
         # The undo list (S21): in the chrome region, opened by the strip's button, the user's own
