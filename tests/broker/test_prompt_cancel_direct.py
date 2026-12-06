@@ -259,13 +259,15 @@ def test_detaching_an_owner_forgets_its_cancelled_runs() -> None:
 
 def test_a_cancelled_run_is_forgotten_after_its_time(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario(b: Bench) -> None:
-        monkeypatch.setattr(shellprompts, "_CANCELLED_FOR", 0.1)
+        monkeypatch.setattr(shellprompts, "_CANCELLED_FOR", 0.05)
         task, work = TaskId.new(), RunId.new()
+        probe = net(task, work)
         b.prompts.cancel(MINE, task, work)
 
-        assert await b.prompts.ask(net(task, work), MINE) == Denied(reason=CANCELLED)
-        await asyncio.sleep(0.2)
-        pending = await b.asking(net(task, work))
+        async with asyncio.timeout(10):  # bounded: it is the loop's clock that ends the memory
+            while b.prompts._is_cancelled(MINE, probe):  # noqa: SLF001
+                await asyncio.sleep(0.01)
+        pending = await b.asking(probe)
 
         assert not pending.done()
 

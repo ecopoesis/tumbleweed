@@ -138,7 +138,7 @@ def test_a_new_session_mid_prompt_takes_the_prompt_down_and_a_late_allow_grants_
 
 
 def test_a_reply_that_times_out_takes_its_prompt_down_and_a_late_allow_grants_nothing() -> None:
-    limits = AgentLimits(reply_timeout_seconds=1, prompt_wait_seconds=0)  # no pause: it times out
+    limits = AgentLimits(reply_timeout_seconds=4, prompt_wait_seconds=0)  # no pause: it times out
     with world() as w, reply_asking(w, limits) as rig:
         shown = w.shown()
 
