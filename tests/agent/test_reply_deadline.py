@@ -197,6 +197,20 @@ def test_a_prompt_longer_than_the_budget_is_charged_only_the_budget() -> None:
     assert virtual(scenario) == pytest.approx(105.0)
 
 
+def test_a_prompt_that_ends_inside_the_tools_bound_but_over_the_budget_is_capped() -> None:
+    rig = Rig(
+        [ask(), FakeTurn(chunks=("x",), hang=True)], waits=[25.0], reply_timeout=10, prompt_wait=20
+    )
+
+    async def scenario(loop: VirtualLoop) -> float:
+        with pytest.raises(ReplyTimeoutError):
+            await rig.reply()
+        return loop.now
+
+    # The prompt outlives the budget (cut at 10 + 20 = 30), so the reply ends there, not later.
+    assert virtual(scenario) == pytest.approx(30.0)
+
+
 def test_a_deadline_that_is_already_due_is_not_extended() -> None:
     rig = Rig([ask()], waits=[10.0], reply_timeout=5, prompt_wait=300)
 
