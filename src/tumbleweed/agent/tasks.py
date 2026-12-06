@@ -332,6 +332,9 @@ class TaskSession:
             future = self._link.submit(work, deadline=TASK_CALL_SECONDS)
         except BrokerUnavailableError:
             return  # the broker ends a task whose connection ends
+        except Exception:
+            logger.exception("could not ask the broker to end a task")
+            return
         future.add_done_callback(_log_end)
 
     def _notify_started(self, task: TaskId, title: str | None) -> None:

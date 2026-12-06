@@ -7,9 +7,12 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import final
 
+import pytest
+
 from tests.broker.fake_shell import FakeShell
 from tests.broker.rig import short_directory
 from tests.ipc.helpers import next_connection
+from tumbleweed.broker import shellprompts
 from tumbleweed.broker.capabilities import NetFull
 from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
@@ -55,9 +58,10 @@ async def _noop(request: RequestBody, connection: Connection, /) -> ResponseBody
 class Bench:
     """Two owners on one connection, which is enough: the owner is what separates them."""
 
-    def __init__(self, shell: FakeShell, prompts: ShellPrompts) -> None:
+    def __init__(self, shell: FakeShell, prompts: ShellPrompts, connection: Connection) -> None:
         self.shell = shell
         self.prompts = prompts
+        self.connection = connection
 
     async def asking(
         self, prompt: GrantPrompt, owner: Owner = MINE
@@ -80,7 +84,7 @@ async def bench() -> AsyncIterator[Bench]:
             connection = await next_connection(server)
             prompts.attach(MINE, connection)
             prompts.attach(OTHER, connection)
-            yield Bench(shell, prompts)
+            yield Bench(shell, prompts, connection)
             await prompts.close()
 
 
@@ -221,5 +225,48 @@ def test_a_task_ending_takes_down_its_prompts_of_every_run_and_no_other_tasks_or
         await asyncio.sleep(0.05)
         assert not elsewhere.done()
         assert not theirs.done()
+
+    run(scenario)
+
+
+def test_the_memory_of_cancelled_runs_is_bounded_per_owner_and_the_oldest_goes_first() -> None:
+    async def scenario(b: Bench) -> None:
+        task = TaskId.new()
+        runs = [RunId.new() for _ in range(33)]  # one more than the 32 an owner may have kept
+        for each in runs:
+            b.prompts.cancel(MINE, task, each)
+
+        assert await b.prompts.ask(net(task, runs[-1]), MINE) == Denied(reason=CANCELLED)  # kept
+        oldest = await b.asking(net(task, runs[0]))  # forgotten: asked as usual
+        assert not oldest.done()
+
+    run(scenario)
+
+
+def test_detaching_an_owner_forgets_its_cancelled_runs() -> None:
+    async def scenario(b: Bench) -> None:
+        task, work = TaskId.new(), RunId.new()
+        b.prompts.cancel(MINE, task, work)
+
+        b.prompts.detach(MINE)
+        b.prompts.attach(MINE, b.connection)  # a new connection, which gets the same number here
+        pending = await b.asking(net(task, work))
+
+        assert not pending.done()
+
+    run(scenario)
+
+
+def test_a_cancelled_run_is_forgotten_after_its_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario(b: Bench) -> None:
+        monkeypatch.setattr(shellprompts, "_CANCELLED_FOR", 0.1)
+        task, work = TaskId.new(), RunId.new()
+        b.prompts.cancel(MINE, task, work)
+
+        assert await b.prompts.ask(net(task, work), MINE) == Denied(reason=CANCELLED)
+        await asyncio.sleep(0.2)
+        pending = await b.asking(net(task, work))
+
+        assert not pending.done()
 
     run(scenario)

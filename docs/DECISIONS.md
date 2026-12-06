@@ -3017,13 +3017,17 @@ session", `start_task` and `end_task` end the task at once, so a later `cancel_p
 as `unknown_task` and the agent may not send one. `_apply_ended` therefore calls
 `PromptInterface.task_ended(owner, task)`, which ends every prompt the task has waiting, of any
 run, as `Denied(task_ended)` (a cancelled crossing is `crossing_cancelled`), sends `close_prompt`,
-and refuses a late answer. Owner-scoped like `cancel`. (6) *An answer that wins the race stays.* An Allow taken before the
+and refuses a late answer. Owner-scoped like `cancel`. (8) *A crossing prompt cannot be scoped to the run.* A `connect_tools`
+request carries no run, so the prompt has the broker's own `RunId`, and `cancel` ends the task's
+crossing prompts whatever the run. A cancel for reply R1 could thus end a crossing prompt of R2 only
+if R2 asked within the milliseconds the fire-and-forget cancel is in flight; the result is a denial
+(the safe side), and widening `ConnectTools` with a run for it was judged not worth a wire change. (6) *An answer that wins the race stays.* An Allow taken before the
 cancel is a grant, as before: the user did decide, and the cancel only ends what is still waiting.
 **Tests.** `tests/broker/test_prompt_cancel_direct.py` (`ShellPrompts` by itself: owner, task, run,
 crossing, the remembered run), `tests/broker/test_prompt_cancel.py` (real daemon and `FakeShell`:
 close sent, audit reason, late Allow refused and no grant row, another connection refused, answer
 before cancel unchanged, connection loss) and `tests/agent/test_abandoned_reply.py` (the whole
 chain: a user cancel, a reply timeout and a new session mid-prompt, a finished reply, a chat with no
-broker); the task-end cases are in `tests/broker/test_prompt_cancel.py` and the direct file.
+broker); the memory's bound, detach and expiry and the task-end cases are in `tests/broker/test_prompt_cancel.py` and the direct file.
 **Consequences.** One more request in the broker's set (`cancel_prompts`); `PromptInterface` gains
 `cancel`. The shell's prompt UI goes away at once when its reply or its task does, instead of up to 120 s later.

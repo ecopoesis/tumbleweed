@@ -13,6 +13,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+import pytest
+
 from tests.agent.broker_thread import BrokerThread
 from tests.agent.support import ManualDispatcher, Rig, make_rig
 from tests.broker.fake_shell import FakeShell, answer
@@ -24,8 +26,14 @@ from tumbleweed.agent.tasks import TaskSession
 from tumbleweed.agent.tools import ToolRegistry
 from tumbleweed.broker.audit import GrantDecision
 from tumbleweed.broker.client import BrokerClient
+from tumbleweed.core.ids import RunId, TaskId
 from tumbleweed.ipc.broker_messages import Refused
-from tumbleweed.ipc.prompt_messages import AllowDecision, PromptAnswered, ShowPrompt
+from tumbleweed.ipc.prompt_messages import (
+    AllowDecision,
+    PromptAnswered,
+    PromptsCancelled,
+    ShowPrompt,
+)
 
 WAIT = 15.0
 
@@ -144,7 +152,17 @@ def test_a_reply_that_times_out_takes_its_prompt_down_and_a_late_allow_grants_no
         assert w.decisions() == [("denied", "request_cancelled")]
 
 
-def test_an_answer_before_the_cancel_is_a_grant_and_a_reply_that_finishes_sends_no_cancel() -> None:
+def test_an_answer_before_the_cancel_is_a_grant_and_a_reply_that_finishes_sends_no_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[object] = []
+    real = BrokerClient.cancel_prompts
+
+    async def counting(self: BrokerClient, task: TaskId, run: RunId) -> PromptsCancelled:
+        sent.append((task, run))
+        return await real(self, task, run)
+
+    monkeypatch.setattr(BrokerClient, "cancel_prompts", counting)
     with world() as w, reply_asking(w) as rig:
         shown = w.shown()
         decision = AllowDecision(kind="allow", scope="task", picked=None)
@@ -158,6 +176,7 @@ def test_an_answer_before_the_cancel_is_a_grant_and_a_reply_that_finishes_sends_
         assert rig.last_reply()[0] == "done"
         assert w.grants() == 1
         assert w.shell.closed == []
+        assert sent == []  # a reply that finished has nothing to cancel
         assert w.decisions() == [("granted", None)]
 
 
