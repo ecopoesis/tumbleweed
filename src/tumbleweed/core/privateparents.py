@@ -14,6 +14,9 @@ descriptor of the level above, and opens it with `O_NOFOLLOW`:
 - A link, or anything that is not a directory, at a level this function creates or enters below
   that ancestor (a link planted between the `mkdir` and the open) is refused: the error is the
   `OSError` of the failed open (`ELOOP`, `ENOTDIR`), left to the caller to report in its own terms.
+- A umask that removes the owner's read bit (0o477 and the like) leaves a new level unreadable
+  before the `fchmod` can run, so the open fails with `EACCES`; no real umask does this and it
+  is refused rather than worked around.
 """
 
 import contextlib
@@ -46,8 +49,8 @@ def create_private_parents(path: Path) -> None:
                 # Made by someone else since we looked: not ours, so entered but not changed.
                 pass
             following = os.open(level.name, _STEP_FLAGS, dir_fd=current)
-            os.close(current)
-            current = following
+            old, current = current, following
+            os.close(old)
             if created:
                 os.fchmod(current, 0o700)
     finally:

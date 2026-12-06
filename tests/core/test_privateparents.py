@@ -178,3 +178,88 @@ def test_the_history_opener_refuses_a_linked_tumbleweed(tmp_path: Path) -> None:
 
     with pytest.raises(HistoryRefusedError):
         history_open(tmp_path / "tumbleweed" / "shell")
+
+
+def test_a_level_swapped_for_a_link_after_it_is_made_is_not_entered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Kills: opening each level by its full path instead of relative to the descriptor above.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real_mkdir = os.mkdir
+
+    def swapping(name: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        real_mkdir(name, mode, dir_fd=dir_fd)
+        if name == "a":
+            os.rename(name, "a.gone", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.symlink(elsewhere, name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", swapping)
+
+    with pytest.raises(OSError) as raised:  # noqa: PT011 - the errno is asserted next
+        create_private_parents(tmp_path / "a" / "b" / "leaf")
+
+    assert raised.value.errno in {errno.ELOOP, errno.ENOTDIR}
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_linked_deepest_existing_ancestor_is_followed(tmp_path: Path, umask: int) -> None:
+    # Pins the documented choice (a user's own link such as ~/.local is followed). Kills: opening
+    # the deepest existing ancestor with O_NOFOLLOW.
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+
+    create_private_parents(tmp_path / "link" / "a" / "leaf")
+
+    assert _mode(real / "a") == 0o700
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc/self/fd")
+class TestNoDescriptorLeaks:
+    @staticmethod
+    def _open_descriptors() -> int:
+        return len(list(Path("/proc/self/fd").iterdir()))
+
+    def test_a_successful_call_leaks_none(self, tmp_path: Path) -> None:
+        # Kills: dropping the close of each level's descriptor.
+        before = self._open_descriptors()
+        create_private_parents(tmp_path / "a" / "b" / "c" / "leaf")
+        assert self._open_descriptors() == before
+
+    def test_refused_calls_leak_none(self, tmp_path: Path) -> None:
+        (tmp_path / "file").write_text("x")
+        before = self._open_descriptors()
+        with pytest.raises(OSError):  # noqa: PT011 - any refusal
+            create_private_parents(tmp_path / "file" / "a" / "leaf")
+        (tmp_path / "x").mkdir()
+        (tmp_path / "x" / "real").mkdir()
+        (tmp_path / "x" / "link").symlink_to(tmp_path / "x" / "real")
+        create_private_parents(tmp_path / "x" / "link" / "a" / "leaf")  # followed, then closed
+        assert self._open_descriptors() == before
+
+
+def test_an_earlier_level_swapped_for_a_link_does_not_redirect_later_levels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Kills: opening a level by its full path (which walks the swapped link) instead of relative
+    # to the descriptor of the level above: `c` would be made in `elsewhere/b`.
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "b").mkdir(parents=True)
+    real_mkdir = os.mkdir
+
+    def swapping(name: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if name == "b":
+            os.rename("a", "a.gone", src_dir_fd=dir_fd2, dst_dir_fd=dir_fd2)
+            os.symlink(elsewhere, "a", dir_fd=dir_fd2)
+        real_mkdir(name, mode, dir_fd=dir_fd)
+
+    dir_fd2 = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    monkeypatch.setattr(os, "mkdir", swapping)
+    try:
+        create_private_parents(tmp_path / "a" / "b" / "c" / "leaf")
+    finally:
+        os.close(dir_fd2)
+
+    assert list((elsewhere / "b").iterdir()) == []
+    assert _mode(tmp_path / "a.gone" / "b" / "c") == 0o700

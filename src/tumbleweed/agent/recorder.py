@@ -45,6 +45,7 @@ from tumbleweed.agent.llm import (
     UsageUpdate,
 )
 from tumbleweed.core.ids import InvocationId, SessionId, TaskId
+from tumbleweed.core.privateparents import create_private_parents
 from tumbleweed.core.types import ByteCount, ModelName, ProviderRequestId
 
 logger = logging.getLogger(__name__)
@@ -96,8 +97,8 @@ class JsonlInvocationLog:
         if len(line) > MAX_RECORD_BYTES:  # not reachable with validated fields: a guard
             raise ValueError("invocation record over the size bound")
         with self._lock:
-            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._path.parent.chmod(0o700)  # only the user's, whatever it was before
+            create_private_parents(self._path)  # missing levels are 0700, none is a followed link
+            self._make_directory_private()
             self._rotate_if_large()
             flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
             descriptor = os.open(self._path, flags, 0o600)
@@ -108,6 +109,15 @@ class JsonlInvocationLog:
                 os.write(descriptor, line)  # one write: lines do not interleave
             finally:
                 os.close(descriptor)
+
+    def _make_directory_private(self) -> None:
+        # Opened without following a link at the directory, then set through the descriptor:
+        # only the user's, whatever it was before.
+        directory = os.open(self._path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(directory, 0o700)
+        finally:
+            os.close(directory)
 
     def _rotate_if_large(self) -> None:
         try:
