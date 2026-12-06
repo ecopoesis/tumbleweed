@@ -524,14 +524,15 @@ class _Budget:
 
 
 def _link_form(path: str) -> DenyForm | None:
-    # Resolved by the text of the path, after the listing that saw the link: a link replaced in
-    # between is looked at as it is now, which only adds or drops its own form (no directory is
-    # scanned through it), and the next check sees whatever came after.
     """The form of what the link at `path` points to. `ResolvedPath.resolve` follows it, also
     when the target does not exist yet (text of the target, no identity: a grant could create
     it later). Only where that refuses (a link loop, too many links, an invalid name) is the
     link read and its target made absolute against the link's directory and normalised, its
-    existing prefix resolved; if that fails too there is no form."""
+    existing prefix resolved; if that fails too there is no form.
+
+    It is resolved by the text of the path, after the listing that saw the link: a link replaced
+    in between is looked at as it is now, which only adds or drops its own form (no directory is
+    scanned through it), and the next check sees whatever came after."""
     try:
         resolved = ResolvedPath.resolve(path)
     except PathError:
@@ -551,7 +552,7 @@ class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error
     """A directory that could not be scanned: where, and why (an `OSError`, or the budget)."""
 
     def __init__(self, directory: str, cause: OSError) -> None:
-        super().__init__(f"{directory}: {cause}")
+        super().__init__(f"{directory!r}: {cause}")
         self.directory = directory
         self.cause = cause
 
@@ -603,7 +604,7 @@ class LinkCache:
     """Where each link of the homes led, kept across decisions: resolving a link costs about
     0.4 ms (a walk of its target), and a home-manager profile or a cursor theme has hundreds.
     Meant to live as long as the service, like `SkipLog`; used from several threads, hence the
-    lock; at most `_MAX_CACHED` links are kept (the oldest go first).
+    lock; at most `_MAX_CACHED` links are kept (the oldest inserted goes first: FIFO, not LRU).
 
     An entry is served only while the link and what it leads to look as they did: the link's
     device, inode and change time (`lstat`; a change of the modification time changes it too),
@@ -711,7 +712,7 @@ class _Forms:
         wide = len(form.folded)
         if any(scope[:wide] == form.folded for scope in self._scopes(posixpath.dirname(link))):
             self.ignored.append(
-                f"{link} leads to a place that contains it or the home: not treated as a "
+                f"{link!r} leads to a place that contains it or the home: not treated as a "
                 "protected target"
             )
             return
@@ -763,7 +764,7 @@ def _open_anchor(
         if follow and error.errno == errno.ENOTDIR:
             return None
         if error.errno in _FUSE_ERRORS and skipped is not None and _foreign_by_name(parent, target):
-            skipped.append(f"{path} is not listed for hidden links ({error}): skipped")
+            skipped.append(f"{path!r} is not listed for hidden links ({error}): skipped")
             return None
         if follow or error.errno not in (errno.ELOOP, errno.ENOTDIR):
             raise _Unchecked(path, error) from error
@@ -859,7 +860,7 @@ def _scan_sub(
             denied = cause.errno in _FUSE_ERRORS and _not_owned(anchor)
         if not denied:
             raise
-        skipped.append(f"{directory} is not listed for hidden links ({cause}): skipped")
+        skipped.append(f"{directory!r} is not listed for hidden links ({cause}): skipped")
         return []
 
 
@@ -871,9 +872,10 @@ def _walk(
     forms: _Forms,
     budget: _Budget,
     skipped: list[str],
+    skip: frozenset[str] = frozenset(),
 ) -> None:
     """Scan the open directory, then each real directory in it, `levels` levels in all: with 1,
-    only the names directly in it."""
+    only the names directly in it. The paths in `skip` are not walked."""
     names = _scan_sub(anchor, directory, forms=forms, budget=budget, skipped=skipped)
     if levels > 1:
         _descend(
@@ -885,6 +887,7 @@ def _walk(
             budget=budget,
             skipped=skipped,
             record_swaps=True,
+            skip=skip,
         )
 
 
@@ -898,12 +901,13 @@ def _descend(
     budget: _Budget,
     skipped: list[str],
     record_swaps: bool,
+    skip: frozenset[str] = frozenset(),
 ) -> None:
     """`_walk` each of `names`, real directories of the open `directory`, opened from its
     descriptor without following a link."""
     for name in names:
         path = posixpath.join(directory, name)
-        if path.endswith(_TRASH):
+        if path in skip:
             continue
         child = _open_anchor(
             anchor.fd,
@@ -916,15 +920,16 @@ def _descend(
         if child is None:
             continue
         try:
-            _walk(child, path, levels, forms=forms, budget=budget, skipped=skipped)
+            _walk(child, path, levels, forms=forms, budget=budget, skipped=skipped, skip=skip)
         finally:
             child.close()
 
 
 _LOCAL_CHILDREN: Final = ("share", "state", "bin")
-# What the user deleted: the freedesktop trash keeps links it would no longer follow, and can be
-# big. Skipped like `~/.cache`; a relocated data home is not told from its path.
-_TRASH: Final = "/.local/share/Trash"
+# What the user deleted: the freedesktop trash keeps links nothing follows, and can be big.
+# Skipped like `~/.cache`, but only `~/.local/share/Trash` of a home as listed (a relocated data
+# home is not told, and a `Trash` anywhere else is walked).
+_TRASH: Final = "Trash"
 
 
 def _scan_hidden(
@@ -958,6 +963,7 @@ def _scan_hidden(
             budget=budget,
             skipped=skipped,
             record_swaps=listed,
+            skip=frozenset({posixpath.join(path, "share", _TRASH)}),
         )
     finally:
         anchor.close()
@@ -1073,9 +1079,8 @@ class DenyRules:
         levels (`~/.config/a/b -> ~/dotfiles/a/b`, as stow makes with a folded package), of
         `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
         relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
-        `~/.local`. **Not
-        covered:** a link more than `_MAX_DEPTH` levels below one of those (`~/.config/a/b/c/d`,
-        #192).
+        `~/.local`. **Not covered:** a link more than `_MAX_DEPTH` levels below one of those
+        (`~/.config/a/b/c/d`, #192).
         Every directory is opened once, without following a link (a directory swapped for a link
         since it was listed is recorded as a link, never scanned through: #187); every name in
         it is read (names only, no `stat` per entry) and only links are resolved, so the cost is
@@ -1099,7 +1104,7 @@ class DenyRules:
             except _Unchecked as failure:
                 # The directory is named in the journal only: the entry is fixed text (it reaches
                 # the model in the refusal, which names the rule and never a path).
-                messages.append(f"home {home} could not be checked for hidden links: {failure}")
+                messages.append(f"home {home!r} could not be checked for hidden links: {failure}")
                 for form in _forms_of("home", home):
                     unchecked.append((form.folded, UNCHECKED_HOME))
             forms.extend(found.items)
@@ -1125,7 +1130,7 @@ class DenyRules:
             relation = _relation(form, folded, chain, identity)
             if relation is not None:
                 # Journal only: which link made the target protected (a refusal names the rule).
-                _LOG.info("refused as the target of the hidden link %s", form.origin)
+                _LOG.info("refused as the target of the hidden link %r", form.origin)
                 return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)
         return None
 

@@ -1987,7 +1987,7 @@ class TestTheLinkCache:
         assert found is not None
         assert str(link) not in describe(StaticDeny(entry=found.entry, relation=found.relation))
         lines = [r.getMessage() for r in caplog.records if "hidden link" in r.getMessage()]
-        assert lines == [f"refused as the target of the hidden link {link}"] * 2
+        assert lines == [f"refused as the target of the hidden link {str(link)!r}"] * 2
 
     def test_many_links_are_resolved_once_not_per_decision(
         self, world: World, resolved: list[str]
@@ -2045,6 +2045,38 @@ class TestTheTrashIsNotWalked:
         (share / "l").symlink_to(target)
 
         assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_trash_directory_of_another_place_is_walked(self, world: World) -> None:
+        """Only `~/.local/share/Trash` of a home is skipped, not the same suffix elsewhere: a
+        relocated data home outside the home, which ends in `/.local/share`, is walked whole."""
+        target = world.home / "code" / "proj"
+        target.mkdir(parents=True)
+        moved = world.base / "x" / ".local" / "share"
+        (moved / "Trash").mkdir(parents=True)
+        (moved / "Trash" / "l").symlink_to(target)
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=world.context.config_home,
+            data_home=str(moved),
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+
+        assert DenyRules.build(context).check(resolve(target / "f")) is not None
+
+    def test_a_name_with_a_control_character_cannot_forge_a_journal_line(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        target = world.home / "code"
+        target.mkdir()
+        link = world.home / ".config" / "a\nWARNING forged"
+        link.symlink_to(target)
+
+        with caplog.at_level("INFO", logger="tumbleweed.broker.deny"):
+            world.rules.check(resolve(target / "f"))
+
+        assert all("\n" not in r.getMessage() for r in caplog.records)
 
     def test_the_same_link_beside_the_trash_is_followed(self, world: World) -> None:
         target = world.home / "code" / "proj"
