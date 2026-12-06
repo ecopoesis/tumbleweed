@@ -740,8 +740,9 @@ target requires Landlock, so `SandboxPolicy.require_landlock` is true unless you
 and a kernel without it refuses to run anything. Docker Desktop's kernel has none (#44): there
 the Landlock tests skip with the kernel's answer, and a script of yours that runs a sandbox
 there must set `require_landlock=False`, after which each result says `hardening.landlock` is
-`unavailable`. In CI (an Ubuntu kernel) the Landlock tests are required, and the log of the Linux
-job lists each one as run (`-v -rP`); a local `TUMBLEWEED_CI=1 scripts/test-linux` on Docker
+`unavailable`. In CI (an Ubuntu kernel) the Landlock tests are required, and the Linux job's
+verbose smoke step lists each one as run (`-v -rP`); a local
+`TUMBLEWEED_CI=1 scripts/test-linux` on Docker
 Desktop fails exactly those (`TestWithLandlock` in `tests/sandbox/test_landlock.py`) and, on
 Apple silicon, the few tests of x86-only ABIs (skipped there with that reason), which is the guard
 working.
