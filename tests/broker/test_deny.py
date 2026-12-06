@@ -2677,14 +2677,82 @@ class TestLinksThatLeadToTheWholeFileSystem:
 
     def test_a_hidden_link_to_a_home_folder_elsewhere_still_protects_it(self, world: World) -> None:
         """The exception is by location, never by target: `~/.config/autostart -> ~/Desktop`
-        makes a `.desktop` file written there run at login."""
+        makes a `.desktop` file written there run at login, beside a real prefix whose own
+        `Desktop` link is left out."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
         (world.home / "Desktop").mkdir()
+        (drive_c / "users" / "u" / "Desktop").symlink_to(world.home / "Desktop")
         (world.home / ".config" / "autostart").symlink_to(world.home / "Desktop")
-        user = world.home / ".wine" / "drive_c" / "users" / "u"  # no `dosdevices`: no prefix
-        user.mkdir(parents=True)
-        (user / "Desktop").symlink_to(world.home / "Desktop")
 
         assert relation_of(world, world.home / "Desktop" / "a.desktop") == (self.HIDDEN, INSIDE)
+
+    @pytest.mark.parametrize("name", ["AppData", "Startup", "Desktop"])
+    def test_a_link_in_a_prefix_that_is_not_a_user_folder_of_the_home_is_a_target(
+        self, world: World, name: str
+    ) -> None:
+        """`users/u/AppData -> ~/dotfiles/x` (Windows programs read plugins from it, and Wine
+        runs `Startup` items), and a `Desktop` that does not lead to a folder of the home, keep
+        their targets protected."""
+        drive_c = self.wine(world)
+        user = drive_c / "users" / "u"
+        user.mkdir(parents=True)
+        target = world.home / "dotfiles" / "x"
+        target.mkdir(parents=True)
+        (user / name).symlink_to(target)
+
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+        assert relation_of(world, world.home / "dotfiles") == (self.HIDDEN, ANCESTOR)
+
+    def test_a_link_with_another_name_to_a_home_folder_is_a_target(self, world: World) -> None:
+        """The name is checked as well as the target: `AppData -> ~/Documents` is not one of the
+        links Wine makes."""
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (drive_c / "users" / "u" / "AppData").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_user_folder_link_into_a_hidden_folder_is_a_target(self, world: World) -> None:
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / ".stuff").mkdir()
+        (drive_c / "users" / "u" / "Documents").symlink_to(world.home / ".stuff")
+
+        assert relation_of(world, world.home / ".stuff" / "f") is not None
+
+    def test_the_names_of_the_user_folders_are_compared_folded(self, world: World) -> None:
+        drive_c = self.wine(world)
+        (drive_c / "users" / "u").mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (drive_c / "users" / "u" / "DOCUMENTS").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Documents" / "f") is None
+
+    @pytest.mark.parametrize("marker", ["link", "file", "missing"])
+    def test_a_dosdevices_that_is_not_a_directory_makes_no_prefix(
+        self, world: World, marker: str
+    ) -> None:
+        prefix = world.home / ".wine"
+        user = prefix / "drive_c" / "users" / "u"
+        user.mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (user / "Documents").symlink_to(world.home / "Documents")
+        if marker == "link":
+            (prefix / "dosdevices").symlink_to(world.home / "Documents")
+        elif marker == "file":
+            (prefix / "dosdevices").touch()
+
+        assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_directory_between_drive_c_and_the_user_is_not_users(self, world: World) -> None:
+        drive_c = self.wine(world)
+        (drive_c / "other" / "u").mkdir(parents=True)
+        (world.home / "Documents").mkdir(exist_ok=True)
+        (drive_c / "other" / "u" / "Documents").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Documents" / "f") == (self.HIDDEN, INSIDE)
 
     def test_the_link_is_named_once_in_the_journal(
         self, world: World, caplog: pytest.LogCaptureFixture

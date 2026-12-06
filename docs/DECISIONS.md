@@ -2828,10 +2828,17 @@ Four levels is where the cases #192 names are: stow `--no-folding` trees
 ~/code/plugin`). Wine's user-folder links (`~/.wine/drive_c/users/<u>/Documents -> ~/Documents`,
 and Desktop, Downloads, Music, Pictures, Videos, Templates: winecfg makes them in a stock prefix)
 are also at level 4, but lead to the user's files, so they are **left out** like `z:` (below),
-only for links directly in `<prefix>/drive_c/users/<u>` where `<prefix>` holds a real `dosdevices`
-directory, **by location and never by target**: a rule that left out links to the home's folders
-would drop `~/.config/autostart -> ~/Desktop` and let a `.desktop` file written there run at login
-(a hidden link elsewhere to `~/Desktop` still protects it, tested). Not walking a prefix's `drive_c`
+only for a link **named as Wine names them** (`Desktop`, `Documents`, `Downloads`, `Music`,
+`Pictures`, `Videos`, `Templates`, and the older `My Documents`, `My Music`, `My Pictures`, `My
+Videos`; compared folded, they are Windows names), directly in `<prefix>/drive_c/users/<u>` where
+`<prefix>` holds a real `dosdevices` directory (a link or a file is no marker), **and leading to a
+home or a visible folder directly in one**. By location, name and target together, never by
+target alone: a rule that left out links to the home's folders would drop `~/.config/autostart ->
+~/Desktop` and let a `.desktop` file written there run at login (a hidden link elsewhere to
+`~/Desktop` still protects it, tested). Any other link in the user directory is a target as
+any other: `AppData -> ~/dotfiles/wine-appdata` is where Windows programs read plugins from, and
+Wine runs the `Startup` items of the prefix at boot. A user folder that Wine links to a place
+outside the home (`~/Documents` itself a link to `/data/docs`) stays protected, which fails closed. Not walking a prefix's `drive_c`
 at all would also work and save its names, but would drop links in it that three levels already
 saw; the exception is the smaller change. **Not covered (a link there leaves its target grantable):** a link at level 5 or deeper:
 `~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, a

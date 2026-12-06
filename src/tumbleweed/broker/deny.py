@@ -678,15 +678,39 @@ class LinkCache:
         return form
 
 
-def _in_wine_user_folder(directory: str) -> bool:
-    """`directory` is `<prefix>/drive_c/users/<user>` of a Wine prefix (it holds `dosdevices`,
-    a real directory). Wine makes `Desktop`, `Documents`, `Downloads`, ... there as links to the
-    same folders of the home; they lead to the user's files, not to configuration, and protecting
-    them would refuse every grant on those folders."""
-    users, name = posixpath.split(directory)
+# What Wine makes in `drive_c/users/<user>`, as links to the home's own folders (winecfg, shell32;
+# the `My ...` names are older prefixes'). Compared folded: they are Windows names.
+_WINE_USER_FOLDERS: Final = frozenset(
+    fold_name(name)
+    for name in (
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Music",
+        "Pictures",
+        "Videos",
+        "Templates",
+        "My Documents",
+        "My Music",
+        "My Pictures",
+        "My Videos",
+    )
+)
+
+
+def _in_wine_user_folder(link: str) -> bool:
+    """`link` is one of the user-folder links of a Wine prefix: named as Wine names them, directly
+    in `<prefix>/drive_c/users/<user>`, where `<prefix>` holds `dosdevices` as a real directory.
+    They lead to the user's files, not to configuration, and protecting them would refuse every
+    grant on those folders. Any other link there (`AppData`, which Windows programs read their
+    plugins from and Wine runs `Startup` items of) is a link like any other."""
+    directory, name = posixpath.split(link)
+    users, user = posixpath.split(directory)
     drive, users_name = posixpath.split(users)
     prefix, drive_name = posixpath.split(drive)
-    if not name or users_name != "users" or drive_name != "drive_c" or not prefix:
+    if not user or users_name != "users" or drive_name != "drive_c" or not prefix:
+        return False
+    if fold_name(name) not in _WINE_USER_FOLDERS:
         return False
     try:
         return stat.S_ISDIR(os.lstat(posixpath.join(prefix, "dosdevices")).st_mode)
@@ -728,8 +752,17 @@ class _Forms:
             self._scoped[directory] = tuple(scopes)
         return self._scoped[directory]
 
+    def _is_home_folder(self, form: DenyForm) -> bool:
+        """The form is a home or a visible folder directly in one (a Wine user folder leads there;
+        `Desktop -> ~/dotfiles/x` does not, and one into a hidden folder never does)."""
+        return any(
+            form.folded == home
+            or (form.folded[:-1] == home and not form.folded[-1].startswith("."))
+            for home in self.homes
+        )
+
     def add(self, form: DenyForm, link: str) -> None:
-        if _in_wine_user_folder(posixpath.dirname(link)):
+        if _in_wine_user_folder(link) and self._is_home_folder(form):
             self.ignored.append(
                 f"{link!r} is a Wine user-folder link (a shortcut to your own folders): "
                 "not treated as a protected target"

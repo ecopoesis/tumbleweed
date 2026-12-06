@@ -660,10 +660,11 @@ u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 4096 li
 it looks at. The journal names the cause; move a ccache or maildir tree out of your hidden
 folders (or deeper than four levels below one), or reduce the links, and the block ends. Looking
 costs a few milliseconds per decision once the rules are built (7 ms on a developer home of
-5,000 names, about 3 ms more than the three-level walk did; building them adds about 20 ms). A link to `/` or to a folder that holds your home
-(Wine's `~/.wine/dosdevices/z:`) is left out, so that it does not block everything, and so are
-Wine's user-folder links (`~/.wine/drive_c/users/<you>/Documents -> ~/Documents`), which lead to
-your own files; the journal names them. Root's own (`~/.docker` after `sudo docker
+5,000 names, about 3 ms more than the three-level walk did; building them adds about 20 ms).
+A link to `/` or to a folder that holds your home (Wine's `~/.wine/dosdevices/z:`) is left out, so
+that it does not block everything, and so are Wine's own user-folder links
+(`~/.wine/drive_c/users/<you>/Documents -> ~/Documents`, and Desktop, Downloads, Music, ...), which
+lead to your own files; the journal names them. Root's own (`~/.docker` after `sudo docker
 login`) is left out of the scan.
 
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own
