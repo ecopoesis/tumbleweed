@@ -29,34 +29,35 @@ def can_search_denied_directories() -> bool:
 
 def remove_chain(parent: Path, name: str) -> None:
     """Remove a chain of directories of any depth (what a test left that `shutil.rmtree` cannot
-    take: it recurses). Independent of the code under test, so a failing test leaves nothing."""
+    take: it recurses). Independent of the code under test, so a failing test leaves nothing.
+    Holds one descriptor at a time, whatever the depth (a soft limit of 1024 is common)."""
     try:
-        top = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        here = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         return
+    names: list[str] = []
+    current = name
     try:
-        trail: list[tuple[int, str]] = []
-        here = top
-        current = name
-        while True:
+        while True:  # down: open the child, then close the parent; remember only the names
             try:
                 child = os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=here)
             except OSError:
                 break
-            trail.append((here, current))
-            here, current = child, ""
+            os.close(here)
+            here = child
+            names.append(current)
             with os.scandir(here) as scan:
-                names = [entry.name for entry in scan]
-            if not names:
+                entries = [entry.name for entry in scan]
+            if not entries:
                 break
-            current = names[0]
-        os.close(here) if trail else None
-        for opened, each in reversed(trail):
-            os.rmdir(each, dir_fd=opened)
-            if opened != top:
-                os.close(opened)
+            current = entries[0]
+        for each in reversed(names):  # up: step to the parent, then remove the child by name
+            above = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=here)
+            os.close(here)
+            here = above
+            os.rmdir(each, dir_fd=here)
     finally:
-        os.close(top)
+        os.close(here)
 
 
 def fail_listing(monkeypatch: pytest.MonkeyPatch, suffix: str, code: int) -> None:

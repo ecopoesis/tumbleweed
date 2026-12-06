@@ -1,6 +1,7 @@
 """Copying, restoring, removing and measuring trees through descriptors (S21, I11)."""
 
 import os
+import resource
 import stat
 import time
 from pathlib import Path
@@ -788,3 +789,18 @@ def test_a_file_that_grows_while_it_is_copied_is_stopped_at_the_cap_chunk_by_chu
 
     assert caught.value.fault is SnapshotFault.TOO_MANY_BYTES
     assert len([n for n in reads if n]) <= 4  # stopped near the cap, not at the end of the file
+
+
+@pytest.mark.linux  # macOS resolves a chain that deep in quadratic time
+def test_remove_chain_needs_a_constant_number_of_descriptors(tmp_path: Path) -> None:
+    parent = tmp_path / "p"
+    parent.mkdir()
+    chain(parent, "deep", 1500)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))  # fewer than there are levels
+    try:
+        remove_chain(parent, "deep")
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    assert list(parent.iterdir()) == []
