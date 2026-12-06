@@ -645,9 +645,12 @@ default (closed).
 entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to (for the
 links it looks at: those in your home and up to four levels below each hidden directory, such as
 `~/.config/nvim/lua/plugins/x.lua`, `~/.vim/pack/<x>/start/<plugin>` or
-`~/.local/share/applications`; `~/.cache` and `~/.local/share/Trash` are never read, the other
-folders of `~/.local` are listed one level only, and deeper links are not followed, which includes
-`~/.config/nvim/pack/<x>/start/<plugin>` and links inside a linked folder), nor to a folder that
+`~/.local/share/applications`, and up to eight levels in the narrow parts of the tree, such as
+`~/.config/nvim/pack/<x>/start/<plugin>` or a CrossOver bottle (a directory with more than 24
+folders of its own, from the third level on, is not entered below, which is how a package cache
+stays cheap); `~/.cache` and `~/.local/share/Trash` are never read, the other folders of
+`~/.local` are listed one level only, and links in the places not entered, or below the eighth
+level, or inside a linked folder, are not followed), nor to a folder that
 contains such a target: if `~/.local/bin/tool` is a
 link to `~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because
 a grant of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even
@@ -660,8 +663,11 @@ that has died, or any dead mount) blocks grants anywhere in your home until you 
 u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 4096 links in the places
 it looks at. The journal names the cause; move a ccache or maildir tree out of your hidden
 folders (or deeper than four levels below one), or reduce the links, and the block ends. Looking
-costs a few milliseconds per decision once the rules are built (7 ms on a developer home of
-5,000 names, about 3 ms more than the three-level walk did; building them adds about 20 ms).
+costs a few milliseconds per decision once the rules are built (about 12 ms on a developer home of
+5,000 names, 5 ms of them for the levels past the fourth, against 7 ms before those were read;
+building the rules adds about 20 ms). The folders where Tumbleweed keeps its task workspaces and its
+own data are not read for links: a tool cannot protect or lock anything by making a link in its
+workspace.
 A link to `/` or to a folder that holds your home (Wine's `~/.wine/dosdevices/z:`) is left out, so
 that it does not block everything, and so are Wine's own user-folder links
 (`~/.wine/drive_c/users/<you>/Documents -> ~/Documents`, and Desktop, Downloads, Music, ...), which

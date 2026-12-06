@@ -330,6 +330,11 @@ class BrokerConfig:
                 extra.append(ExtraDeny(label=label[:64], path=path))
         if len(extra) > _MAX_EXTRA:
             raise InvalidValueError("too many extra deny entries")
+        # The sandbox's /workspace is a directory of the workspaces: a link a tool makes there is
+        # not the user's (D33 (11), #211), and the broker's own data is not configuration
+        unscanned = [str(self.workspaces_directory), str(self.broker_directory)]
+        if self.snapshots.btrfs_directory is not None:
+            unscanned.append(str(self.snapshots.btrfs_directory))
         base = self.deny
         return DenyContext(
             homes=base.homes,
@@ -341,6 +346,7 @@ class BrokerConfig:
             tmux_tmpdir=base.tmux_tmpdir,
             uid=base.uid,
             extra=tuple(extra),
+            unscanned=tuple(unscanned),
         )
 
 

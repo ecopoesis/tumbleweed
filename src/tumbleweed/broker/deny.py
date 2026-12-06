@@ -31,14 +31,16 @@ held under `/System/Volumes/Data`, where the data volume is mounted and from whe
 Cost. `check` and `check_text` are not pure: each reads the names in the directories of every
 home that can hold a link out of the hidden namespace (`DenyRules._link_forms`, D33 (11)): the
 home, and each real hidden directory (not `~/.cache`; of `~/.local` only `share`, `state` and
-`bin`) down to `_MAX_DEPTH` (4) levels, so `~/.config/a/b/c/d` is looked at and
-`~/.config/a/b/c/d/e` is not. Names only (`os.scandir` of a directory opened once, no `stat` per
-entry): a decision costs 24 ms on a developer home (5,000 names; 21 ms at three levels) and
-59 ms on a fake heavy one (16,000 names: 200 apps in `~/.config`, Steam, a cargo registry; 42 ms at
-three levels), and the caps are 100,000 names and 4096 links per home and check. A home that
-cannot be read, or is over a cap, refuses every request inside it. A link deeper than that is not
-followed. The name cap counts every name read, regular files at the deepest level too: it bounds
-the `readdir` work, and the deepest level is where most names are.
+`bin`) down to `_MAX_DEPTH` (4) levels, and to `_DEEP_DEPTH` (8) below those through narrow
+directories only (`~/.config/nvim/pack/x/start/plugin`; `_walk`). Names only (`os.scandir` of a
+directory opened once, no `stat` per entry): a decision, rules built and checked, costs 29 ms
+on a developer home (5,000 names, 3,000 of them below level 4; 25 ms before #203) and 59 ms on a
+fake heavy one (16,000 names: 200 apps in `~/.config`, Steam, a cargo registry), and the caps are
+100,000 names and 4096 links per home and check (and shares of their own below level 4: they stop
+that walk and refuse nothing).
+A home that cannot be read, or is over a cap of levels 1 to 4, refuses every request inside
+it. A link deeper than that is not followed. The name cap counts every name read, regular files at
+the deepest level too: it bounds the `readdir` work, and the deepest level is where most names are.
 
 Limits.
 
@@ -56,6 +58,7 @@ Limits.
 
 import contextlib
 import errno
+import itertools
 import logging
 import os
 import platform
@@ -63,11 +66,11 @@ import posixpath
 import pwd
 import stat
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Final, NamedTuple, Self, final
+from typing import Annotated, Final, Literal, NamedTuple, Self, final
 
 from pydantic import Field
 
@@ -343,6 +346,9 @@ class DenyContext(PolicyModel):
     tmux_tmpdir: AbsoluteText | None = None
     uid: Annotated[int, Field(ge=0, le=2**32 - 1)] = Field(default_factory=os.getuid)
     extra: Annotated[tuple[ExtraDeny, ...], Field(max_length=_MAX_EXTRA)] = ()
+    # Directories the scan for hidden links never enters: what a sandboxed tool writes in
+    # (the broker's workspaces) and the broker's own data. A link there is not the user's (#211).
+    unscanned: Annotated[tuple[AbsoluteText, ...], Field(max_length=_MAX_EXTRA)] = ()
 
     @classmethod
     def for_current_user(
@@ -517,13 +523,89 @@ def _forms_of(label: str, literal: str) -> tuple[DenyForm, ...]:
 
 
 class _Budget:
-    """What one check of one home may read: names and links (`_MAX_ENTRIES`, `_MAX_LINKS`)."""
+    """What one check of one home may read: names and links (`_MAX_ENTRIES`, `_MAX_LINKS`), and
+    apart from those, for the levels below `_MAX_DEPTH`, shares that stop that walk and refuse
+    nothing (D33 (11)). Names: one for each directory at `app_level` (`app_*`: `~/.config/nvim`,
+    `~/.local/share/wineprefixes/<prefix>`) and at `part_level` (`part_*`), where `~/.local` is
+    one level lower because its apps are, one for each hidden directory of the home (`deep_*`)
+    and one for the home (`home_*`). Links: one for each directory at level 2 (`links_*`:
+    `~/.local/share/icons`), each hidden directory and the home. `unscanned` are the directories
+    never walked, at any level, and `unscanned_ids` the same by identity."""
 
-    __slots__ = ("entries", "links")
+    __slots__ = (
+        "app_entries",
+        "app_level",
+        "app_stopped",
+        "deep_entries",
+        "deep_links",
+        "entries",
+        "home_entries",
+        "home_links",
+        "home_stopped",
+        "links",
+        "links_stopped",
+        "links_taken",
+        "part_entries",
+        "part_level",
+        "part_stopped",
+        "stopped",
+        "unscanned",
+        "unscanned_ids",
+    )
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        unscanned: frozenset[str] = frozenset(),
+        unscanned_ids: frozenset[tuple[int, int]] = frozenset(),
+    ) -> None:
         self.entries = 0
         self.links = 0
+        self.unscanned = unscanned
+        self.unscanned_ids = unscanned_ids
+        self.deep_entries = 0
+        self.deep_links = 0
+        self.stopped = False
+        self.app_level = _APP_LEVEL
+        self.part_level = _PART_LEVEL
+        self.app_entries = 0
+        self.app_stopped = False
+        self.part_entries = 0
+        self.part_stopped = False
+        self.links_taken = 0
+        self.links_stopped = False
+        self.home_entries = 0
+        self.home_links = 0
+        self.home_stopped = False
+
+    def begin_hidden(self, offset: int = 0) -> None:
+        """A new hidden directory of the home: its own shares of the deep walk, whose apps are
+        `offset` levels lower (`~/.config/nvim` is at level 2, `~/.local/share/nvim/mason` at 3)."""
+        self.deep_entries = self.deep_links = 0
+        self.stopped = False
+        self.app_level = _APP_LEVEL + offset
+        self.part_level = _PART_LEVEL + offset
+
+    def deep_closed(self) -> bool:
+        return (
+            self.stopped
+            or self.app_stopped
+            or self.part_stopped
+            or self.links_stopped
+            or self.home_stopped
+        )
+
+
+def _identities(paths: Iterable[str]) -> frozenset[tuple[int, int]]:
+    """(device, inode) of each of `paths` that exists (a link followed: it is the directory the
+    path names now that counts)."""
+    found: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            info = os.stat(path)  # noqa: PTH116  (a name; the result is two numbers)
+        except OSError:
+            continue
+        found.add((info.st_dev, info.st_ino))
+    return frozenset(found)
 
 
 def _link_form(path: str) -> DenyForm | None:
@@ -568,7 +650,23 @@ _MAX_LOGGED: Final = 1024  # problems a `SkipLog` remembers having logged, in al
 
 _DIRECTORY: Final = os.O_DIRECTORY | os.O_CLOEXEC
 _O_PATH: Final = getattr(os, "O_PATH", None)  # Linux: a descriptor that needs no permission
-_MAX_DEPTH: Final = 4  # levels below each hidden directory whose names are read (see _link_forms)
+_MAX_DEPTH: Final = 4  # levels below each hidden directory always read (see _link_forms)
+# Below `_MAX_DEPTH`, to `_DEEP_DEPTH` levels, nothing is entered under a directory (from level
+# `_GATE_FROM` on) with more than `_MAX_FANOUT` real subdirectories. The names and links read there
+# have shares (`_Budget`): of the directory at level 2 and at level 3, of the hidden directory, of
+# the home. Past one the deep walk stops there and refuses nothing: D33 (11).
+_DEEP_DEPTH: Final = 8
+_MAX_FANOUT: Final = 24
+_APP_LEVEL: Final = 2  # the level of the directories that have a share of their own
+_PART_LEVEL: Final = 3  # the level of the directories that have a deep share of their own
+_GATE_FROM: Final = 3  # the first level whose width closes the deep walk below it (`_walk`)
+_MAX_DEEP_ENTRIES: Final = 20_000  # names, for each hidden directory of the home
+_MAX_DEEP_APP: Final = 8_000  # names, for each directory at level 2
+_MAX_DEEP_PART: Final = 4_000  # names, for each directory at level 3
+_MAX_DEEP_APP_LINKS: Final = 256  # links, for each directory at level 2
+_MAX_DEEP_HOME: Final = 100_000  # names, for the home
+_MAX_DEEP_HIDDEN_LINKS: Final = 1024  # links, for each hidden directory of the home
+_MAX_DEEP_LINKS: Final = 2048  # links, for the home (what the link cache is made room for)
 
 
 class _Dir(NamedTuple):
@@ -604,8 +702,8 @@ class LinkCache:
     """Where each link of the homes led, kept across decisions: resolving a link costs about
     0.4 ms (a walk of its target), and a home-manager profile or a cursor theme has hundreds.
     Meant to live as long as the service, like `SkipLog`; used from several threads, hence the
-    lock; at most `_MAX_LINKS` links per home of the rules are kept (the oldest inserted goes first:
-    FIFO, not LRU), which bounds the memory (D33 (11)).
+    lock; at most `_MAX_LINKS` + `_MAX_DEEP_LINKS` links per home of the rules are kept (the
+    oldest inserted goes first: FIFO, not LRU), which bounds the memory (D33 (11)).
 
     An entry is served only while the link and what it leads to look as they did: the link's
     device, inode and change time (`lstat`; a change of the modification time changes it too),
@@ -732,7 +830,9 @@ class _Forms:
     def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache, limit: int) -> None:
         self.homes = homes
         self.cache = cache
-        self.limit = limit  # links the cache may keep: `_MAX_LINKS` for each home of the rules
+        self.limit = (
+            limit  # links the cache may keep: `_MAX_LINKS` and `_MAX_DEEP_LINKS` for each home
+        )
         self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
         self._routes: dict[str, str] = {}  # the directories of targets, resolved once
         self.items: list[DenyForm] = []
@@ -850,8 +950,26 @@ def _open_anchor(
     return None
 
 
+class _DeepStop(Exception):  # noqa: N818  (a condition of a scan, not an error to report)
+    """The names or links read past `_MAX_DEPTH` reached a cap in `directory`: a share of the
+    directory that holds it, of its hidden directory or of the home. Not an `_Unchecked`: it
+    refuses nothing, and `_walk` is the only place that catches it."""
+
+    def __init__(
+        self, directory: str, what: str, scope: Literal["app", "part", "links", "hidden", "home"]
+    ) -> None:
+        super().__init__(f"{directory!r}: too many {what} below level {_MAX_DEPTH}")
+        self.scope = scope
+
+
 def _list_directory(
-    anchor: _Dir, directory: str, *, hidden_only: bool, forms: _Forms, budget: _Budget
+    anchor: _Dir,
+    directory: str,
+    *,
+    hidden_only: bool,
+    forms: _Forms,
+    budget: _Budget,
+    deep: bool = False,
 ) -> list[str]:
     """Collect the forms of the links directly in the open directory (only the hidden names if
     `hidden_only`); the names of the real directories found are returned. A directory that is
@@ -861,16 +979,59 @@ def _list_directory(
         raise _Unchecked(directory, PermissionError(errno.EACCES, "cannot be read"))
     try:
         with os.scandir(anchor.fd) as listing:  # `fd` is set when `listable`
-            for entry in listing:
-                budget.entries += 1
-                if budget.entries > _MAX_ENTRIES:
-                    raise _Unchecked(directory, OSError(errno.E2BIG, "too many names"))
+            if deep:
+                # All or nothing: what a directory below `_MAX_DEPTH` contributes does not depend
+                # on the order the file system lists it in (`_descend` goes in name order), so
+                # a decision with a warm cache and one with a cold cache see the same.
+                found = list(
+                    itertools.islice(
+                        listing,
+                        min(
+                            _MAX_DEEP_ENTRIES - budget.deep_entries,
+                            _MAX_DEEP_APP - budget.app_entries,
+                            _MAX_DEEP_PART - budget.part_entries,
+                            _MAX_DEEP_HOME - budget.home_entries,
+                        )
+                        + 1,
+                    )
+                )
+                links = sum(each.is_symlink() for each in found)
+                if budget.app_entries + len(found) > _MAX_DEEP_APP:
+                    raise _DeepStop(directory, "names", "app")
+                if budget.part_entries + len(found) > _MAX_DEEP_PART:
+                    raise _DeepStop(directory, "names", "part")
+                if budget.deep_entries + len(found) > _MAX_DEEP_ENTRIES:
+                    raise _DeepStop(directory, "names", "hidden")
+                if budget.links_taken + links > _MAX_DEEP_APP_LINKS:
+                    raise _DeepStop(directory, "links", "links")
+                if budget.deep_links + links > _MAX_DEEP_HIDDEN_LINKS:
+                    raise _DeepStop(directory, "links", "hidden")
+                if budget.home_links + links > _MAX_DEEP_LINKS:
+                    raise _DeepStop(directory, "links", "home")
+                if budget.home_entries + len(found) > _MAX_DEEP_HOME:
+                    raise _DeepStop(directory, "names", "home")
+                budget.deep_entries += len(found)
+                budget.app_entries += len(found)
+                budget.part_entries += len(found)
+                budget.links_taken += links
+                budget.home_links += links
+                budget.home_entries += len(found)
+                budget.deep_links += links
+                entries: Iterable[os.DirEntry[str]] = found
+            else:
+                entries = listing
+            for entry in entries:
+                if not deep:
+                    budget.entries += 1
+                    if budget.entries > _MAX_ENTRIES:
+                        raise _Unchecked(directory, OSError(errno.E2BIG, "too many names"))
                 if hidden_only and not entry.name.startswith("."):
                     continue
                 if entry.is_symlink():
-                    budget.links += 1
-                    if budget.links > _MAX_LINKS:
-                        raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
+                    if not deep:
+                        budget.links += 1
+                        if budget.links > _MAX_LINKS:
+                            raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
                     link = posixpath.join(directory, entry.name)
                     forms.add_link(link)
                 elif entry.is_dir(follow_symlinks=False):
@@ -899,7 +1060,13 @@ def _not_the_users(anchor: _Dir) -> bool:
 
 
 def _scan_sub(
-    anchor: _Dir, directory: str, *, forms: _Forms, budget: _Budget, skipped: list[str]
+    anchor: _Dir,
+    directory: str,
+    *,
+    forms: _Forms,
+    budget: _Budget,
+    skipped: list[str],
+    deep: bool = False,
 ) -> list[str]:
     """List an open real directory below a home, skipping the cases in which there is nothing to
     refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory **the
@@ -923,7 +1090,9 @@ def _scan_sub(
     either: a link inside can be followed by name, and cannot be listed. Each skip is appended to
     `skipped` (the caller logs it, once)."""
     try:
-        return _list_directory(anchor, directory, hidden_only=False, forms=forms, budget=budget)
+        return _list_directory(
+            anchor, directory, hidden_only=False, forms=forms, budget=budget, deep=deep
+        )
     except _Unchecked as failure:
         cause = failure.cause
         if isinstance(cause, PermissionError):
@@ -939,60 +1108,140 @@ def _scan_sub(
 def _walk(
     anchor: _Dir,
     directory: str,
-    levels: int,
+    level: int,
     *,
     forms: _Forms,
     budget: _Budget,
     skipped: list[str],
     skip: frozenset[str] = frozenset(),
+    narrow: bool = True,
 ) -> None:
-    """Scan the open directory, then each real directory in it, `levels` levels in all: with 1,
-    only the names directly in it. The paths in `skip` are not walked."""
-    names = _scan_sub(anchor, directory, forms=forms, budget=budget, skipped=skipped)
-    if levels > 1:
-        _descend(
-            anchor,
-            directory,
-            names,
-            levels - 1,
-            forms=forms,
-            budget=budget,
-            skipped=skipped,
-            record_swaps=True,
-            skip=skip,
-        )
+    """Scan the open directory, which is at `level` (1: the names directly in the hidden
+    directory), then each real directory in it. Down to `_MAX_DEPTH` every directory is entered
+    and any failure refuses the home. Below that (to `_DEEP_DEPTH`) a directory is entered only
+    if no directory above it from level `_GATE_FROM` on has more than `_MAX_FANOUT` real
+    subdirectories (`narrow`; the names of a directory are read whatever it has), and a failure
+    there, or the deep caps, stops the deep walk and refuses nothing: what is found stays, and so
+    does everything above (D33 (11)). The paths in `skip` are not walked."""
+    deep = level > _MAX_DEPTH
+    if deep:
+        try:
+            names = _scan_sub(
+                anchor, directory, forms=forms, budget=budget, skipped=skipped, deep=True
+            )
+        except _DeepStop as stop:
+            if stop.scope == "app":
+                budget.app_stopped = True
+            elif stop.scope == "links":
+                budget.links_stopped = True
+            elif stop.scope == "part":
+                budget.part_stopped = True
+            elif stop.scope == "hidden":
+                budget.stopped = True
+            else:
+                budget.home_stopped = True
+            skipped.append(f"{stop}: the walk below level {_MAX_DEPTH} stopped there")
+            return
+        except _Unchecked as failure:  # only above could be refused; here it is not looked at
+            skipped.append(
+                f"{directory!r} is not listed for hidden links ({failure.cause}): skipped"
+            )
+            return
+    else:
+        names = _scan_sub(anchor, directory, forms=forms, budget=budget, skipped=skipped)
+    if level >= _GATE_FROM and len(names) > _MAX_FANOUT:
+        narrow = False
+    if level >= _DEEP_DEPTH or (level >= _MAX_DEPTH and not narrow):
+        return
+    _descend(
+        anchor,
+        directory,
+        names,
+        level + 1,
+        forms=forms,
+        budget=budget,
+        skipped=skipped,
+        record_swaps=True,
+        skip=skip,
+        narrow=narrow,
+    )
 
 
 def _descend(
     anchor: _Dir,
     directory: str,
     names: Sequence[str],
-    levels: int,
+    level: int,
     *,
     forms: _Forms,
     budget: _Budget,
     skipped: list[str],
     record_swaps: bool,
     skip: frozenset[str] = frozenset(),
+    narrow: bool = True,
 ) -> None:
     """`_walk` each of `names`, real directories of the open `directory`, opened from its
-    descriptor without following a link."""
-    for name in names:
+    descriptor without following a link, in sorted order (what is read before the deep caps stop
+    the walk does not depend on the order the file system lists in)."""
+    ordered = sorted(names)
+    if "users" in ordered and posixpath.basename(directory) == "drive_c":
+        # A Wine prefix keeps the user folders, which hold links, in `users`; read it before
+        # `Program Files` and `windows` can spend the shares of the prefix. Only an order.
+        ordered.remove("users")
+        ordered.insert(0, "users")
+    for name in ordered:
+        if level > _MAX_DEPTH and budget.deep_closed():
+            return
+        if level == budget.app_level:
+            budget.app_entries = 0
+            budget.app_stopped = False
+        if level == budget.part_level:
+            budget.part_entries = 0
+            budget.part_stopped = False
+        if level == _APP_LEVEL:  # links are shared by the directory at level 2 everywhere
+            budget.links_taken = 0
+            budget.links_stopped = False
         path = posixpath.join(directory, name)
-        if path in skip:
-            continue
-        child = _open_anchor(
-            anchor.fd,
-            name,
-            path,
-            follow=False,
-            forms=forms if record_swaps else None,
-            skipped=skipped,
-        )
-        if child is None:
+        if path in skip or path in budget.unscanned:
             continue
         try:
-            _walk(child, path, levels, forms=forms, budget=budget, skipped=skipped, skip=skip)
+            child = _open_anchor(
+                anchor.fd,
+                name,
+                path,
+                follow=False,
+                forms=forms if record_swaps else None,
+                skipped=skipped,
+            )
+        except _Unchecked as failure:
+            if level <= _MAX_DEPTH:
+                raise
+            skipped.append(f"{path!r} is not listed for hidden links ({failure.cause}): skipped")
+            continue
+        if child is None:
+            continue
+        if budget.unscanned_ids and child.fd is not None:
+            # By identity as well as by text: the configured directory may be named through a link
+            try:
+                found = os.fstat(child.fd)
+            except OSError:
+                # A directory that cannot even be examined (another user's FUSE mount without
+                # `allow_other`) is not one of ours: the walk treats it as it always did
+                found = None
+            if found is not None and (found.st_dev, found.st_ino) in budget.unscanned_ids:
+                child.close()
+                continue
+        try:
+            _walk(
+                child,
+                path,
+                level,
+                forms=forms,
+                budget=budget,
+                skipped=skipped,
+                skip=skip,
+                narrow=narrow,
+            )
         finally:
             child.close()
 
@@ -1014,9 +1263,10 @@ def _scan_hidden(
     anchor = _open_anchor(top.fd, name, path, follow=False, forms=forms, skipped=skipped)
     if anchor is None:
         return
+    budget.begin_hidden(1 if name == ".local" else 0)
     try:
         if name != ".local":
-            _walk(anchor, path, _MAX_DEPTH, forms=forms, budget=budget, skipped=skipped)
+            _walk(anchor, path, 1, forms=forms, budget=budget, skipped=skipped)
             return
         before = len(skipped)
         names = _scan_sub(anchor, path, forms=forms, budget=budget, skipped=skipped)
@@ -1030,7 +1280,7 @@ def _scan_hidden(
             anchor,
             path,
             [each for each in names if each in _LOCAL_CHILDREN],
-            _MAX_DEPTH,
+            1,
             forms=forms,
             budget=budget,
             skipped=skipped,
@@ -1053,7 +1303,7 @@ def _scan_home(
     if top is not None:
         try:
             hidden = _list_directory(top, home, hidden_only=True, forms=forms, budget=budget)
-            for name in hidden:
+            for name in sorted(hidden):  # a fixed order: the deep shares do not depend on listing
                 if name != ".cache":
                     _scan_hidden(top, home, name, forms, budget, skipped)
         finally:
@@ -1062,8 +1312,9 @@ def _scan_home(
         anchor = _open_anchor(None, root, root, follow=True, forms=None)
         if anchor is None:
             continue
+        budget.begin_hidden()
         try:
-            _walk(anchor, root, _MAX_DEPTH, forms=forms, budget=budget, skipped=skipped)
+            _walk(anchor, root, 1, forms=forms, budget=budget, skipped=skipped)
         finally:
             anchor.close()
 
@@ -1109,7 +1360,15 @@ class DenyRules:
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_home_paths", "_homes", "_log", "_snapshot", "_xdg_roots")
+    __slots__ = (
+        "_entries",
+        "_home_paths",
+        "_homes",
+        "_log",
+        "_snapshot",
+        "_unscanned",
+        "_xdg_roots",
+    )
 
     def __init__(
         self,
@@ -1118,8 +1377,12 @@ class DenyRules:
         home_paths: Sequence[str] = (),
         xdg_roots: Sequence[str] = (),
         log: SkipLog | None = None,
+        unscanned: Iterable[str] = (),
     ) -> None:
         self._entries = tuple(entries)
+        # What the broker keeps in the hidden namespace and a sandboxed tool can write in (its
+        # workspaces, the broker's data): never walked, at any level (`DenyContext.unscanned`)
+        self._unscanned = frozenset(unscanned)
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
         self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
@@ -1135,7 +1398,14 @@ class DenyRules:
         the rules were built; this object must not be kept across requests."""
         if self._snapshot is not None:
             return self
-        copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots, self._log)
+        copy = type(self)(
+            self._entries,
+            self._homes,
+            self._home_paths,
+            self._xdg_roots,
+            self._log,
+            self._unscanned,
+        )
         copy._snapshot = copy._link_forms()  # noqa: SLF001  (a copy of our own class)
         return copy
 
@@ -1151,8 +1421,13 @@ class DenyRules:
         levels (`~/.config/a/b -> ~/dotfiles/a/b`, as stow makes with a folded package), of
         `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
         relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
-        `~/.local`. **Not covered:** a link more than `_MAX_DEPTH` levels below one of those
-        (`~/.config/a/b/c/d/e`; `~/.config/nvim/pack/x/start/plugin` is the first that is common).
+        `~/.local`. Below `_MAX_DEPTH` a directory is entered only if no directory above it from
+        level `_GATE_FROM` has more than `_MAX_FANOUT` real subdirectories, and the caps there
+        (`_MAX_DEEP_APP`, `_MAX_DEEP_PART`, `_MAX_DEEP_ENTRIES`, `_MAX_DEEP_HOME` and the link
+        shares) stop that walk and refuse nothing; the broker's own directories
+        (`DenyContext.unscanned`) are not walked at all. **Not covered:** a link more than
+        `_DEEP_DEPTH` levels below one of those, or below a wide directory past level 4, or where
+        the deep walk stopped (D33 (11)).
         Every directory is opened once, without following a link (a directory swapped for a link
         since it was listed is recorded as a link, never scanned through: #187); every name in
         it is read (names only, no `stat` per entry) and only links are resolved, so the cost is
@@ -1168,9 +1443,13 @@ class DenyRules:
         forms: list[DenyForm] = []
         unchecked: list[tuple[tuple[str, ...], str]] = []
         for home in self._home_paths:
-            budget = _Budget()
+            budget = _Budget(self._unscanned, _identities(self._unscanned))
             messages: list[str] = []
-            found = _Forms(self._homes, self._log.links, max(1, len(self._home_paths)) * _MAX_LINKS)
+            found = _Forms(
+                self._homes,
+                self._log.links,
+                max(1, len(self._home_paths)) * (_MAX_LINKS + _MAX_DEEP_LINKS),
+            )
             try:
                 _scan_home(home, self._xdg_roots, found, budget, messages)
             except _Unchecked as failure:
@@ -1243,7 +1522,7 @@ class DenyRules:
             for root in (context.config_home, context.data_home, context.state_home)
             if not any(_under_hidden(home, root) for home in context.homes)
         ]
-        return cls(entries, homes, context.homes, roots, log)
+        return cls(entries, homes, context.homes, roots, log, context.unscanned)
 
     @property
     def labels(self) -> tuple[str, ...]:
