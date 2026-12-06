@@ -830,12 +830,13 @@ def test_remove_chain_needs_a_constant_number_of_descriptors(tmp_path: Path) -> 
             timeout=120,
             check=False,
         )
+        left = list(parent.iterdir())  # before the cleanup below, which would hide a short job
     finally:
         remove_chain(parent, "deep")  # only if the child failed: a chain left would break the
         # next run's cleanup of this directory with RecursionError (#151)
 
     assert done.returncode == 0, done.stderr
-    assert list(parent.iterdir()) == []
+    assert left == []
 
 
 @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
