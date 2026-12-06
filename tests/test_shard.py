@@ -154,6 +154,16 @@ def test_ci_runs_every_slice_of_one_matrix(ci_yml: None) -> None:
     assert "exclude:" not in job
 
 
+def test_the_docker_context_check_runs_once_and_for_real(ci_yml: None) -> None:
+    """The step needs a Docker daemon the container lacks, so it runs on the runner, in slice 1
+    only (not per slice, never in none), with a missing daemon failing instead of skipping."""
+    steps = re.split(r"\n(?=      - )", _ci_job("linux"))
+    (step,) = [part for part in steps if "- name: Docker build context" in part]
+    assert re.search(r"^        if: matrix\.shard == 1\s*(#.*)?$", step, re.MULTILINE)
+    assert re.search(r'^          TUMBLEWEED_REQUIRE_DOCKER: "1"\s*$', step, re.MULTILINE)
+    assert "pytest --no-cov tests/test_docker_context.py" in step
+
+
 def test_a_ci_job_requires_the_workflow_checks_to_run(ci_yml: None) -> None:
     """Without this, every job could skip the checks above and nothing would notice."""
     required = [
