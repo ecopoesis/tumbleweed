@@ -190,7 +190,7 @@ def build_voice(environ: Mapping[str, str], dispatcher: MainThreadDispatcher) ->
     try:
         config = load_voice_config(environ)
     except AgentError as exc:
-        # Our own bounded text (it names the keys that are wrong, never their values).
+        # Our own bounded text (it names only known fields, never a value or a key of the user's).
         logger.warning("voice is off: %s", str(exc)[:300])
         return None
     if not config.enabled:
