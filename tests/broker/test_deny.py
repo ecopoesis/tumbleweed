@@ -4151,6 +4151,22 @@ class TestLinksBelowLevelFour:
 
         assert len(log.links._items) == 7  # noqa: SLF001  (the bound is what is tested)
 
+    def test_each_part_of_an_app_has_a_share_of_its_own(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two directories at level 3 of one app, each with a share of 5 names and 4 names in it:
+        both are read (one share for the two would have stopped at the second)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_PART", 5)
+        targets = []
+        for part in ("b0", "b1"):
+            self.deep_tree(world.home / ".config" / "aaa" / part / "c", 1, 3)
+            target = self.target(world, part)
+            (world.home / ".config" / "aaa" / part / "c" / "e0" / "link").symlink_to(target)
+            targets.append(target)
+
+        for target in targets:
+            assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+
     def test_an_app_with_many_parts_stops_at_its_own_share(
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4184,6 +4200,141 @@ class TestLinksBelowLevelFour:
         assert relation_of(world, shared / "f") is None  # `.aaa` stopped: 3 links, 2 allowed
         assert relation_of(world, after / "f") is None  # and what came after it in `.aaa`
         assert relation_of(world, late / "f") == (self.HIDDEN, INSIDE)
+
+    def test_several_icon_themes_stop_at_the_share_of_icons_not_the_hidden_directory(
+        self, world: World
+    ) -> None:
+        """Three themes of 240 links each (720, past the 512 of `.local`) stop at the 256 of
+        `~/.local/share/icons`; `nvim` beside it is still read."""
+        icon = self.target(world, "icon")
+        for theme in ("A", "B", "C"):
+            for category in ("actions", "apps", "mimes", "places"):
+                directory = world.home / ".local" / "share" / "icons" / theme / category / "22"
+                directory.mkdir(parents=True)
+                for number in range(60):
+                    (directory / f"i{number}.svg").symlink_to(icon)
+        nvim = self.nvim_link(world, ".local/share/nvim", "site/pack/x/start/plug")
+
+        assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
+
+    @pytest.mark.parametrize(
+        "cap",
+        [
+            "_MAX_DEEP_APP",
+            "_MAX_DEEP_PART",
+            "_MAX_DEEP_ENTRIES",
+            "_MAX_DEEP_HOME",
+            "_MAX_DEEP_APP_LINKS",
+            "_MAX_DEEP_HIDDEN_LINKS",
+            "_MAX_DEEP_LINKS",
+        ],
+    )
+    def test_a_directory_that_fits_a_share_exactly_is_read_and_one_more_is_not(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, cap: str
+    ) -> None:
+        """Four names, three of them links, in one deep directory, against a cap of exactly that
+        (names caps) or of 3 (link caps); with the cap one lower nothing in it is read."""
+        names = cap.endswith(("APP", "PART", "ENTRIES", "HOME"))
+        limit = 4 if names else 3
+        shared = self.target(world)
+        deep = world.home / ".config" / "a" / "b" / "c" / "d"
+        deep.mkdir(parents=True)
+        (deep / "f").touch()
+        for number in range(3):
+            (deep / f"l{number}").symlink_to(shared)
+
+        monkeypatch.setattr(f"tumbleweed.broker.deny.{cap}", limit)
+        assert relation_of(world, shared / "f") == (self.HIDDEN, INSIDE)
+        monkeypatch.setattr(f"tumbleweed.broker.deny.{cap}", limit - 1)
+        assert relation_of(world, shared / "f") is None
+
+    def test_the_second_scan_of_a_home_full_of_links_resolves_none(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Shallow links at the cap and deep links at theirs all stay in the cache (a cache of
+        the shallow size would re-resolve every one at each decision: 46 ms became 1.4 s)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 40)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_LINKS", 10)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_APP_LINKS", 10)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_HIDDEN_LINKS", 10)
+        shared = self.target(world)
+        for number in range(40):
+            (world.home / ".config" / f"k{number}").symlink_to(shared)
+        deep = world.home / ".config" / "a" / "b" / "c" / "d"
+        deep.mkdir(parents=True)
+        for number in range(10):
+            (deep / f"l{number}").symlink_to(shared)
+        from tumbleweed.broker.deny import _link_form as real
+
+        seen: list[str] = []
+
+        def counting(path: str) -> DenyForm | None:
+            seen.append(path)
+            return real(path)
+
+        monkeypatch.setattr("tumbleweed.broker.deny._link_form", counting)
+        log = SkipLog()
+        deep_rules(world, log).check(resolve(world.home / "Photos"))
+        assert len(seen) == 50
+        seen.clear()
+
+        deep_rules(world, log).check(resolve(world.home / "Photos"))
+
+        assert seen == []
+
+    def test_every_wine_prefix_of_a_shared_directory_has_its_own_share(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`~/.local/share/wineprefixes/<p>`: three prefixes with a big `system32` each; the third
+        one's `AppData` is read (the apps of `~/.local` are one level below `share`)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_APP", 40)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_PART", 40)
+        appdata = self.target(world, "appdata")
+        for prefix in ("p1", "p2", "p3"):
+            root = world.home / ".local" / "share" / "wineprefixes" / prefix
+            (root / "dosdevices").mkdir(parents=True)
+            system = root / "drive_c" / "windows" / "system32"
+            system.mkdir(parents=True)
+            for number in range(30):
+                (system / f"f{number}.dll").touch()
+            (root / "drive_c" / "users" / "u").mkdir(parents=True)
+        (world.home / ".local/share/wineprefixes/p3/drive_c/users/u/AppData").symlink_to(appdata)
+
+        assert relation_of(world, appdata / "f") == (self.HIDDEN, INSIDE)
+
+    def test_the_users_of_a_wine_prefix_are_read_before_the_rest_of_it(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`Program Files` sorts before `users` and must not spend the share first."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_PART", 10)
+        root = world.home / ".cxoffice" / "Bottle"
+        (root / "dosdevices").mkdir(parents=True)
+        for number in range(12):
+            (root / "drive_c" / "Program Files" / f"a{number}").mkdir(parents=True)
+            (root / "drive_c" / "Program Files" / f"a{number}" / "x.dll").touch()
+        appdata = self.target(world, "appdata")
+        (root / "drive_c" / "users" / "u").mkdir(parents=True)
+        (root / "drive_c" / "users" / "u" / "AppData").symlink_to(appdata)
+
+        assert relation_of(world, appdata / "f") == (self.HIDDEN, INSIDE)
+
+    def test_the_brokers_directories_are_matched_by_identity_too(self, world: World) -> None:
+        """The configured path may be a link to the directory (a data home reached through a
+        link); a directory of the same name that is another one is still scanned."""
+        data = world.home / ".local" / "share" / "tumbleweed"
+        workspace = data / "workspaces" / "tsk_1"
+        workspace.mkdir(parents=True)
+        evil, fine = self.target(world, "evil"), self.target(world, "fine")
+        (workspace / "evil").symlink_to(evil)
+        other = world.home / ".config" / "tumbleweed" / "workspaces"
+        other.mkdir(parents=True)
+        (other / "link").symlink_to(fine)
+        alias = world.base / "alias"
+        alias.symlink_to(data / "workspaces")
+        rules = DenyRules.build(context_for(world.base, unscanned=(str(alias),)))
+
+        assert rules.check(resolve(evil / "f")) is None
+        assert rules.check(resolve(fine / "f")) is not None
 
     def test_the_deep_link_cap_stops_the_walk_and_refuses_nothing(
         self,

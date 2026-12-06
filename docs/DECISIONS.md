@@ -2855,14 +2855,19 @@ leave a link unfound, which is exactly where #201 stood. So the deep walk has co
 and never touches `_MAX_ENTRIES` or `_MAX_LINKS` (levels 1 to 4 are counted as before, so a home at
 90,000 names there with any deep tree below still passes, tested): names read below level 4 are
 **not** counted in `_MAX_ENTRIES`, nor deep links in `_MAX_LINKS`. The shares, each stopping only
-what it covers: names for each directory at level 2 (`_MAX_DEEP_APP`, 8,000: `~/.config/nvim`),
-names (`_MAX_DEEP_PART`, 4,000) and links (`_MAX_DEEP_PART_LINKS`, 256) for each directory at level
-3 (`~/.local/share/nvim/mason`, `~/.local/share/icons/<theme>`: so a heavy mason install, which
-sorts before `site`, spends mason's share and not `site/pack`'s, and an icon theme with 300 links in
-each directory stops itself), names (`_MAX_DEEP_ENTRIES`, 20,000) and links
-(`_MAX_DEEP_HIDDEN_LINKS`, 512) for each hidden directory of the home (`~/.config`, `~/.cargo`;
-`~/.local` is one), and names (`_MAX_DEEP_HOME`, 100,000) and links (`_MAX_DEEP_LINKS`, 1,024: what
-the `LinkCache` is made room for, with `_MAX_LINKS`) for the home. A runaway tree costs its own part
+what it covers. *Names:* for each directory at level 3 (`_MAX_DEEP_PART`, 4,000: `~/.config/nvim/pack`)
+inside each at level 2 (`_MAX_DEEP_APP`, 8,000: `~/.config/nvim`), both one level lower under
+`~/.local`, whose apps live one level deeper (`~/.local/share/nvim/mason` and `/site` are separate
+apps, as are `~/.local/share/wineprefixes/<prefix>`: a heavy mason install, which sorts before
+`site`, spends mason's share and not `site/pack`'s, and the third of three Wine prefixes still has
+its own); a relocated XDG home is keyed like `~/.config`, one level higher, which shares prefixes
+there. For each hidden directory of the home `_MAX_DEEP_ENTRIES` (20,000), for the home
+`_MAX_DEEP_HOME` (100,000). *Links:* `_MAX_DEEP_APP_LINKS` (256) for each directory at level 2 under
+any hidden directory (`~/.local/share/icons`: an icon theme has 300 links in each directory, and
+several themes together stop at 256 there, not at the share of `~/.local`),
+`_MAX_DEEP_HIDDEN_LINKS` (512) for each hidden directory, `_MAX_DEEP_LINKS` (1,024: what the
+`LinkCache` is made room for, with `_MAX_LINKS`, so that a second scan resolves none) for the home.
+A runaway tree costs its own part
 first, then its app, then its hidden directory; a huge tree in `~/.cargo` leaves a link in
 `~/.config/nvim` found (tested), and so does a 160,000-directory narrow tree beside it. Past a share
 the deep walk **stops there and nothing is refused**: what levels 1 to 4 found and the deep links
@@ -2877,7 +2882,10 @@ how big an unrelated tree grows in another app or hidden directory, so a decisio
 reversed, and for two hidden directories in both orders). Breadth first by level would also spread
 a share evenly inside one part, but needs a descriptor open for every directory of a level; the
 shares keep a tree from starving anything outside its own part, and inside one part a big tree can
-leave its later (sorted) siblings unread.
+leave its later (sorted) siblings unread: the walk is depth first and in name order, not breadth
+first. One order is not by name only: below a directory `drive_c`, `users` is read first, so that
+`Program Files` and `windows` cannot spend the share of a Wine prefix before the user folders (it
+changes the order, nothing is skipped).
 
 *The broker's own trees are not walked, at any level (#211).* A sandboxed tool's `/workspace` is
 `<data home>/tumbleweed/workspaces/<TaskId>`, level 4 of `~/.local/share`: on main a tool could
@@ -2885,11 +2893,10 @@ leave its later (sorted) siblings unread.
 lock the whole home (an untrusted writer failing closed). `BrokerConfig.deny_context` now names the
 workspaces directory, the broker's data directory (grants, tool blobs, snapshots, audit log) and a
 btrfs snapshots directory in `DenyContext.unscanned`, and `_descend` never opens them, at any
-level. They are located from the configuration (so a relocated `XDG_DATA_HOME` is followed, and a
-directory that merely is called `tumbleweed` elsewhere is walked like any other), as written: a data
-home reached through a symlink is not recognised, and then only the shares above bound what a tool
-can spend (it can reach its own part, app and hidden directory, which are `~/.local`'s, not another
-hidden directory's). The other directories of Tumbleweed under the walk (`<data>/tumbleweed/shell`
+level. They are located from the configuration (so a relocated `XDG_DATA_HOME` is followed), by path text
+and by identity (device and inode, taken at each check and compared with each directory the walk
+opens): a data home named through a symlink is still matched, and a directory that merely is
+called `tumbleweed` elsewhere is walked like any other (both tested). The other directories of Tumbleweed under the walk (`<data>/tumbleweed/shell`
 history, speech models; `<state>`) are written by the shell and the broker, not by a sandboxed tool,
 which sees only its `/workspace`, `/tmp` and read-only `/inputs`, so they are walked as before. This
 is the one intended change to levels 1 to 4 of this PR. The `LinkCache` and the Wine rule are

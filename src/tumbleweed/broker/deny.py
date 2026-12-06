@@ -525,14 +525,16 @@ def _forms_of(label: str, literal: str) -> tuple[DenyForm, ...]:
 class _Budget:
     """What one check of one home may read: names and links (`_MAX_ENTRIES`, `_MAX_LINKS`), and
     apart from those, for the levels below `_MAX_DEPTH`, shares that stop that walk and refuse
-    nothing (D33 (11)): one for each directory at level 2 (`app_*`: `~/.config/nvim`), one for
-    each at level 3 (`part_*`: `~/.local/share/nvim/mason`), one for each hidden directory of the
-    home (`deep_*`), so that a big tree in one cannot starve a link in another, and one for the
-    home (`home_*`).
-    `unscanned` are the directories that are never walked, at any level."""
+    nothing (D33 (11)). Names: one for each directory at `app_level` (`app_*`: `~/.config/nvim`,
+    `~/.local/share/wineprefixes/<prefix>`) and at `part_level` (`part_*`), where `~/.local` is
+    one level lower because its apps are, one for each hidden directory of the home (`deep_*`)
+    and one for the home (`home_*`). Links: one for each directory at level 2 (`links_*`:
+    `~/.local/share/icons`), each hidden directory and the home. `unscanned` are the directories
+    never walked, at any level, and `unscanned_ids` the same by identity."""
 
     __slots__ = (
         "app_entries",
+        "app_level",
         "app_stopped",
         "deep_entries",
         "deep_links",
@@ -541,36 +543,69 @@ class _Budget:
         "home_links",
         "home_stopped",
         "links",
+        "links_stopped",
+        "links_taken",
         "part_entries",
-        "part_links",
+        "part_level",
         "part_stopped",
         "stopped",
         "unscanned",
+        "unscanned_ids",
     )
 
-    def __init__(self, unscanned: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        unscanned: frozenset[str] = frozenset(),
+        unscanned_ids: frozenset[tuple[int, int]] = frozenset(),
+    ) -> None:
         self.entries = 0
         self.links = 0
         self.unscanned = unscanned
+        self.unscanned_ids = unscanned_ids
         self.deep_entries = 0
         self.deep_links = 0
         self.stopped = False
+        self.app_level = _APP_LEVEL
+        self.part_level = _PART_LEVEL
         self.app_entries = 0
         self.app_stopped = False
         self.part_entries = 0
-        self.part_links = 0
         self.part_stopped = False
+        self.links_taken = 0
+        self.links_stopped = False
         self.home_entries = 0
         self.home_links = 0
         self.home_stopped = False
 
-    def begin_hidden(self) -> None:
-        """A new hidden directory of the home: its own share of the deep walk."""
+    def begin_hidden(self, offset: int = 0) -> None:
+        """A new hidden directory of the home: its own shares of the deep walk, whose apps are
+        `offset` levels lower (`~/.local/share/<app>` is at level 2, `~/.config/<app>` at 1)."""
         self.deep_entries = self.deep_links = 0
         self.stopped = False
+        self.app_level = _APP_LEVEL + offset
+        self.part_level = _PART_LEVEL + offset
 
     def deep_closed(self) -> bool:
-        return self.stopped or self.app_stopped or self.part_stopped or self.home_stopped
+        return (
+            self.stopped
+            or self.app_stopped
+            or self.part_stopped
+            or self.links_stopped
+            or self.home_stopped
+        )
+
+
+def _identities(paths: Iterable[str]) -> frozenset[tuple[int, int]]:
+    """(device, inode) of each of `paths` that exists (a link followed: it is the directory the
+    path names now that counts)."""
+    found: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            info = os.stat(path)  # noqa: PTH116  (a name; the result is two numbers)
+        except OSError:
+            continue
+        found.add((info.st_dev, info.st_ino))
+    return frozenset(found)
 
 
 def _link_form(path: str) -> DenyForm | None:
@@ -628,7 +663,7 @@ _GATE_FROM: Final = 3  # the first level whose width closes the deep walk below 
 _MAX_DEEP_ENTRIES: Final = 20_000  # names, for each hidden directory of the home
 _MAX_DEEP_APP: Final = 8_000  # names, for each directory at level 2
 _MAX_DEEP_PART: Final = 4_000  # names, for each directory at level 3
-_MAX_DEEP_PART_LINKS: Final = 256  # links, for each directory at level 3
+_MAX_DEEP_APP_LINKS: Final = 256  # links, for each directory at level 2
 _MAX_DEEP_HOME: Final = 100_000  # names, for the home
 _MAX_DEEP_HIDDEN_LINKS: Final = 512  # links, for each hidden directory of the home
 _MAX_DEEP_LINKS: Final = 1024  # links, for the home (what the link cache is made room for)
@@ -916,11 +951,12 @@ def _open_anchor(
 
 
 class _DeepStop(Exception):  # noqa: N818  (a condition of a scan, not an error to report)
-    """The names or links read past `_MAX_DEPTH` reached a cap in `directory`: the share of the
-    directory at level 2 that holds it (`app`), of its hidden directory, or of the home."""
+    """The names or links read past `_MAX_DEPTH` reached a cap in `directory`: a share of the
+    directory that holds it, of its hidden directory or of the home. Not an `_Unchecked`: it
+    refuses nothing, and `_walk` is the only place that catches it."""
 
     def __init__(
-        self, directory: str, what: str, scope: Literal["app", "part", "hidden", "home"]
+        self, directory: str, what: str, scope: Literal["app", "part", "links", "hidden", "home"]
     ) -> None:
         super().__init__(f"{directory!r}: too many {what} below level {_MAX_DEPTH}")
         self.scope = scope
@@ -966,8 +1002,8 @@ def _list_directory(
                     raise _DeepStop(directory, "names", "part")
                 if budget.deep_entries + len(found) > _MAX_DEEP_ENTRIES:
                     raise _DeepStop(directory, "names", "hidden")
-                if budget.part_links + links > _MAX_DEEP_PART_LINKS:
-                    raise _DeepStop(directory, "links", "part")
+                if budget.links_taken + links > _MAX_DEEP_APP_LINKS:
+                    raise _DeepStop(directory, "links", "links")
                 if budget.deep_links + links > _MAX_DEEP_HIDDEN_LINKS:
                     raise _DeepStop(directory, "links", "hidden")
                 if budget.home_links + links > _MAX_DEEP_LINKS:
@@ -977,7 +1013,7 @@ def _list_directory(
                 budget.deep_entries += len(found)
                 budget.app_entries += len(found)
                 budget.part_entries += len(found)
-                budget.part_links += links
+                budget.links_taken += links
                 budget.home_links += links
                 budget.home_entries += len(found)
                 budget.deep_links += links
@@ -1096,6 +1132,8 @@ def _walk(
         except _DeepStop as stop:
             if stop.scope == "app":
                 budget.app_stopped = True
+            elif stop.scope == "links":
+                budget.links_stopped = True
             elif stop.scope == "part":
                 budget.part_stopped = True
             elif stop.scope == "hidden":
@@ -1145,15 +1183,24 @@ def _descend(
     """`_walk` each of `names`, real directories of the open `directory`, opened from its
     descriptor without following a link, in sorted order (what is read before the deep caps stop
     the walk does not depend on the order the file system lists in)."""
-    for name in sorted(names):
+    ordered = sorted(names)
+    if "users" in ordered and posixpath.basename(directory) == "drive_c":
+        # A Wine prefix keeps the user folders, which hold links, in `users`; read it before
+        # `Program Files` and `windows` can spend the shares of the prefix. Only an order.
+        ordered.remove("users")
+        ordered.insert(0, "users")
+    for name in ordered:
         if level > _MAX_DEPTH and budget.deep_closed():
             return
-        if level == _APP_LEVEL:
+        if level == budget.app_level:
             budget.app_entries = 0
             budget.app_stopped = False
-        if level == _PART_LEVEL:  # the unit of the deep share
-            budget.part_entries = budget.part_links = 0
+        if level == budget.part_level:
+            budget.part_entries = 0
             budget.part_stopped = False
+        if level == _APP_LEVEL:  # links are shared by the directory at level 2 everywhere
+            budget.links_taken = 0
+            budget.links_stopped = False
         path = posixpath.join(directory, name)
         if path in skip or path in budget.unscanned:
             continue
@@ -1173,6 +1220,12 @@ def _descend(
             continue
         if child is None:
             continue
+        if budget.unscanned_ids and child.fd is not None:
+            # By identity as well as by text: the configured directory may be named through a link
+            found = os.fstat(child.fd)
+            if (found.st_dev, found.st_ino) in budget.unscanned_ids:
+                child.close()
+                continue
         try:
             _walk(
                 child,
@@ -1205,7 +1258,7 @@ def _scan_hidden(
     anchor = _open_anchor(top.fd, name, path, follow=False, forms=forms, skipped=skipped)
     if anchor is None:
         return
-    budget.begin_hidden()
+    budget.begin_hidden(1 if name == ".local" else 0)
     try:
         if name != ".local":
             _walk(anchor, path, 1, forms=forms, budget=budget, skipped=skipped)
@@ -1385,7 +1438,7 @@ class DenyRules:
         forms: list[DenyForm] = []
         unchecked: list[tuple[tuple[str, ...], str]] = []
         for home in self._home_paths:
-            budget = _Budget(self._unscanned)
+            budget = _Budget(self._unscanned, _identities(self._unscanned))
             messages: list[str] = []
             found = _Forms(
                 self._homes,
