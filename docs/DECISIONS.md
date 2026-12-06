@@ -2979,10 +2979,10 @@ in the review of D34), the agent stopped waiting, but nothing told the broker. W
 from the code before the change: the agent's `connection.call` is abandoned on the agent's side only
 (no cancel frame exists), so the broker's handler of `request_grant` kept waiting in
 `ShellPrompts.ask` until `prompt_timeout` (up to 120 s), the shell kept showing the prompt, and an
-Allow in that time was a valid `answer_prompt` from the right connection: the broker issued the grant
-(a `task` grant stays for the task's next reply), and the response went to a caller that no longer
-listened. A *closed connection* was already handled: `detach` denies what waits for it and the
-handlers are cancelled with the connection.
+Allow in that time was a valid `answer_prompt` from the right connection: the broker issued the
+grant (a `task` grant stays for the task's next reply), and the response went to a caller that no
+longer listened. A *closed connection* was already handled: `detach` denies what waits for it and
+the handlers are cancelled with the connection.
 
 **Decision.** (1) *The agent says the reply is over.* A new request `CancelPrompts(task, run)`
 (`ipc/prompt_messages.py`, answered `PromptsCancelled(count)`, served by the broker only) is sent
