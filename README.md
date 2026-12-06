@@ -650,7 +650,7 @@ path). To see which rule it was, read the
 broker's journal (`journalctl --user -u tumbleweed-broker`): it has a line for each such refusal
 naming the rule; the audit log (`~/.local/share/tumbleweed/broker/audit.jsonl`) records the
 refusal as `static_deny`. A hidden directory of your own that cannot be listed (a `chmod 000` one,
-or a FUSE mount of yours that has died) blocks grants anywhere in your home until you fix it
+or a FUSE mount that has died, whoever mounted it) blocks grants anywhere in your home until you fix it
 (`chmod u+rwx`, `fusermount -u`); the journal names it. Root's own (`~/.docker` after `sudo docker
 login`) is left out of the scan.
 

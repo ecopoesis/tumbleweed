@@ -1426,7 +1426,7 @@ class TestAnUnreadableHiddenDirectory:
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (world.home / ".gvfs").mkdir()
-        fail_listing(monkeypatch, ".gvfs", errno.ENOTCONN)
+        fail_listing(monkeypatch, ".gvfs", errno.EIO)
         owned_by_someone_else(monkeypatch, world.home / ".gvfs")
 
         assert relation_of(world, world.home / "Documents") is None
@@ -1532,7 +1532,9 @@ class TestSurvivingMutants:
             return real(path)
 
         monkeypatch.setattr(os, "scandir", denied)
-        monkeypatch.setattr("tumbleweed.broker.deny._not_the_users", lambda directory: True)
+        monkeypatch.setattr(
+            "tumbleweed.broker.deny._not_the_users", lambda directory, follow=False: True
+        )
 
         assert relation_of(world, world.home / "Documents") is None
 
@@ -1665,7 +1667,9 @@ class TestTheRefusalOfAnUncheckedHomeNamesNoDirectory:
         from tumbleweed.broker.deny import _not_the_users
 
         monkeypatch.setattr(
-            os, "stat", lambda path, **kwargs: SimpleNamespace(st_uid=os.getuid() + 1)
+            os,
+            "stat",
+            lambda path, **kwargs: SimpleNamespace(st_uid=os.getuid() + 1, st_mode=0o040755),
         )
         monkeypatch.setattr(os, "access", lambda path, mode: True)
         assert not _not_the_users(
@@ -1721,7 +1725,7 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
 
         assert found == expected
 
-    @pytest.mark.parametrize("code", [errno.ENOTCONN, errno.EIO, errno.ESTALE, errno.ENODEV])
+    @pytest.mark.parametrize("code", [errno.EIO, errno.ESTALE, errno.ENODEV])
     def test_a_broken_mount_of_another_user_is_skipped_for_each_error(
         self, world: World, monkeypatch: pytest.MonkeyPatch, code: int
     ) -> None:
@@ -1740,6 +1744,66 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         owned_by_someone_else(monkeypatch, world.home / ".mount")
 
         assert relation_of(world, world.home / "Documents") == self.UNCHECKED
+
+    def test_a_disconnected_mount_of_another_user_refuses_the_home_too(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (world.home / ".mount").mkdir()
+        fail_listing(monkeypatch, ".mount", errno.ENOTCONN)
+        owned_by_someone_else(monkeypatch, world.home / ".mount")
+
+        assert relation_of(world, world.home / "Documents") == self.UNCHECKED
+
+    def test_a_directory_replaced_by_a_link_to_a_foreign_one_is_not_skipped(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The listing said "real directory"; by the time of the scan it is a link to root's."""
+        from tumbleweed.broker.deny import _Budget, _scan_sub, _Unchecked
+
+        foreign = world.base / "foreign"
+        foreign.mkdir()
+        foreign.chmod(0o000)
+        link = world.home / ".swapped"
+        link.symlink_to(foreign)
+        owned_by_someone_else(monkeypatch, foreign)
+        try:
+            with pytest.raises(_Unchecked):
+                _scan_sub(str(link), forms=[], budget=_Budget(), skipped=[])
+            assert _scan_sub(str(foreign), forms=[], budget=_Budget(), skipped=[]) == []  # control
+        finally:
+            foreign.chmod(0o700)
+
+    def test_a_search_only_local_of_another_user_still_has_its_children_scanned(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """root's `~/.local` (`--x`) cannot be listed, but the user's own `bin` in it can be
+        reached by name, and a link in it is the user's."""
+        local = world.home / ".local"
+        tool = world.home / "code" / "tool"
+        tool.mkdir(parents=True)
+        (local / "bin").mkdir(exist_ok=True)
+        (local / "bin" / "tool").symlink_to(tool)
+        local.chmod(0o111)
+        owned_by_someone_else(monkeypatch, local)
+        try:
+            found = relation_of(world, world.home / "code")
+        finally:
+            local.chmod(0o700)
+
+        assert found == ("hidden entries of the home", ANCESTOR)
+
+    def test_a_link_is_never_another_users_even_if_it_belongs_to_them(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tumbleweed.broker.deny import _not_owned
+
+        monkeypatch.setattr(
+            os,
+            "stat",
+            lambda path, **kwargs: SimpleNamespace(st_uid=os.getuid() + 1, st_mode=0o120777),
+        )
+
+        assert not _not_owned("/anywhere", follow=False)  # a root-made link in the user's home
 
     def test_a_dead_mount_that_cannot_be_examined_refuses_the_home(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1771,7 +1835,7 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         monkeypatch.setattr(os, "lstat", gone)
         monkeypatch.setattr(os, "access", lambda path, mode: False)
 
-        assert not _not_owned("/anywhere")
+        assert not _not_owned("/anywhere", follow=True)
         assert not _not_the_users("/anywhere")  # not writable, and still not skipped
 
     def test_a_relocated_xdg_home_that_is_a_link_is_judged_by_its_target(
@@ -1897,6 +1961,7 @@ class TestEachRulesObjectLogsWhatItSkipsOnce:
             second.chmod(0o700)
 
         assert len(self.lines(caplog, "not listed for hidden links")) == 1
+        assert len(self.lines(caplog, "are not logged")) == 1  # said once that the rest are not
 
     def test_an_unchecked_home_is_logged_once_too(
         self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

@@ -57,6 +57,7 @@ import os
 import platform
 import posixpath
 import pwd
+import stat
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -550,7 +551,9 @@ class _Unchecked(Exception):  # noqa: N818  (a condition of a scan, not an error
         self.cause = cause
 
 
-_FUSE_ERRORS: Final = frozenset({errno.ENOTCONN, errno.EIO, errno.ENODEV, errno.ESTALE})
+# `ENOTCONN` is not here: a dead mount cannot be `stat`ed, so nobody can show it is not the
+# user's and it fails closed whoever mounted it.
+_FUSE_ERRORS: Final = frozenset({errno.EIO, errno.ENODEV, errno.ESTALE})
 _MAX_LOGGED: Final = 1024  # what one `DenyRules` remembers having logged
 
 
@@ -585,23 +588,32 @@ def _scan_directory(
     return directories
 
 
-def _not_owned(directory: str) -> bool:
-    """The directory (what a link at that path points to, if it is one) belongs to another user.
-    A directory that cannot be examined (`ENOTCONN` of a dead FUSE mount, say) is taken to be
-    the user's: the caller then fails closed."""
+def _not_owned(directory: str, *, follow: bool) -> bool:
+    """The directory belongs to another user, by the uid `stat` reports (a FUSE file system
+    chooses what it reports: sshfs with `idmap=none` shows the remote uids). With `follow` a link
+    is judged by what it leads to (a relocated XDG home); without, a link is never another
+    user's: a real directory of a listing that was replaced by a link since is the user's doing.
+    What cannot be examined (a dead mount, `ENOTCONN`) is taken to be the user's, so that the
+    caller fails closed."""
     try:
-        return Path(directory).stat().st_uid != os.getuid()
+        found = Path(directory).stat(follow_symlinks=follow)
     except OSError:
         return False
+    return not stat.S_ISLNK(found.st_mode) and found.st_uid != os.getuid()
 
 
-def _not_the_users(directory: str) -> bool:
+def _not_the_users(directory: str, *, follow: bool = False) -> bool:
     """The directory is neither owned by this user nor writable by them."""
-    return _not_owned(directory) and not os.access(directory, os.W_OK)
+    return _not_owned(directory, follow=follow) and not os.access(directory, os.W_OK)
 
 
 def _scan_sub(
-    directory: str, *, forms: list[DenyForm], budget: _Budget, skipped: list[str]
+    directory: str,
+    *,
+    forms: list[DenyForm],
+    budget: _Budget,
+    skipped: list[str],
+    follow: bool = False,
 ) -> list[str]:
     """Scan a real hidden sub-directory of a home, skipping the cases in which there is nothing
     to refuse, and failing closed (`_Unchecked`) in every other. Every skip is of a directory
@@ -615,11 +627,13 @@ def _scan_sub(
     - **Not the user's and not writable by them** (root's `0750` or `--x` directory, a future
       `~/.snapshots`): no link of the user's can be in it, since making one needs write
       permission, and a link of someone else's is not the user's to follow out.
-    - **Not the user's and a broken FUSE mount** (`ENOTCONN`, `EIO`, ...: a mount made by
-      another user, e.g. with `allow_other`): not a link (it came from the listing as a
-      directory, `follow_symlinks=False`), and only its owner can remount it. A mount of the
-      user's own fails closed, `ENOTCONN` too (and a dead mount cannot be `stat`ed to show who
-      owns it, so it is taken to be the user's): `fusermount -u` clears it.
+    - **Not the user's and a broken FUSE mount** (`EIO`, `ESTALE`, `ENODEV`: a mount made by
+      another user, e.g. with `allow_other`): only its owner can remount it. A mount of the
+      user's own fails closed, and so does `ENOTCONN` whoever mounted it (a dead mount cannot be
+      `stat`ed to show who owns it): `fusermount -u` clears it.
+
+    Ownership is judged without following a link (`follow` is for a relocated XDG home, which
+    may be one): a directory of the listing that was replaced by a link since is not skipped.
 
     A directory the user owns or can write, with `x` but not `r`, is not skipped either: a link
     inside can be followed by name, and cannot be listed. The home itself never takes this
@@ -629,15 +643,25 @@ def _scan_sub(
     except _Unchecked as failure:
         cause = failure.cause
         if isinstance(cause, PermissionError):
-            denied = _not_the_users(directory) or (
-                _not_owned(directory) and not os.access(directory, os.X_OK)
+            denied = _not_the_users(directory, follow=follow) or (
+                _not_owned(directory, follow=follow) and not os.access(directory, os.X_OK)
             )
         else:
-            denied = cause.errno in _FUSE_ERRORS and _not_owned(directory)
+            denied = cause.errno in _FUSE_ERRORS and _not_owned(directory, follow=follow)
         if not denied:
             raise
         skipped.append(f"{directory} is not listed for hidden links ({cause}): skipped")
         return []
+
+
+_LOCAL_CHILDREN: Final = ("share", "state", "bin")
+
+
+def _is_real_directory(path: str) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def _scan_home(
@@ -652,13 +676,22 @@ def _scan_home(
         name = posixpath.basename(hidden)
         if name == ".cache":
             continue
+        before = len(skipped)
         children = _scan_sub(hidden, forms=forms, budget=budget, skipped=skipped)
         if name == ".local":
+            if len(skipped) > before and os.access(hidden, os.X_OK):
+                # Not listable (root's `--x`), but searchable: the user's own `bin`, `share`
+                # and `state` in it are reached by name, and a link in them is theirs.
+                children = [
+                    path
+                    for path in (posixpath.join(hidden, each) for each in _LOCAL_CHILDREN)
+                    if _is_real_directory(path)
+                ]
             for child in children:
-                if posixpath.basename(child) in ("share", "state", "bin"):
+                if posixpath.basename(child) in _LOCAL_CHILDREN:
                     _scan_sub(child, forms=forms, budget=budget, skipped=skipped)
     for root in xdg_roots:
-        _scan_sub(root, forms=forms, budget=budget, skipped=skipped)
+        _scan_sub(root, forms=forms, budget=budget, skipped=skipped, follow=True)
 
 
 @final
@@ -667,11 +700,12 @@ class SkipLog:
     problem until its home is clean again. Meant to live as long as the service (a rules object
     is built per request) and used from worker threads and the event loop, hence the lock."""
 
-    __slots__ = ("_lock", "_logged")
+    __slots__ = ("_capped", "_lock", "_logged")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._logged: set[tuple[str, str]] = set()
+        self._capped = False
 
     def record(self, home: str, messages: list[str]) -> None:
         """Log what is new in `messages` for `home`, and forget what no longer happens there, so
@@ -683,6 +717,11 @@ class SkipLog:
                 if len(self._logged) < _MAX_LOGGED:
                     self._logged.add(key)
                     _LOG.warning("%s", key[1])
+                elif not self._capped:
+                    self._capped = True
+                    _LOG.warning(
+                        "more than %d problems with homes: the rest are not logged", _MAX_LOGGED
+                    )
 
 
 @final

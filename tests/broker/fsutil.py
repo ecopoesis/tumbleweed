@@ -3,6 +3,7 @@
 import contextlib
 import os
 import socket
+import stat
 from pathlib import Path
 
 import pytest
@@ -71,16 +72,18 @@ def fail_listing(monkeypatch: pytest.MonkeyPatch, suffix: str, code: int) -> Non
 
 
 def owned_by_someone_else(monkeypatch: pytest.MonkeyPatch, *places: Path) -> None:
-    """Make `os.stat` (which follows links) report another uid for each of `places`, and for a
-    link to one: a root-owned directory, which a test cannot create."""
+    """Make `os.stat` report another uid for each of `places`, and for a link to one **when it
+    follows the link**: a root-owned directory, which a test cannot create. What `lstat` says
+    about a link stays the user's."""
     targets = {os.path.realpath(place) for place in places}
     real = os.stat
 
     def fake(path: str, *args: object, **kwargs: object) -> os.stat_result:
         found = real(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through of the call
-        # `lstat` (`follow_symlinks=False`) keeps its answer: a link is the user's, what it leads
-        # to is not.
-        if kwargs.get("follow_symlinks", True) and os.path.realpath(str(path)) in targets:
+        follows = kwargs.get("follow_symlinks", True)
+        if os.path.realpath(str(path)) in targets and (
+            follows or not stat.S_ISLNK(os.lstat(path).st_mode)
+        ):
             fields = list(found)
             fields[4] = os.getuid() + 1  # st_uid
             return os.stat_result(fields)
