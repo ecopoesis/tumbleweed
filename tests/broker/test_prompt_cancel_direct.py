@@ -265,7 +265,7 @@ def test_a_cancelled_run_is_forgotten_after_its_time(monkeypatch: pytest.MonkeyP
         b.prompts.cancel(MINE, task, work)
 
         async with asyncio.timeout(10):  # bounded: it is the loop's clock that ends the memory
-            while b.prompts._is_cancelled(MINE, probe):  # noqa: SLF001
+            while b.prompts._is_cancelled(MINE, probe):  # noqa: SLF001, ASYNC110  (no event: a clock)
                 await asyncio.sleep(0.01)
         pending = await b.asking(probe)
 
