@@ -2895,8 +2895,8 @@ the time actually used. Model time and every other tool still count in full, and
 the extension is never kept, so a short prompt does not buy the model extra time. A fixed longer
 reply timeout was rejected because it would let a hung model run as long as a prompt may; a separate
 budget for the tool alone was rejected because the reply deadline would still fire around it.
-(2) *Bounded in total.* `AgentLimits.prompt_wait_seconds` (default 300, at most 1800: three times the default, an hour of prompts is a stuck reply, not a decision; 0 turns the
-pause off) is the most the deadline stands still in all, over every prompt of one reply. When it is
+(2) *Bounded in total.* `AgentLimits.prompt_wait_seconds` (default 300, at most 1800, half an
+hour: longer is a stuck reply, not a decision; 0 turns the pause off) is the most the deadline stands still in all, over every prompt of one reply. When it is
 spent, waiting counts against `reply_timeout_seconds` again, so a reply lasts at most
 `reply_timeout_seconds + prompt_wait_seconds` and a model that raises prompt after prompt cannot
 hold a reply open (each prompt is also bounded by the broker, I9). The default is two prompts at
