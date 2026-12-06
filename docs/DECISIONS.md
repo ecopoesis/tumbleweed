@@ -3205,3 +3205,49 @@ reply timeout and a new session mid-prompt, a finished reply, a chat with no bro
 **Consequences.** One more request in the broker's set (`cancel_prompts`); `PromptInterface` gains
 `cancel` and `task_ended`. The shell's prompt UI goes away at once when its reply or its task does,
 instead of up to 120 s later.
+
+## D36 — A prompt that waited behind another gets its own full time from when it is shown (2026-12-06, accepted; amends D25 and D34)
+
+**Context.** #145: a prompt's deadline (`expires_in_ms`, D25) started when the broker sent it, on
+every clock: the broker's `prompt_timeout`, the shell's own deadline (set in `offer`, while the
+prompt was still queued) and the caller's `PROMPT_WAIT`. The shell shows one prompt at a time, so a
+prompt behind a slow one was shown with whatever was left, or denied before the user saw it; the
+model was told only that the user did not answer in time. A timeout is a denial, so this was safe
+but unkind.
+
+**Decision.** (1) *Shown means the broker hears it.* The shell sends `prompt_displayed(prompt)`
+(`ipc/prompt_messages.py`, answered `prompt_displayed_ack`, served by the broker only) when the
+prompt first becomes the one on screen (`PromptController._next`); `ShowPrompt` gains `queue_ms`.
+(2) *Two stages in the broker.* `ShellPrompts.ask` waits up to `PROMPT_QUEUE_WAIT` (120 s) for the
+prompt to be displayed, then `prompt_timeout` from the moment the *broker* receives the message:
+never a time the shell reports, so a slow or hostile shell gains at most the queue wait. The wait
+from the send is therefore at most `prompt_timeout + PROMPT_QUEUE_WAIT` (240 s), the absolute cap,
+whatever the shell says or does not say (I9): the second stage is set once, only while the first
+runs. `BrokerService._ask` keeps an outer `asyncio.timeout` of that sum as a backstop that no
+interface can outlast. (3) *Who may say it.* Only the connection that owns the prompt, once, while it
+waits; a forged, duplicate, late or unknown `prompt_displayed` is `Refused(unknown_prompt)` and
+changes nothing (it goes through the same per-connection request limits and size caps as an answer).
+(4) *The shell's clocks.* A queued prompt has `queue_ms` to come up (past it the shell answers
+`deny(prompt_not_shown)`), and its own `expires_in_ms` from first display (past it
+`deny(prompt_timeout)`). The chrome shows no countdown (the deadline lives in the viewmodel only), so
+the visible time is whatever the controller holds. (5) *Callers.* `PROMPT_WAIT` is now
+`MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT + PROMPT_MARGIN` = 270 s; the client's wait, the daemon's
+handler budget, the agent's tool waits (`+10 s`, `+5 s`) and the remembered-cancel window (D35 (5))
+follow it, and `BrokerConfig` still requires `prompt_timeout`, the queue wait, three file system
+calls and 5 s to fit. (6) *D34's budget must cover it.* A queued prompt can now take up to 240 s
+(its tool waits up to 285 s), so the old 300 s budget covered one such prompt and no more: with the
+budget spent the reply deadline runs again, D35 takes the prompt down and the fix would be cosmetic.
+`prompt_wait_seconds` defaults to 600 (two prompts at the longest wait; the ceiling stays 1800).
+User-facing: a reply can now stand still for up to 600 s in all while prompts wait (plus
+`reply_timeout_seconds` for everything else), where it was 300 s. (7) *D35 holds.* A late Allow of a
+prompt that timed out or was cancelled finds nothing and grants nothing; `cancel_prompts` and a
+task ending still take down a prompt that waits unshown (they act on the waiting set, not on the
+stages); `cancelled_unshown` is unrelated (a prompt of a run already cancelled). (8) *The model's
+text.* A prompt never shown in time is a new `DenialReason`, `prompt_not_shown`: "the user could not
+be asked in time: other questions were waiting first"; a prompt shown and not answered stays
+`prompt_timeout`. A crossing prompt denied this way is `crossing_denied`. **Tests**:
+`tests/broker/test_prompt_full_time.py` (the stages, the cap, who may say it), the daemon-level
+cases in `tests/broker/test_shell_prompts.py`, `tests/shell/test_prompt_controller.py` and
+`tests/shell/test_broker_prompts.py`. **Consequences.** One more request in the broker's set;
+`PromptInterface` gains `queue_wait` and `displayed`; the longest a grant request can take is 270 s
+instead of 150 s.

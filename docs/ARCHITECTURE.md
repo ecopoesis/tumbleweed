@@ -192,7 +192,7 @@ concurrently, on that one connection.
   progress ends the connection. Which *prompt* an answer is for is a different matter, and not the
   transport's: the broker keeps each prompt under the connection it sent it to (I5, D25).
 - **Directions (#61, D25).** Requests go one way each. `BROKER_SERVES` are what the shell asks the
-  broker (including `answer_prompt`, the user's answer, and `cancel_prompts`, D35), `SHELL_SERVES`
+  broker (including `answer_prompt`, the user's answer, `prompt_displayed`, #145, and `cancel_prompts`, D35), `SHELL_SERVES`
   what the broker asks the shell (`show_prompt`, `close_prompt`); `ping` and `echo` go both ways. A
   connection made with a `Role` (the broker's server and the shell's client always are) answers a
   request of the other direction with `unsupported_request` before its handler sees it, and `call`
@@ -568,7 +568,8 @@ the broker imports the agent or an LLM (I2).
   pairing at the API a caller uses.
 - **The trusted prompt (S18, D25).** A prompt is two requests, so that no handler waits for a
   person. The broker sends `show_prompt` (a fresh `PromptId`, the task and tool, the access as the
-  broker resolved it, the scopes, the model's reason, and `expires_in_ms`) to the connection that
+  broker resolved it, the scopes, the model's reason, `expires_in_ms`, the user's time once it is shown, and
+  `queue_ms`, how long it may wait to be shown) to the connection that
   made the task; the shell acknowledges at once, or refuses `busy` when its queue is full, which is
   a denial. The user's answer comes back as `answer_prompt(prompt, allow(scope, picked) | deny)`.
   The broker keeps each prompt under the connection it sent it to and takes an answer only from that
@@ -576,7 +577,13 @@ the broker imports the agent or an LLM (I2).
   `Refused(unknown_prompt)`, and the other connection's attempt leaves the prompt as it was. When
   the broker's timeout ends the wait it sends `close_prompt`, and so it does when a `show_prompt`
   failed after the shell may have taken it; when the shell's connection ends, whatever waits for it
-  is denied at once. **A reply that ends takes its prompts with it (D35, #189):** when a reply is
+  is denied at once. **A prompt that waited behind another has its own full time (#145, D25):** the
+  shell sends `prompt_displayed(prompt)` when the prompt first comes up, and the broker then waits
+  `prompt_timeout` from the moment *it* receives that. Until then it waits at most
+  `PROMPT_QUEUE_WAIT` (120 s) and denies a prompt never shown as `prompt_not_shown`. Only the
+  connection a prompt was sent to may say it, once; anything else is `Refused(unknown_prompt)`. So
+  one prompt waits at most `prompt_timeout + PROMPT_QUEUE_WAIT` (240 s) from the send, whatever the
+  shell says or does not say. **A reply that ends takes its prompts with it (D35, #189):** when a reply is
   cancelled, times out or fails, the agent sends `cancel_prompts(task, run)`; the broker answers the
   waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`; a
   prompt of a run already cancelled is `Denied(cancelled_unshown)`; every reason is a `DenialReason`),
@@ -599,7 +606,7 @@ the broker imports the agent or an LLM (I2).
   timed out says so to the model, and only a user's Deny is "the user did not allow it". The wait is
   `prompt_timeout`, at most 120 s (`config.MAX_PROMPT_TIMEOUT`). A request spends it and up to three
   file system calls (`FS_CALLS_PER_PROMPT`, each bounded by `fs_timeout`): `BrokerConfig` refuses
-  settings where those and 5 s are more than `PROMPT_WAIT` (150 s), which is what
+  settings where those, `PROMPT_QUEUE_WAIT` (120 s) and 5 s are more than `PROMPT_WAIT` (270 s), which is what
   `BrokerClient.request_grant` waits, and the daemon's handlers get at least that and a margin. So a
   transport timeout can never come before the broker has stopped asking (an Allow after one would
   make a grant the caller never hears about, #60). The prompt's `tool` (and its name from the index) is set when the request
@@ -1472,8 +1479,10 @@ Each invariant names where it is enforced. Reviews check every change against th
   needs no input of the window.
   `tests/shell/test_prompt_arming_model.py` checks (A) to (C) over random sequences. Deny has the
   focus. *One at a time*: the rest wait in order, at most 8 in all (a ninth is refused and denied by
-  the broker); each has the broker's deadline (`expires_in_ms`) from the moment it arrived, and past
-  it the shell answers `deny(prompt_timeout)` and takes it down, shown or waiting. A prompt does not
+  the broker); a prompt that waits has `queue_ms` to come up (past it the shell answers
+  `deny(prompt_not_shown)`), and from the moment it is first shown its own `expires_in_ms`, past which
+  the shell answers `deny(prompt_timeout)` and takes it down (#145); the shell tells the broker
+  when it comes up (`prompt_displayed`). A prompt does not
   outlive its connection: when the connection ends (or the loop it ran on is torn down) its prompts
   are taken down (the next one, of a live connection, comes up), and after the window is closed none
   is taken. *While pending* (`tumbleweed.shell.prompt_guard`, #53): everything but the chrome (the
@@ -1535,7 +1544,7 @@ Each invariant names where it is enforced. Reviews check every change against th
   out-of-range settings; `agent.loop` enforces iterations per reply, output tokens per reply, the
   bytes of reply text (`MAX_REPLY_BYTES`, the hard guarantee that a reply fits a transcript message;
   tokens do not bound bytes) and the reply timeout around the whole run, tool calls included
-  (except the run time of a `waits_for_user` tool, up to `prompt_wait_seconds` in all, D34);
+  (except the run time of a `waits_for_user` tool, up to `prompt_wait_seconds` (600 s) in all, D34);
   `agent.runtime` allows one reply at a time and bounds the user's message. The size of what a
   server can make the shell read is bounded in the transport (`agent.anthropic_provider`, counted
   on the bytes as they arrive: 1 MiB plus 256 bytes per output token the reply may use for a
