@@ -599,15 +599,13 @@ class _Dir(NamedTuple):
             os.close(self.fd)
 
 
-_MAX_CACHED: Final = _MAX_HOMES * _MAX_LINKS  # links whose form is kept: every home at its cap
-
-
 @final
 class LinkCache:
     """Where each link of the homes led, kept across decisions: resolving a link costs about
     0.4 ms (a walk of its target), and a home-manager profile or a cursor theme has hundreds.
     Meant to live as long as the service, like `SkipLog`; used from several threads, hence the
-    lock; at most `_MAX_CACHED` links are kept (the oldest inserted goes first: FIFO, not LRU).
+    lock; at most `_MAX_LINKS` links per home of the rules are kept (the oldest inserted goes first:
+    FIFO, not LRU), which bounds the memory (D33 (11)).
 
     An entry is served only while the link and what it leads to look as they did: the link's
     device, inode and change time (`lstat`; a change of the modification time changes it too),
@@ -660,7 +658,7 @@ class LinkCache:
         route = posixpath.join(routes[parent], name)
         return os.path.realpath(route) if posixpath.islink(route) else route
 
-    def form(self, link: str, routes: dict[str, str]) -> DenyForm | None:
+    def form(self, link: str, routes: dict[str, str], limit: int) -> DenyForm | None:
         signature = self._signature(link)
         route = self._route(link, routes) if signature is not None else None
         if route is not None:
@@ -674,7 +672,7 @@ class LinkCache:
         if signature is not None and route is not None and form is not None:
             with self._lock:
                 self._items.pop(link, None)
-                while len(self._items) >= _MAX_CACHED:
+                while len(self._items) >= limit:
                     del self._items[next(iter(self._items))]
                 self._items[link] = (signature, route, form)
         return form
@@ -717,7 +715,7 @@ class _Forms:
 
     def add_link(self, link: str) -> None:
         """Record where the link at `link` leads (see `LinkCache`)."""
-        form = self.cache.form(link, self._routes)
+        form = self.cache.form(link, self._routes, max(1, len(self.homes)) * _MAX_LINKS)
         if form is not None:
             self.add(form, link)
 

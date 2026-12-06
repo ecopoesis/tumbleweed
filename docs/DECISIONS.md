@@ -2829,13 +2829,18 @@ Four levels is where the cases #192 names are: stow `--no-folding` trees
 and Desktop, Downloads, Music, Pictures, Videos, Templates: winecfg makes them in a stock prefix)
 are also at level 4, but lead to the user's files, so they are **left out** like `z:` (below),
 only for links directly in `<prefix>/drive_c/users/<u>` where `<prefix>` holds a real `dosdevices`
-directory; the same shape elsewhere is recorded, since a stow or plugin link into `~/code` is not
-that. **Not covered (a link there leaves its target grantable):** a link at level 5 or deeper:
+directory, **by location and never by target**: a rule that left out links to the home's folders
+would drop `~/.config/autostart -> ~/Desktop` and let a `.desktop` file written there run at login
+(a hidden link elsewhere to `~/Desktop` still protects it, tested). Not walking a prefix's `drive_c`
+at all would also work and save its names, but would drop links in it that three levels already
+saw; the exception is the smaller change. **Not covered (a link there leaves its target grantable):** a link at level 5 or deeper:
 `~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, a
 stow `--no-folding` package with more than three directories between the hidden directory and
 the file, anything in a deep tree such as `~/.cargo/registry`, `~/.npm/_cacache` or a Wine
 prefix's `drive_c/windows` (links nothing in practice makes there, and the trees are why the walk
-stops); nor a link inside what a link leads to; nor `~/.cache` and the Trash. **The name cap counts every name read, regular files at the deepest
+stops); nor a link inside what a link leads to; nor `~/.cache` and the Trash; a Wine prefix kept in a bottle or a CrossOver or PlayOnLinux
+prefix is at level 5 or deeper (`~/.cxoffice/<bottle>/drive_c/users/...`), so its user folders are
+not reached and never refuse anything. **The name cap counts every name read, regular files at the deepest
 level too** (not counting them would leave a directory with millions of files unbounded, and the
 deepest level is where most names are: the cap measures `readdir` work, which is what it is for).
 **Each link found costs a resolution of
@@ -2849,8 +2854,10 @@ the links in it, and of the whole if that target's own name is a link, so a link
 counts. It is what a moved repository changes: a repository moved with a compatibility link left
 behind (`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) keeps the link's and the
 target's inodes and times and changes only the route, and a form served after it would not protect
-`~/repos`. The cache holds at most 16,384 links (`_MAX_HOMES` homes at the link cap each, so none thrashes
-it), evicts the oldest inserted first (FIFO, not LRU), and never keeps a dangling link. **The
+`~/repos`. The cache holds at most `_MAX_LINKS` (4,096) links for each home of the rules (so two homes do not
+thrash it; the bound is of the homes present, not `_MAX_HOMES`, because an entry costs 7 to 14 KB,
+a pydantic `FsIdentity` per component of each chain: 29 to 57 MB for one home at the cap, 115 to
+230 MB for four, where a real home has a few hundred links and a few MB), evicts the oldest inserted first (FIFO, not LRU), and never keeps a dangling link. **The
 cache assumes that a rename updates the target's change time**, as Linux local file systems
 do; a FUSE or NFS mount that does not, or a bind mount laid over an ancestor of a target (which
 needs root), could leave an old directory's identity served, until the link's or the target's
@@ -2862,8 +2869,8 @@ recursive home-manager tree, would pass 1,024). With 1,000 links at level 3 (hom
 `recursive = true`, cursor themes under `~/.icons`) a decision cost about 0.25-0.5 s before and
 12-15 ms after; with 4,000 links, 1.1-1.9 s for the first and 45 ms after (the first decision after
 the service starts, or after a link changes, still pays). A refusal by a link's target is logged by
-the journal with the link (INFO, never in the refusal text). The cost grows with the names (these figures are at three levels; the four-level ones are above): measured
-on a fake home (200 apps in `~/.config`, Steam and flatpak trees under `~/.local/share`, 8,500 names
+the journal with the link (INFO, never in the refusal text). The cost grows with the names. Earlier measurement (three levels, whole scan with the rules
+built; the four-level, per-decision figures are above): on a fake home (200 apps in `~/.config`, Steam and flatpak trees under `~/.local/share`, 8,500 names
 reached) 18 ms per decision, against 9 ms before; on a real developer home (2,800 names reached) 7
 ms against 3 ms; first read cold from disk, 70 ms once. **A link whose target is, or contains, the
 directory the link is in or a home of the rules protects nothing meaningful and is left out** (and
@@ -2885,8 +2892,9 @@ scanned link is blocked along with its ancestors (`~/.local/bin/tool -> ~/code/t
 `~/code/tool/bin`, `~/code/tool` and `~/code`), so a dotfiles repository cannot be given whole.
 `~/.local/bin` is also a named entry. Every name is read, names only (no `stat` per entry), and the
 caps are **100,000 names and 4096 links** per home and check (a stow user has dozens of links, one
-per app; measured: a home with 95,000 names in one hidden directory, just under the cap, costs 53 ms
-per decision, about 0.55 ms per thousand names, and one over the cap fails fast, at 28 ms. Only
+per app; earlier measurement at three levels: a home with 95,000 names in one hidden directory,
+just under the cap, 53 ms per decision, about 0.55 ms per thousand names, and one over the cap
+fails fast, at 28 ms; at four levels 35 and 29 ms, per decision, above. Only
 `~/.cache` and the Trash are skipped, being what the freedesktop specifications make disposable; a
 list of high-volume directories (`~/.ccache`, maildirs) would be a hole by name, so a maildir or
 ccache tree that passes the cap locks the home, the journal names the directory, and the user moves
@@ -2930,10 +2938,10 @@ never a path, and an unchecked home's entry is the fixed `home whose links are u
 audit log has the kind of the refusal (`reason: static_deny`); the journal has an INFO line with the
 deny rule's label and relation for every static-deny refusal, and, for an unchecked home only, a
 WARNING that names the directory (once per directory). Each decision or selection reads the homes
-once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link more than three
-levels below a hidden directory (`~/.config/a/b/c/d`: `stow --no-folding`, or stow unfolding a
-directory two packages share, links every file, so `~/.config/nvim/lua/plugins/x.lua` is missed;
-#192), and links inside what a link leads to. The one file-system read of the otherwise pure
+once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link more than four
+levels below a hidden directory (`~/.config/a/b/c/d/e`: `~/.config/nvim/pack/<x>/start/<plugin>`,
+kickstart's `~/.config/nvim/lua/kickstart/plugins/x.lua` under stow `--no-folding`, #192), and
+links inside what a link leads to. The one file-system read of the otherwise pure
 decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary
 places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
 tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace (D7),

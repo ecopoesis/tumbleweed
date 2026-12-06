@@ -39,9 +39,6 @@ from tumbleweed.broker import (
     deny_entries,
 )
 from tumbleweed.broker.deny import (
-    _MAX_CACHED,
-    _MAX_HOMES,
-    _MAX_LINKS,
     SHARED_DIRECTORY,
     UNCHECKED_HOME,
     DenyEntry,
@@ -2279,20 +2276,49 @@ class TestTheLinkCache:
         assert len(resolved) == 4
         assert found is not None
 
-    def test_the_cache_is_bounded(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("tumbleweed.broker.deny._MAX_CACHED", 3)
-        for number in range(8):
+    def test_the_cache_is_bounded_by_the_homes_present(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One home keeps `_MAX_LINKS` links, however many it has had: three links, then three
+        others in their place, leave three entries (memory is about 7-14 KB each)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        for number in range(3):
             self.link(world, f"l{number}")
         log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+        for number in range(3):
+            (world.home / ".config" / f"l{number}").unlink()
+            self.link(world, f"m{number}")
 
         self.rules(world, log).check(resolve(world.home / "Documents"))
 
         assert len(log.links._items) == 3  # noqa: SLF001  (the bound is what is tested)
 
-    def test_the_cache_holds_every_home_at_the_link_cap(self) -> None:
-        """Four homes (`_MAX_HOMES`) each at `_MAX_LINKS` links must all fit, or the oldest
-        inserted would be evicted and resolved again at every decision (a cost, never stale)."""
-        assert _MAX_CACHED >= _MAX_HOMES * _MAX_LINKS
+    def test_the_cache_holds_every_home_at_the_link_cap(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two homes, each at the cap, both fit: the oldest would otherwise be evicted and
+        resolved again at every decision (a cost, never a stale answer)."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        other = world.base / "other"
+        other.mkdir()
+        for number in range(3):
+            self.link(world, f"l{number}")
+            target = other / f"t{number}"
+            target.mkdir()
+            (other / f".cfg{number}").symlink_to(target)
+        log = SkipLog()
+        context = DenyContext(
+            homes=(str(world.home), str(other)),
+            config_home=str(world.home / ".config"),
+            data_home=str(world.home / ".local" / "share"),
+            state_home=str(world.home / ".local" / "state"),
+            cache_home=str(world.home / ".cache"),
+        )
+
+        DenyRules.build(context, log=log).check(resolve(world.home / "Documents"))
+
+        assert len(log.links._items) == 6  # noqa: SLF001  (the bound is what is tested)
 
     def test_a_refusal_names_the_link_in_the_journal_only(
         self, world: World, caplog: pytest.LogCaptureFixture
@@ -2648,6 +2674,17 @@ class TestLinksThatLeadToTheWholeFileSystem:
             self.HIDDEN,
             INSIDE,
         )
+
+    def test_a_hidden_link_to_a_home_folder_elsewhere_still_protects_it(self, world: World) -> None:
+        """The exception is by location, never by target: `~/.config/autostart -> ~/Desktop`
+        makes a `.desktop` file written there run at login."""
+        (world.home / "Desktop").mkdir()
+        (world.home / ".config" / "autostart").symlink_to(world.home / "Desktop")
+        user = world.home / ".wine" / "drive_c" / "users" / "u"  # no `dosdevices`: no prefix
+        user.mkdir(parents=True)
+        (user / "Desktop").symlink_to(world.home / "Desktop")
+
+        assert relation_of(world, world.home / "Desktop" / "a.desktop") == (self.HIDDEN, INSIDE)
 
     def test_the_link_is_named_once_in_the_journal(
         self, world: World, caplog: pytest.LogCaptureFixture
