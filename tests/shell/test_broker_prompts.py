@@ -213,6 +213,34 @@ class TestAShownPrompt:
 
         run(scenario)
 
+    def test_a_repeated_prompt_id_leaves_the_live_prompts_route_alone(
+        self, sock_path: SocketPath
+    ) -> None:
+        """The refused duplicate must not take the live prompt's route with it: its answer and its
+        "shown" would go nowhere and the broker would time out."""
+
+        async def scenario() -> None:
+            with shell_end() as shell:
+                server, broker, to_shell, client = await pair(sock_path, shell)
+                try:
+                    message = show_message()
+                    await to_shell.call(message, PromptShown)
+                    assert await broker.next_displayed() == message.prompt
+                    with pytest.raises(Exception):  # noqa: B017,PT011  (Refused busy, as a duplicate is)
+                        await to_shell.call(message, PromptShown)
+                    shell.user_waits()
+                    deny = DenyDecision(kind="deny", reason="user_denied")
+
+                    assert shell.click(message.prompt, deny)
+                    answered, _ = await broker.next()
+
+                    assert answered.prompt == message.prompt
+                finally:
+                    await client.close()
+                    await server.close()
+
+        run(scenario)
+
     def test_the_users_answer_goes_back_on_the_connection_the_prompt_came_on(
         self, sock_path: SocketPath
     ) -> None:

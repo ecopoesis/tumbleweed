@@ -98,8 +98,22 @@ class _Waiting:
         self.crossing = prompt.crossing is not None
         self.answer: asyncio.Future[PromptAnswer] = asyncio.get_running_loop().create_future()
         self.displayed = False  # the shell has said it is on screen (once, #145)
-        self.limit: asyncio.Timeout | None = None  # the wait in `ask`, moved when it is displayed
-        self.started = asyncio.get_running_loop().time()
+        self._limit: asyncio.Timeout | None = None  # the wait in `ask`, moved when it is displayed
+        self._started = asyncio.get_running_loop().time()
+
+    def begin(self, limit: "asyncio.Timeout") -> None:
+        self._limit = limit
+
+    def show_now(self, queue_wait: float, timeout: float) -> bool:
+        """The shell says it is on screen: start the user's time, if the first stage still runs
+        (judged by the clock, not by the timeout's callback, which may not have run yet)."""
+        limit = self._limit
+        now = asyncio.get_running_loop().time()
+        if limit is None or limit.expired() or now >= self._started + queue_wait:
+            return False
+        self.displayed = True
+        limit.reschedule(now + timeout)
+        return True
 
 
 def _access_of(prompt: GrantPrompt) -> PromptedAccess:
@@ -218,7 +232,7 @@ class ShellPrompts:
             limit = asyncio.timeout(self.queue_wait.total_seconds())
             try:
                 async with limit:
-                    waiting.limit = limit
+                    waiting.begin(limit)
                     refused, shell_may_have_it = await self._show(connection, show)
                     if refused is not None:
                         return refused
@@ -281,17 +295,7 @@ class ShellPrompts:
         waiting = self._waiting.get(prompt)
         if waiting is None or waiting.owner != owner or waiting.answer.done() or waiting.displayed:
             return False
-        limit = waiting.limit
-        now = asyncio.get_running_loop().time()
-        if (
-            limit is None
-            or limit.expired()
-            or now >= waiting.started + self.queue_wait.total_seconds()
-        ):
-            return False
-        waiting.displayed = True
-        limit.reschedule(now + self._timeout.total_seconds())
-        return True
+        return waiting.show_now(self.queue_wait.total_seconds(), self._timeout.total_seconds())
 
     def cancel(self, owner: Owner, task: TaskId, run: RunId, /) -> int:
         """End the prompts of `owner` for `run` of `task` (and its crossing prompts, which have no

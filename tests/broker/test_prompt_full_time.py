@@ -183,3 +183,23 @@ def test_a_cancel_still_takes_down_a_prompt_that_waits_unshown() -> None:
             assert not prompts.answer(Owner(1), shown.prompt, Allowed(scope=GrantScope.TASK))
 
     asyncio.run(asyncio.wait_for(scenario(), 20))
+
+
+def test_a_shown_after_the_queue_wait_but_before_the_callback_runs_changes_nothing() -> None:
+    """The loop can be late: the stage's deadline has passed by the clock but its callback has not
+    run. The cap rests on `displayed` judging by the clock. Killed by: dropping that check."""
+
+    async def scenario() -> None:
+        async with rig() as (prompts, shell):
+            loop = asyncio.get_running_loop()
+            asking = asyncio.create_task(prompts.ask(prompt(), Owner(1)))
+            shown = await shell.next_prompt()
+            real = loop.time
+            loop.time = lambda: real() + QUEUE + 1  # type: ignore[method-assign]  # a late loop
+            try:
+                assert not prompts.displayed(Owner(1), shown.prompt)
+            finally:
+                loop.time = real  # type: ignore[method-assign]
+            assert await asking == Denied(reason="prompt_not_shown")
+
+    asyncio.run(asyncio.wait_for(scenario(), 20))

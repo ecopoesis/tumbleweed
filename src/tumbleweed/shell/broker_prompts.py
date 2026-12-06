@@ -176,6 +176,8 @@ class BrokerPrompts:
         if self._closed or connection.is_closed:
             return False
         card = card_of(request, self._titles(request.task))
+        if card.prompt in self._routes:
+            return False  # a repeated id: the live prompt keeps its route
         # The route first: `offer` may show the prompt at once, and `_displayed` needs it.
         self._routes[card.prompt] = (connection, loop)
         if not self.controller.offer(card, request.expires_in_ms / 1000, request.queue_ms / 1000):
