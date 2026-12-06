@@ -819,14 +819,20 @@ def test_remove_chain_needs_a_constant_number_of_descriptors(tmp_path: Path) -> 
     parent.mkdir()
     chain(parent, "deep", 1500)
 
-    done = subprocess.run(  # noqa: S603  (our own interpreter and script)
-        [sys.executable, "-c", _REMOVE_UNDER_A_LOW_LIMIT, str(parent)],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    root = Path(__file__).resolve().parents[2]
+    try:
+        done = subprocess.run(  # noqa: S603  (our own interpreter and script)
+            [sys.executable, "-c", _REMOVE_UNDER_A_LOW_LIMIT, str(parent)],
+            cwd=root,
+            env={"PYTHONPATH": str(root)},  # not the '' that -c adds, which PYTHONSAFEPATH drops
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    finally:
+        remove_chain(parent, "deep")  # only if the child failed: a chain left would break the
+        # next run's cleanup of this directory with RecursionError (#151)
 
     assert done.returncode == 0, done.stderr
     assert list(parent.iterdir()) == []
