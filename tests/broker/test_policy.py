@@ -1347,12 +1347,22 @@ class TestTheDecision:
         def forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("the decision function must be pure")
 
-        for name in ("stat", "lstat", "open", "fstat", "statvfs", "fstatvfs", "listdir"):
-            monkeypatch.setattr(os, name, forbidden)
-        # The deny rules list each home once for its hidden links (D33 (11)); nothing else is read.
-        decision = decide(tainted, [grant], asking, rules=world.rules, now=NOW)
-        decide(tainted, [], request_for_net(tainted), rules=world.rules, now=NOW)
-        select_grants(tainted, run_context(), [grant], rules=world.rules, now=NOW)
+        real_open = os.open
+
+        def directories_only(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            if not flags & os.O_DIRECTORY:
+                forbidden()
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+        # The deny rules open and list each home's directories once for hidden links (D33 (11));
+        # nothing else is read. Undone before the teardown, which needs the file system.
+        with monkeypatch.context() as patched:
+            for name in ("stat", "lstat", "fstat", "statvfs", "fstatvfs", "listdir"):
+                patched.setattr(os, name, forbidden)
+            patched.setattr(os, "open", directories_only)
+            decision = decide(tainted, [grant], asking, rules=world.rules, now=NOW)
+            decide(tainted, [], request_for_net(tainted), rules=world.rules, now=NOW)
+            select_grants(tainted, run_context(), [grant], rules=world.rules, now=NOW)
 
         assert isinstance(decision, Allow)
         assert (tainted.model_dump_json(), grant.model_dump_json()) == before

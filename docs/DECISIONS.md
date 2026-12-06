@@ -2780,53 +2780,69 @@ is a program the shell starts), so it is a recorded deviation: `services.tumblew
 adds it to a system that wants it, and the image does not (#178). The deferrals with issues:
 aarch64 and Parallels boot (#177), Piper (#178), the rollback (#179).
 
-(11) *Hidden entries of the home are denied as a class.* The kiosk runs `bash -l`; the user
-manager reads `~/.config/systemd/user` **and** `~/.local/share/systemd/user` (units, drop-ins);
-the session bus activates services from `~/.local/share/dbus-1/services`; `foot`, Sway, PipeWire
-and `bash` run what their config files say; and `~/.nix-profile/bin` comes before the system on
-`PATH` (a planted `passwd` in a terminal would take the password). A user-approved write grant on
-any of them runs outside the sandbox at the next login or activation (even a drop-in that
-restarts the broker without Landlock: the review reproduced it in the VM). A list of names cannot
-keep up with that, so the rule is a class, in `deny.py` where the decision is made: **no grant,
-read or write, may be or be inside any hidden entry directly in a home (`~/.<anything>`)**, on top
-of the named entries (which stay, for their labels and because the XDG variables can move
-`.config`, `.local/share` and `.local/state` out of `~/.`, where the class does not reach but the
-derived entries do). **A hidden entry that is a symbolic link counts as its target**
-(dotfile managers link `~/.config`, `~/.local/bin`, `~/.gitconfig` out of the hidden namespace;
-stow links `~/.config/nvim` *inside* a real `~/.config`): at every check the rules read the names
-in the home, in each real hidden directory (not `~/.cache`), in `~/.local/share`,
-`~/.local/state` and `~/.local/bin`, and in a relocated XDG home, resolve the links found, and
-refuse a request that is or is inside a target, by identity and by text, so a link made after the
-broker started is caught; a stored grant is compared by the targets' text; a **dangling** link
-refuses the text of its target (made absolute against the link, normalised, its existing prefix
-resolved), which a grant could otherwise create. **The target's ancestors are refused too**, as for a named entry (the review: a write grant on
+(11) *Hidden entries of the home are denied as a class.* The kiosk runs `bash -l`; the user manager
+reads `~/.config/systemd/user` **and** `~/.local/share/systemd/user` (units, drop-ins); the session
+bus activates services from `~/.local/share/dbus-1/services`; `foot`, Sway, PipeWire and `bash` run
+what their config files say; and `~/.nix-profile/bin` comes before the system on `PATH` (a planted
+`passwd` in a terminal would take the password). A user-approved write grant on any of them runs
+outside the sandbox at the next login or activation (even a drop-in that restarts the broker without
+Landlock: the review reproduced it in the VM). A list of names cannot keep up with that, so the rule
+is a class, in `deny.py` where the decision is made: **no grant, read or write, may be or be inside
+any hidden entry directly in a home (`~/.<anything>`)**, on top of the named entries (which stay,
+for their labels and because the XDG variables can move `.config`, `.local/share` and `.local/state`
+out of `~/.`, where the class does not reach but the derived entries do). **A hidden entry that is a
+symbolic link counts as its target** (dotfile managers link `~/.config`, `~/.local/bin`,
+`~/.gitconfig` out of the hidden namespace; stow links `~/.config/nvim` *inside* a real
+`~/.config`): at every check the rules read the names in the home and in each real hidden directory
+(not `~/.cache`), **three levels deep** (a link at `~/.config/a/b/c` is found, `~/.config/a/b/c/d`
+is not: stow folds a package at the highest directory it can, so `~/.config/a/b -> ~/dotfiles/a/b`
+is the usual deep case, #180); of `~/.local` only `share`, `state` and `bin` are walked (as deep,
+counted from each: the rest is programs and libraries) and its own direct children listed; a
+relocated XDG home is walked the same three levels. Each directory is opened once with
+`O_DIRECTORY|O_NOFOLLOW` and listed through that descriptor, so one swapped for a link after its
+parent was listed is recorded as a link and never scanned through (#187). Only real directories are
+walked: a link is recorded as a form, and the links inside what it leads to are not read
+(`~/.config/a -> ~/dotfiles/a` makes `~/dotfiles/a` protected whole, but a link inside it is not
+followed). The links found are resolved, and the cost grows with the names: measured on a fake home
+(200 apps in `~/.config`, Steam and flatpak trees under `~/.local/share`, 8,500 names reached) 18 ms
+per decision, against 9 ms before; on a real developer home (2,800 names reached) 7 ms against 3 ms;
+first read cold from disk, 70 ms once. A request that is or is inside a target is refused, by
+identity and by text, so a link made after the broker started is caught; a stored grant is compared
+by the targets' text; a **dangling** link refuses the text of its target (made absolute against the
+link, normalised, its existing prefix resolved), which a grant could otherwise create. **The
+target's ancestors are refused too**, as for a named entry (the review: a write grant on
 `~/dotfiles` reached `~/.gitconfig -> ~/dotfiles/a.txt`, a grant being a tree): the cost is the same
 as for `~`: any directory that holds the target of a scanned link is blocked along with its
-ancestors (`~/.local/bin/tool -> ~/code/tool/bin/tool` blocks `~/code/tool/bin`, `~/code/tool`
-and `~/code`), so a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
-Every name is read (a few milliseconds for a heavy home: Steam, flatpak and browsers
-under `~/.local/share` have a few hundred entries at that level), and the caps are **100,000
-names and 1024 links** per home and check (a stow user has dozens of links, one per app); a
-home over a cap or that cannot be read **refuses every request inside it** (fail closed,
-`UNCHECKED_HOME`); the names directly in the home count towards the 100,000 too. **Three cases are
-skipped, not refused, and every one is of a directory the user does NOT own:** a hidden
-sub-directory that cannot be searched (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo
-docker login`); one that cannot be listed (`EACCES`) and is not writable by the user (root's `0750`
-or `--x`: no link of the user's can be made in it); and one that is a broken FUSE mount of another
-user's (`EIO`, `ESTALE`, `ENODEV`, e.g. `allow_other`). Only the owner can change such a directory,
-so a link of the user's cannot become live in it behind the check; **what the user can still reach
-in it by name is scanned all the same:** a skipped `~/.local` that can be searched (root's `--x`)
-has its `bin`, `share` and `state` scanned by name, as they belong to the user and a link in
-them is theirs. Ownership is the uid `stat` reports, which a FUSE file system chooses itself
-(sshfs with `idmap=none` shows the remote's uids): a mount that claims to be another user's is
-skipped, which is the one place this rule can be wrong, and only where the user mounted it so.
-It is judged **without following a link** for what came from the listing (a directory replaced by
-a link since is not skipped, and a link is never another user's), and by what it leads to for a
-relocated XDG home, which may be a link. `ENOTCONN` is not a skip: a dead mount cannot be
-`stat`ed, so it fails closed whoever mounted it. Each skip is logged once by a
-`SkipLog` the service keeps for its lifetime (a rules object is built per request), naming the
-directory, and logged again if the home recovers and fails again (1024 messages at most, then one
-line saying the rest are not logged; a lock, as worker threads and the event loop both scan). **A directory the user owns is never skipped** (issue #181): a mode `000`
+ancestors (`~/.local/bin/tool -> ~/code/tool/bin/tool` blocks `~/code/tool/bin`, `~/code/tool` and
+`~/code`), so a dotfiles repository cannot be given whole. `~/.local/bin` is also a named entry.
+Every name is read, names only (no `stat` per entry), and the caps are **100,000 names and 1024
+links** per home and check (a stow user has dozens of links, one per app; a home that reaches the
+name cap costs about a tenth of a second per decision before it fails closed); a home over a cap or
+that cannot be read **refuses every request inside it** (fail closed, `UNCHECKED_HOME`); the names
+directly in the home count towards the 100,000 too. **Three cases are skipped, not refused, and
+every one is of a directory the user does NOT own:** a hidden sub-directory that cannot be searched
+(`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`); one that cannot be listed
+(`EACCES`) and is not writable by the user (root's `0750` or `--x`: no link of the user's can be
+made in it); and one that is a broken FUSE mount of another user's (`EIO`, `ESTALE`, `ENODEV`, e.g.
+`allow_other`). Only the owner can change such a directory, so a link of the user's cannot become
+live in it behind the check; **what the user can still reach in it by name is scanned all the
+same:** a skipped `~/.local` that can be searched (root's `--x`) has its `bin`, `share` and `state`
+scanned by name (the walk of each as deep as below, a link standing in place of one of them is
+root's and is not followed out), as they belong to the user and a link in them is theirs. Ownership
+is the uid `stat` reports, which a FUSE file system chooses itself (sshfs with `idmap=none` shows
+the remote's uids): a mount that claims to be another user's is skipped, which is the one place this
+rule can be wrong, and only where the user mounted it so. It is judged by `fstat` and `faccessat` of
+the directory that was opened without following a link (`O_NOFOLLOW`; a directory replaced by a link
+since is not scanned through, and is never skipped), and by what it leads to for the home and a
+relocated XDG home, which may be a link. A directory that cannot be read is examined through an
+`O_PATH` descriptor where the system has one (Linux); without (macOS) it cannot be shown to be
+another user's and refuses the home. `ENOTCONN` is not a skip: a dead mount cannot be `fstat`ed, so
+it fails closed whoever mounted it. Each skip is logged once by a `SkipLog` the service keeps for
+its lifetime (a rules object is built per request), naming the directory, and logged again if the
+home recovers and fails again (1024 messages at most, then one line saying the rest are not logged,
+said again once room was freed; a lock, as worker threads and the event loop both scan).
+
+**A directory the user owns is never skipped** (issue #181): a mode `000`
 directory, a mount of their own failing with `EIO`, or any dead mount (`ENOTCONN`: it cannot be
 `stat`ed, so no owner can be shown) refuses the whole home, because `chmod` or a remount makes a
 link inside live again, one the skip had not followed. The cost: a user's own locked or broken
@@ -2840,8 +2856,9 @@ entry is the fixed `home whose links are unchecked`); the audit log has the kind
 (`reason: static_deny`); the journal has an INFO line with the deny rule's label and relation for
 every static-deny refusal, and, for an unchecked home only, a WARNING that names the directory
 (once per directory). Each decision or selection reads the homes
-once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link deeper than
-that (`~/.config/a/b -> elsewhere`): #180. The one file-system read of the otherwise pure
+once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link more than three
+levels below a hidden directory (`~/.config/a/b/c/d`), and links inside what a link leads to.
+The one file-system read of the otherwise pure
 decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary
 places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
 tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace
