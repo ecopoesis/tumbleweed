@@ -656,8 +656,9 @@ broker's journal (`journalctl --user -u tumbleweed-broker`): it has a line for e
 naming the rule; the audit log (`~/.local/share/tumbleweed/broker/audit.jsonl`) records the
 refusal as `static_deny`. A hidden directory of yours that cannot be listed (a `chmod 000` one, a FUSE mount of your own
 that has died, or any dead mount) blocks grants anywhere in your home until you fix it (`chmod
-u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 1024 links in the places
-it looks at. The journal names the cause. Looking costs a few milliseconds per decision (7 ms on a
+u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 4096 links in the places
+it looks at. The journal names the cause; move a ccache or maildir tree out of your hidden
+folders (or deeper than three levels below one), or reduce the links, and the block ends. Looking costs a few milliseconds per decision (7 ms on a
 home of 2,800 names). A link to `/` or to a folder that holds your home (Wine's
 `~/.wine/dosdevices/z:`) is left out, so that it does not block everything; the journal names it.
 Root's own (`~/.docker` after `sudo docker

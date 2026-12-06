@@ -2815,95 +2815,98 @@ level 4) are the example that is not covered, and depth 4 would also reach Wine'
 0.4 ms, so the form of each is kept across decisions** in a `LinkCache` the service holds (with its
 `SkipLog`), served only while the link's and the target's `lstat`/`stat` signature (device, inode,
 change time) is the one it was resolved under, at most 4,096 links, and never for a dangling link.
-With 1,000 links at level 3 (home-manager's `recursive = true`, cursor themes under `~/.icons`) a
-decision cost about 0.4-0.6 s before and 16 ms after (the first decision after the service starts,
-or after a link changes, still pays). It does not see a directory in the middle of a target's path
-swapped for a link to another directory that holds the same final target. A refusal by a link's
-target is logged by the journal with the link (INFO, never in the refusal text). The cost grows with
-the names: measured on a fake home (200 apps in `~/.config`, Steam and flatpak trees under
-`~/.local/share`, 8,500 names reached) 18 ms per decision, against 9 ms before; on a real developer
-home (2,800 names reached) 7 ms against 3 ms; first read cold from disk, 70 ms once. **A link whose
-target is, or contains, the directory the link is in or a home of the rules protects nothing
-meaningful and is left out**: Wine's `~/.wine/dosdevices/z: -> /` (also
+The link cap is 4,096 because cursor themes put 70 to 150 alias links each at level 3 (about eight
+of them, or a big recursive home-manager tree, would pass 1,024). With 1,000 links at level 3
+(home-manager's `recursive = true`, cursor themes under `~/.icons`) a decision cost about 0.4-0.6 s
+before and 10-16 ms after; with 4,000 links, 1.3-1.9 s for the first and 29 ms after (the first
+decision after the service starts, or after a link changes, still pays). It does not see a directory
+in the middle of a target's path swapped for a link to another directory that holds the same final
+target. A refusal by a link's target is logged by the journal with the link (INFO, never in the
+refusal text). The cost grows with the names: measured on a fake home (200 apps in `~/.config`,
+Steam and flatpak trees under `~/.local/share`, 8,500 names reached) 18 ms per decision, against 9
+ms before; on a real developer home (2,800 names reached) 7 ms against 3 ms; first read cold from
+disk, 70 ms once. **A link whose target is, or contains, the directory the link is in or a home of
+the rules protects nothing meaningful and is left out**: Wine's `~/.wine/dosdevices/z: -> /` (also
 `~/.cxoffice/<bottle>/dosdevices/z:`) would make every path inside a protected target, and every
 grant would be refused; the link is named once in the journal (a WARNING through the `SkipLog`, the
-path in the journal only), the other links of the prefix (`c: -> ../drive_c`) are kept. A target
-that contains only another home of the rules and not this one is kept. A request that is or is
-inside a target is refused, by identity and by text, so a link made after the broker started is
-caught; a stored grant is compared by the targets' text; a **dangling** link refuses the text of its
-target (made absolute against the link, normalised, its existing prefix resolved), which a grant
-could otherwise create. **The target's ancestors are refused too**, as for a named entry (the
-review: a write grant on `~/dotfiles` reached `~/.gitconfig -> ~/dotfiles/a.txt`, a grant being a
-tree): the cost is the same as for `~`: any directory that holds the target of a scanned link is
-blocked along with its ancestors (`~/.local/bin/tool -> ~/code/tool/bin/tool` blocks
-`~/code/tool/bin`, `~/code/tool` and `~/code`), so a dotfiles repository cannot be given whole.
-`~/.local/bin` is also a named entry. Every name is read, names only (no `stat` per entry), and the
-caps are **100,000 names and 1024 links** per home and check (a stow user has dozens of links, one
-per app; measured: a home with 95,000 names in one hidden directory, just under the cap, costs 53 ms
-per decision, about 0.55 ms per thousand names, and one over the cap fails fast, at 28 ms. Only
-`~/.cache` and the Trash are skipped, being what the freedesktop specifications make disposable; a
-list of high-volume directories (`~/.ccache`, maildirs) would be a hole by name, so a maildir or
-ccache tree that passes the cap locks the home, the journal names the directory, and the user moves
-it out of the hidden namespace); a home over a cap or that cannot be read **refuses every request
-inside it** (fail closed, `UNCHECKED_HOME`); the names directly in the home count towards the
-100,000 too. **Three cases are skipped, not refused, and every one is of a directory the user does
-NOT own:** a hidden sub-directory that cannot be searched (`EACCES` and no `x`: a root-owned
-`~/.docker` from `sudo docker login`); one that cannot be listed (`EACCES`) and is not writable by
-the user (root's `0750` or `--x`: no link of the user's can be made in it); and one that is a broken
-FUSE mount of another user's (`EIO`, `ESTALE`, `ENODEV`, e.g. `allow_other`). Only the owner can
-change such a directory, so a link of the user's cannot become live in it behind the check; **the
-one place where what the user can still reach by name is scanned all the same is `~/.local`:** a
-skipped `~/.local` that can be searched (root's `--x`) has its `bin`, `share` and `state` scanned by
-name (the walk of each as deep as below, a link standing in place of one of them is root's and is
-not followed out), as they belong to the user and a link in them is theirs. A directory that fails
-at the **open** (`EIO`, `ESTALE`, `ENODEV` from a broken FUSE mount) is judged like one that fails
-at the listing: skipped if `lstat` of its name, never followed, says it is another user's, the home
-refused otherwise. A home path that is not a directory has nothing to check. Ownership is the uid
-`fstat` reports, which a FUSE file system chooses itself (sshfs with `idmap=none` shows the remote's
-uids): a mount that claims to be another user's is skipped, which is the one place this rule can be
-wrong, and only where the user mounted it so. It is judged by `fstat` and `faccessat` of the
-directory that was opened without following a link (`O_NOFOLLOW`; a directory replaced by a link
-since is not scanned through, and is never skipped), and by what it leads to for the home and a
-relocated XDG home, which may be a link. A directory that cannot be read is examined through an
-`O_PATH` descriptor where the system has one (Linux); without (macOS) by `lstat` of its name in its
-parent (the same race class as a swap between two scans), as before #187. `ENOTCONN` is not a skip:
-a dead mount cannot be `fstat`ed, so it fails closed whoever mounted it. Each skip is logged once by
-a `SkipLog` the service keeps for its lifetime (a rules object is built per request), naming the
-directory, and logged again if the home recovers and fails again (1024 messages at most, then one
-line saying the rest are not logged, said again once room was freed; a lock, as worker threads and
-the event loop both scan).  **A directory the user owns is never skipped** (issue #181): a mode
-`000` directory, a mount of their own failing with `EIO`, or any dead mount (`ENOTCONN`: it cannot
-be `stat`ed, so no owner can be shown) refuses the whole home, because `chmod` or a remount makes a
-link inside live again, one the skip had not followed. The cost: a user's own locked or broken
-directory blocks grants anywhere in that home until it is fixed (`chmod u+rwx`, `fusermount -u`),
-and the journal's WARNING names it. **Fail closed:** any sub-directory the user owns, or can write,
-that cannot be listed (also with `x`, `r` missing: a link inside can be followed by name and cannot
-be listed), an unreadable home, and any other error. **What each place shows:** the model and the
-user see only the fixed text "the path is inside a protected location" (the refusal names the rule,
-never a path, and an unchecked home's entry is the fixed `home whose links are unchecked`); the
-audit log has the kind of the refusal (`reason: static_deny`); the journal has an INFO line with the
-deny rule's label and relation for every static-deny refusal, and, for an unchecked home only, a
-WARNING that names the directory (once per directory). Each decision or selection reads the homes
-once (`DenyRules.listed()`), not once per stored grant. **Not covered:** a link more than three
-levels below a hidden directory (`~/.config/a/b/c/d`: `stow --no-folding`, or stow unfolding a
-directory two packages share, links every file, so `~/.config/nvim/lua/plugins/x.lua` is missed;
-#192), and links inside what a link leads to. The one file-system read of the otherwise pure
-decision is that listing. `~` itself was already refused as the ancestor of those entries. Ordinary
-places (`~/Documents`, `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a
-tool cannot be given `~/.config/<its own>` to keep settings in; its files go in its workspace (D7),
-and a user who wants a dotfile changed does it in the terminal. Tests: every probe path of the
-review, a stored grant, ordinary places, and the VM test, where a shell that would say yes to each
-is never asked and nothing is granted. Not covered (follow-ups if wanted):
-`~/.local/lib/python*/site-packages` is a hidden entry and so refused; `~/bin` is **not** hidden but
-Debian's default `~/.profile` puts it on `PATH`, so it is a named entry (`HOME_DENY`); a
-**relocated** config, data or state home (`XDG_*_HOME` outside a hidden entry) is itself a deny
-entry, with what is in it (the class does not reach it); `~/Library/LaunchAgents` (macOS login
-items) is not covered: macOS is not a broker target for the kiosk and `Library/` has its own named
-entries; paths outside a home (`/etc`, a mount) are the system list's. The module also refuses a
-`settings` attribute named like a secret and a `key_file` in the store (or a link into it: `/nix/`,
-`/run/current-system`), because the store is world-readable. The `btrfs` program the broker uses is
-the wrapper's store path on Nix; elsewhere a lookup is used only if every part of the resolved way
-is root's alone (see (4)).
+path in the journal only), the other links of the prefix (`c: -> ../drive_c`) are kept. The same
+holds for a target that contains **any** home of the rules, not only this one: every home is the
+same user's, and an ancestor of any of them would refuse everything in it; a link to a sibling of
+another home is kept. A request that is or is inside a target is refused, by identity and by text,
+so a link made after the broker started is caught; a stored grant is compared by the targets' text;
+a **dangling** link refuses the text of its target (made absolute against the link, normalised, its
+existing prefix resolved), which a grant could otherwise create. **The target's ancestors are
+refused too**, as for a named entry (the review: a write grant on `~/dotfiles` reached `~/.gitconfig
+-> ~/dotfiles/a.txt`, a grant being a tree): the cost is the same as for `~`: any directory that
+holds the target of a scanned link is blocked along with its ancestors (`~/.local/bin/tool ->
+~/code/tool/bin/tool` blocks `~/code/tool/bin`, `~/code/tool` and `~/code`), so a dotfiles
+repository cannot be given whole. `~/.local/bin` is also a named entry. Every name is read, names
+only (no `stat` per entry), and the caps are **100,000 names and 4096 links** per home and check (a
+stow user has dozens of links, one per app; measured: a home with 95,000 names in one hidden
+directory, just under the cap, costs 53 ms per decision, about 0.55 ms per thousand names, and one
+over the cap fails fast, at 28 ms. Only `~/.cache` and the Trash are skipped, being what the
+freedesktop specifications make disposable; a list of high-volume directories (`~/.ccache`,
+maildirs) would be a hole by name, so a maildir or ccache tree that passes the cap locks the home,
+the journal names the directory, and the user moves it out of the hidden namespace); a home over a
+cap or that cannot be read **refuses every request inside it** (fail closed, `UNCHECKED_HOME`); the
+names directly in the home count towards the 100,000 too. **Three cases are skipped, not refused,
+and every one is of a directory the user does NOT own:** a hidden sub-directory that cannot be
+searched (`EACCES` and no `x`: a root-owned `~/.docker` from `sudo docker login`); one that cannot
+be listed (`EACCES`) and is not writable by the user (root's `0750` or `--x`: no link of the user's
+can be made in it); and one that is a broken FUSE mount of another user's (`EIO`, `ESTALE`,
+`ENODEV`, e.g. `allow_other`). Only the owner can change such a directory, so a link of the user's
+cannot become live in it behind the check; **the one place where what the user can still reach by
+name is scanned all the same is `~/.local`:** a skipped `~/.local` that can be searched (root's
+`--x`) has its `bin`, `share` and `state` scanned by name (the walk of each as deep as below, a link
+standing in place of one of them is root's and is not followed out), as they belong to the user and
+a link in them is theirs. A directory that fails at the **open** (`EIO`, `ESTALE`, `ENODEV` from a
+broken FUSE mount) is judged like one that fails at the listing: skipped if `lstat` of its name,
+never followed, says it is another user's, the home refused otherwise. A home path that is not a
+directory has nothing to check. Ownership is the uid `fstat` reports, which a FUSE file system
+chooses itself (sshfs with `idmap=none` shows the remote's uids): a mount that claims to be another
+user's is skipped, which is the one place this rule can be wrong, and only where the user mounted it
+so. It is judged by `fstat` and `faccessat` of the directory that was opened without following a
+link (`O_NOFOLLOW`; a directory replaced by a link since is not scanned through, and is never
+skipped), and by what it leads to for the home and a relocated XDG home, which may be a link. A
+directory that cannot be read is examined through an `O_PATH` descriptor where the system has one
+(Linux); without (macOS) by `lstat` of its name in its parent (the same race class as a swap between
+two scans), as before #187. `ENOTCONN` is not a skip: a dead mount cannot be `fstat`ed, so it fails
+closed whoever mounted it. Each skip is logged once by a `SkipLog` the service keeps for its
+lifetime (a rules object is built per request), naming the directory, and logged again if the home
+recovers and fails again (1024 messages at most, then one line saying the rest are not logged, said
+again once room was freed; a lock, as worker threads and the event loop both scan).  **A directory
+the user owns is never skipped** (issue #181): a mode `000` directory, a mount of their own failing
+with `EIO`, or any dead mount (`ENOTCONN`: it cannot be `stat`ed, so no owner can be shown) refuses
+the whole home, because `chmod` or a remount makes a link inside live again, one the skip had not
+followed. The cost: a user's own locked or broken directory blocks grants anywhere in that home
+until it is fixed (`chmod u+rwx`, `fusermount -u`), and the journal's WARNING names it. **Fail
+closed:** any sub-directory the user owns, or can write, that cannot be listed (also with `x`, `r`
+missing: a link inside can be followed by name and cannot be listed), an unreadable home, and any
+other error. **What each place shows:** the model and the user see only the fixed text "the path is
+inside a protected location" (the refusal names the rule, never a path, and an unchecked home's
+entry is the fixed `home whose links are unchecked`); the audit log has the kind of the refusal
+(`reason: static_deny`); the journal has an INFO line with the deny rule's label and relation for
+every static-deny refusal, and, for an unchecked home only, a WARNING that names the directory (once
+per directory). Each decision or selection reads the homes once (`DenyRules.listed()`), not once per
+stored grant. **Not covered:** a link more than three levels below a hidden directory
+(`~/.config/a/b/c/d`: `stow --no-folding`, or stow unfolding a directory two packages share, links
+every file, so `~/.config/nvim/lua/plugins/x.lua` is missed; #192), and links inside what a link
+leads to. The one file-system read of the otherwise pure decision is that listing. `~` itself was
+already refused as the ancestor of those entries. Ordinary places (`~/Documents`, `~/Pictures/x`, a
+`.hidden` inside a project) are unaffected. The cost: a tool cannot be given `~/.config/<its own>`
+to keep settings in; its files go in its workspace (D7), and a user who wants a dotfile changed does
+it in the terminal. Tests: every probe path of the review, a stored grant, ordinary places, and the
+VM test, where a shell that would say yes to each is never asked and nothing is granted. Not covered
+(follow-ups if wanted): `~/.local/lib/python*/site-packages` is a hidden entry and so refused;
+`~/bin` is **not** hidden but Debian's default `~/.profile` puts it on `PATH`, so it is a named
+entry (`HOME_DENY`); a **relocated** config, data or state home (`XDG_*_HOME` outside a hidden
+entry) is itself a deny entry, with what is in it (the class does not reach it);
+`~/Library/LaunchAgents` (macOS login items) is not covered: macOS is not a broker target for the
+kiosk and `Library/` has its own named entries; paths outside a home (`/etc`, a mount) are the
+system list's. The module also refuses a `settings` attribute named like a secret and a `key_file`
+in the store (or a link into it: `/nix/`, `/run/current-system`), because the store is
+world-readable. The `btrfs` program the broker uses is the wrapper's store path on Nix; elsewhere a
+lookup is used only if every part of the resolved way is root's alone (see (4)).
 
 (12) *Ending the kiosk session.* Cage asked to stop (SIGTERM, which is what `pkill cage` sends
 from the second console, the README's way out of a hung shell) waits for its child, and the shell

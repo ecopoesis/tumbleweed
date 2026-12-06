@@ -1228,8 +1228,20 @@ class TestAHomeThatCannotBeChecked:
 
         assert relation_of(world, target / "nvim") == ("hidden entries of the home", INSIDE)
 
-    def test_more_links_than_are_resolved_refuse_the_whole_home(self, world: World) -> None:
-        for number in range(1100):
+    def test_a_home_with_as_many_links_as_the_cap_is_checked(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 40)
+        for number in range(40):
+            (world.home / f".link{number}").symlink_to(world.home / "Documents")
+
+        assert relation_of(world, world.home / "Photos") is None
+
+    def test_more_links_than_are_resolved_refuse_the_whole_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 40)
+        for number in range(41):
             (world.home / f".link{number}").symlink_to(world.home / "Documents")
 
         found = relation_of(world, world.home / "Photos")
@@ -2208,6 +2220,47 @@ class TestLinksThatLeadToTheWholeFileSystem:
         )
 
         assert DenyRules.build(context).check(resolve(world.base / "elsewhere" / "x")) is None
+
+
+class TestLinksAboveAnyHomeOfTheRules:
+    """Every home of the rules is the same user's: a link to a place that contains any of them
+    protects nothing meaningful, and refusing it would refuse everything in that home."""
+
+    def two_homes(self, world: World) -> tuple[Path, DenyRules]:
+        other = world.base / "x" / "hb"
+        (other / ".config").mkdir(parents=True)
+        (world.base / "x" / "repo").mkdir()
+        context = DenyContext(
+            homes=(str(world.home), str(other)),
+            config_home=world.context.config_home,
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        return other, DenyRules.build(context)
+
+    def test_a_link_to_a_directory_that_contains_another_home_is_left_out(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _, rules = self.two_homes(world)
+        (world.home / ".config" / "l").symlink_to(world.base / "x")
+
+        with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+            assert rules.check(resolve(world.base / "x" / "repo")) is None
+
+        assert "not treated as a protected target" in caplog.text
+
+    def test_a_link_to_a_sibling_of_the_other_home_is_still_recorded(self, world: World) -> None:
+        _, rules = self.two_homes(world)
+        sibling = world.base / "x" / "sibling"
+        sibling.mkdir()
+        (world.home / ".config" / "l").symlink_to(sibling)
+
+        match = rules.check(resolve(sibling / "f"))
+
+        assert match is not None
+        assert match.entry == "hidden entries of the home"
 
 
 class TestALinkOutsideTheHomeToTheHome:

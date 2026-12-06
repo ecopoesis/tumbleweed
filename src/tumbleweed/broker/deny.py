@@ -34,7 +34,7 @@ home, and each real hidden directory (not `~/.cache`; of `~/.local` only `share`
 `bin`) down to `_MAX_DEPTH` (3) levels, so `~/.config/a/b/c` is looked at and `~/.config/a/b/c/d`
 is not. Names only (`os.scandir` of a directory opened once, no `stat` per entry): 7 ms for a
 home of 2,800 names, 18 ms for a fake one of 8,500 (Steam, flatpak, 200 apps in `~/.config`),
-and the caps are 100,000 names and 1024 links per home and check. A home that cannot be read,
+and the caps are 100,000 names and 4096 links per home and check. A home that cannot be read,
 or is over a cap, refuses every request inside it. A link deeper than that is not followed.
 
 Limits.
@@ -294,7 +294,7 @@ _XDG: Final = (
 _DATA_VOLUME: Final = ("system", "volumes", "data")  # folded, as the forms hold them
 _MAX_HOMES: Final = 4
 _MAX_ENTRIES: Final = 100_000  # names read per home and check, over every directory scanned
-_MAX_LINKS: Final = 1024  # links resolved per home and check; past either cap the home is unchecked
+_MAX_LINKS: Final = 4096  # links resolved per home and check; past either cap the home is unchecked
 _MAX_EXTRA: Final = 64
 _LABEL_PATTERN: Final = r"[ -~]{1,64}"  # printable ASCII: a label goes into logs and prompts
 
@@ -595,7 +595,7 @@ class _Dir(NamedTuple):
             os.close(self.fd)
 
 
-_MAX_CACHED: Final = 4 * _MAX_LINKS  # links whose resolved form is kept (all homes)
+_MAX_CACHED: Final = _MAX_LINKS  # links whose resolved form is kept (all homes)
 
 
 @final
