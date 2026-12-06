@@ -1880,6 +1880,63 @@ class TestTheLinkCache:
 
         assert resolved == [str(link), str(link)]
 
+    PROBES = ("repos", "repos/dotfiles", "repos/dotfiles/nvim", "dotfiles", "dotfiles/nvim")
+
+    def outcomes(self, rules: DenyRules, world: World) -> list[tuple[str, DenyRelation] | None]:
+        found = [rules.check(resolve(world.home / each)) for each in self.PROBES]
+        return [None if one is None else (one.entry, one.relation) for one in found]
+
+    def test_a_repository_moved_with_a_compatibility_link_left_behind(self, world: World) -> None:
+        """`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`: the link and its
+        target keep their inodes and times, and the route of the target changes."""
+        (world.home / "dotfiles" / "nvim").mkdir(parents=True)
+        (world.home / "repos").mkdir()
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(world.home / "dotfiles")) is not None
+
+        (world.home / "dotfiles").rename(world.home / "repos" / "dotfiles")
+        (world.home / "dotfiles").symlink_to("repos/dotfiles")
+
+        cached = self.outcomes(self.rules(world, log), world)
+        assert cached == self.outcomes(DenyRules.build(world.context), world)  # a fresh cache
+        assert cached[0] == (self.HIDDEN, ANCESTOR)  # ~/repos holds the target now
+        stored = StoredPath(path=str(world.home / "repos"), identity=FsIdentity(fsid=1, ino=2))
+        assert self.rules(world, log).check_text(stored) is not None
+
+    def test_a_parent_directory_renamed_without_a_link_leaves_no_old_form(
+        self, world: World
+    ) -> None:
+        (world.home / "dotfiles" / "nvim").mkdir(parents=True)
+        (world.home / "repos").mkdir()
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "dotfiles"))
+
+        (world.home / "dotfiles").rename(world.home / "repos" / "dotfiles")
+
+        cached = self.outcomes(self.rules(world, log), world)
+        assert cached == self.outcomes(DenyRules.build(world.context), world)
+
+    def test_a_link_in_the_middle_of_the_path_pointed_elsewhere(self, world: World) -> None:
+        """`~/dotfiles` is a link that is pointed at another place that holds the same target
+        (a hard-to-see change: the target's own inode and times do not move)."""
+        real = world.home / "real" / "nvim"
+        real.mkdir(parents=True)
+        (world.home / "dotfiles").symlink_to(world.home / "real")
+        (world.home / "repos").mkdir()
+        (world.home / ".config" / "nvim").symlink_to(world.home / "dotfiles" / "nvim")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "dotfiles"))
+
+        (world.home / "real").rename(world.home / "repos" / "real")
+        (world.home / "dotfiles").unlink()
+        (world.home / "dotfiles").symlink_to(world.home / "repos" / "real")
+
+        cached = self.outcomes(self.rules(world, log), world)
+        assert cached == self.outcomes(DenyRules.build(world.context), world)
+        assert cached[0] == (self.HIDDEN, ANCESTOR)
+
     def test_a_target_that_goes_away_is_resolved_again_as_dangling(
         self, world: World, resolved: list[str]
     ) -> None:
@@ -1976,6 +2033,18 @@ class TestTheTrashIsNotWalked:
             (files / f"f{number}").touch()
 
         assert relation_of(world, world.home / "Documents") is None
+
+    def test_a_directory_called_trash_elsewhere_is_walked(self, world: World) -> None:
+        target = world.home / "code" / "proj"
+        target.mkdir(parents=True)
+        elsewhere = world.home / ".config" / "x" / "Trash"
+        elsewhere.mkdir(parents=True)
+        (elsewhere / "l").symlink_to(target)
+        share = world.home / ".local" / "state" / "Trash"
+        share.mkdir(parents=True)
+        (share / "l").symlink_to(target)
+
+        assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
 
     def test_the_same_link_beside_the_trash_is_followed(self, world: World) -> None:
         target = world.home / "code" / "proj"

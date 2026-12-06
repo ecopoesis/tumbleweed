@@ -607,19 +607,20 @@ class LinkCache:
 
     An entry is served only while the link and what it leads to look as they did: the link's
     device, inode and change time (`lstat`; a change of the modification time changes it too),
-    and the target's device, inode and change time (`stat`, which follows). A link retargeted,
-    replaced or removed, or a target removed, replaced or moved, makes a different signature and
-    the link is resolved again; a
-    dangling link, which is cheap to resolve and depends on text, is never cached. What it does
-    not see: a directory in the middle of the target's path swapped for a link to another
-    directory that holds the same final target (a different chain of identities, the same
-    inode)."""
+    the target's device, inode and change time (`stat`, which follows), and **the route**: where
+    the directory that holds the target really is now (`realpath` of it, plus the target's own
+    name). The route is what a directory moved with a compatibility link left behind
+    (`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) changes while the link
+    and the target keep their inodes and times; the form holds the old chain of directories and
+    would not protect `~/repos`. The directory's route is looked up once per decision for all
+    the links in it (`routes`). Anything different makes the link resolved again; a dangling
+    link, which is cheap to resolve and depends on text, is never cached."""
 
     __slots__ = ("_items", "_lock")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._items: dict[str, tuple[tuple[int, ...], DenyForm]] = {}
+        self._items: dict[str, tuple[tuple[int, ...], str, DenyForm]] = {}
 
     @staticmethod
     def _signature(link: str) -> tuple[int, ...] | None:
@@ -637,22 +638,38 @@ class LinkCache:
             target.st_ctime_ns,
         )
 
-    def form(self, link: str) -> DenyForm | None:
+    @staticmethod
+    def _route(link: str, routes: dict[str, str]) -> str | None:
+        """Where the target of `link` really is, its directory looked up once in `routes`."""
+        try:
+            text = os.readlink(link)  # noqa: PTH115  (pathlib parses again: see `_signature`)
+        except OSError:
+            return None
+        joined = posixpath.join(posixpath.dirname(link), text)
+        parent, name = posixpath.split(joined)
+        if name in ("", ".", ".."):
+            return os.path.realpath(joined)
+        if parent not in routes:
+            routes[parent] = os.path.realpath(parent)
+        return posixpath.join(routes[parent], name)
+
+    def form(self, link: str, routes: dict[str, str]) -> DenyForm | None:
         signature = self._signature(link)
-        if signature is not None:
+        route = self._route(link, routes) if signature is not None else None
+        if route is not None:
             with self._lock:
                 hit = self._items.get(link)
-            if hit is not None and hit[0] == signature:
-                return hit[1]
+            if hit is not None and hit[:2] == (signature, route):
+                return hit[2]
         form = _link_form(link)
         if form is not None:
             form = replace(form, origin=link)
-        if signature is not None and form is not None:
+        if signature is not None and route is not None and form is not None:
             with self._lock:
                 self._items.pop(link, None)
                 while len(self._items) >= _MAX_CACHED:
                     del self._items[next(iter(self._items))]
-                self._items[link] = (signature, form)
+                self._items[link] = (signature, route, form)
         return form
 
 
@@ -665,18 +682,19 @@ class _Forms:
     would be inside it and every grant refused. It is not recorded; the link is named in
     `ignored`, for the journal."""
 
-    __slots__ = ("_scoped", "cache", "homes", "ignored", "items")
+    __slots__ = ("_routes", "_scoped", "cache", "homes", "ignored", "items")
 
     def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache) -> None:
         self.homes = homes
         self.cache = cache
         self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
+        self._routes: dict[str, str] = {}  # the directories of targets, looked up once
         self.items: list[DenyForm] = []
         self.ignored: list[str] = []
 
     def add_link(self, link: str) -> None:
         """Record where the link at `link` leads (see `LinkCache`)."""
-        form = self.cache.form(link)
+        form = self.cache.form(link, self._routes)
         if form is not None:
             self.add(form, link)
 
