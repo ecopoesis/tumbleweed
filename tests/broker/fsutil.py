@@ -48,13 +48,25 @@ def remove_chain(parent: Path, name: str) -> None:
             os.close(here)
             here = child
             names.append(current)
-            with os.scandir(here) as scan:
-                entries = [entry.name for entry in scan]
+            try:
+                with os.scandir(here) as scan:
+                    entries = [entry.name for entry in scan]
+            except OSError:  # a level that cannot be listed ends the descent: remove what is open
+                LOG.warning(
+                    "could not list %s in the chain under %s", current, parent, exc_info=True
+                )
+                break
             if not entries:
                 break
             current = entries[0]
         for each in reversed(names):  # up: step to the parent, then remove the child by name
-            above = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=here)
+            try:
+                above = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=here)
+            except OSError:  # cannot climb: the rest of the chain stays, and is named
+                LOG.warning(
+                    "could not step above %s in the chain under %s", each, parent, exc_info=True
+                )
+                break
             os.close(here)
             here = above
             try:

@@ -170,7 +170,8 @@ the invocation log, the chat or the model's context (ARCHITECTURE I6). `ANTHROPI
 ignored: the SDK's debug output would hold your prompts.
 
 Settings live in `$XDG_CONFIG_HOME/tumbleweed/config.toml` (all optional, no secrets in it; the
-file must not be writable by others). Environment variables override it:
+file must not be writable by others: a file you create by hand must be `chmod 600`, as under a
+umask of 002 it is made 0664 and refused). Environment variables override it:
 
 ```toml
 [agent]
