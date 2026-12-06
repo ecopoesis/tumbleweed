@@ -254,3 +254,28 @@ def test_a_cancelled_or_ended_crossing_is_refused_and_audited_as_such() -> None:
             assert entry.prompt == shown.prompt
 
     run(scenario)
+
+
+def test_a_crossing_whose_task_ends_mid_prompt_is_audited_as_cancelled() -> None:
+    from tests.broker.test_connection_prompts import setup_crossing, shown_prompt
+    from tumbleweed.broker.audit import ConnectionRefused
+
+    async def scenario() -> None:
+        async with running(ask_shell=True) as rig:
+            shell = FakeShell()
+            client = await rig.client(handler=shell)
+            task, producer, sink = await setup_crossing(rig, client, shell)
+
+            pending = asyncio.create_task(client.connect_tools(task, producer, "out", sink, "src"))
+            shown = await shown_prompt(shell)
+            await client.end_task(task)
+            with pytest.raises(BrokerRefused):
+                await pending
+            late = await allow(client, shown, scope="once")
+
+            assert shell.closed == [shown.prompt]
+            assert isinstance(late, Refused)
+            (entry,) = rig.audit_of(ConnectionRefused)
+            assert entry.reason == "crossing_cancelled"
+
+    run(scenario)
