@@ -46,4 +46,4 @@ if [ "$first_shard" = 1 ]; then
 fi
 
 step "pytest ${shard_args[*]}"
-uv run pytest --durations=0 --durations-min=0.05 "${shard_args[@]}"  # TEMPORARY
+uv run pytest "${shard_args[@]}"

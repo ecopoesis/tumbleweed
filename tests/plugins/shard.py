@@ -5,6 +5,10 @@ to exactly one shard, chosen by a stable hash of its path (never `hash()`, which
 process), so every job computes the same partition with no shared state and no extra dependency.
 Whole files, not single tests: module-scoped fixtures and parametrized families stay together.
 
+The heavy files have their slice in `shard_table.py`, balanced by time from CI's own durations
+(`scripts/shard_table.py`); every other file, and any file added since, falls back to the hash, so
+the partition is complete whatever the table says.
+
 A malformed spec, or a shard that selects nothing, is an error: a typo must never turn into a green
 run that tested nothing. `tests/test_shard.py` proves that the shards of the real suite are
 disjoint and together are the whole collection, and that `ci.yml` runs them all.
@@ -14,6 +18,8 @@ import re
 import zlib
 
 import pytest
+
+from tests.plugins.shard_table import SLICE_COUNT, SLICES
 
 _SPEC = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 
@@ -32,6 +38,8 @@ def parse_shard(text: str) -> tuple[int, int]:
 def shard_of(nodeid: str, count: int) -> int:
     """The 1-based shard that runs the file of this node id."""
     path = nodeid.partition("::")[0]
+    if count == SLICE_COUNT and path in SLICES:
+        return SLICES[path]
     return zlib.crc32(path.encode()) % count + 1
 
 

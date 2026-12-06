@@ -5,16 +5,20 @@ shrink without any job failing. These tests are the guard; the pytester tests pr
 behaviour on a small project, and the real-suite tests prove it on this one.
 """
 
+import importlib.util
 import re
 import subprocess
 import sys
+import zlib
 from collections import Counter
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 from tests.plugins import host
 from tests.plugins.shard import parse_shard, shard_of
+from tests.plugins.shard_table import SLICE_COUNT, SLICES
 
 ROOT = Path(__file__).resolve().parents[1]
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
@@ -41,8 +45,14 @@ def test_parse_shard_refuses_everything_else(text: str) -> None:
 def test_the_partition_is_stable_across_processes_and_versions() -> None:
     """Fixed expectations: the builtin `hash()` is salted per process, so a partition made with it
     would differ between the N jobs, and tests would run twice or never."""
-    assert [shard_of("tests/core/test_ids.py::test_x", n) for n in (1, 2, 3)] == [1, 2, 1]
-    assert [shard_of("tests/test_scripts.py", n) for n in (1, 2, 3)] == [1, 2, 3]
+    # A path outside the shard table, so that this is the hash and not a table lookup.
+    assert [shard_of("tests/zz_not_in_table/test_x.py::t", n) for n in (1, 2, 3, 4, 5)] == [
+        1,
+        2,
+        3,
+        4,
+        3,
+    ]
 
 
 def test_a_files_tests_stay_in_one_shard() -> None:
@@ -182,3 +192,91 @@ def test_the_real_suite_is_split_into_disjoint_complete_shards() -> None:
         assert not set(part) & set(union), f"in two shards: {sorted(set(part) & set(union))}"
         union.update(part)
     assert union == everything, "a test is in no shard, or a shard runs one the full run lacks"
+
+
+def _generator() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "shard_table_script", ROOT / "scripts/shard_table.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+DURATIONS_LOG = """\
+2026-12-06T19:00:00Z ============ slowest durations ============
+2026-12-06T19:00:00Z 10.00s call     tests/a/test_big.py::test_one
+2026-12-06T19:00:00Z 5.00s setup    tests/a/test_big.py::test_one
+2026-12-06T19:00:00Z 9.00s call     tests/b/test_mid.py::test_x[p-1]
+2026-12-06T19:00:00Z 8.00s call     tests/c/test_mid2.py::TestC::test_y
+2026-12-06T19:00:00Z 1.00s teardown tests/d/test_small.py::test_z
+2026-12-06T19:00:00Z 0.10s call     tests/d/test_small.py::test_w
+2026-12-06T19:00:00Z (4 durations < 0.05s hidden.)
+"""
+
+
+def test_the_generator_sums_per_file_and_packs_longest_first_around_the_prelude() -> None:
+    script = _generator()
+    seconds = script.file_seconds([DURATIONS_LOG])
+    assert seconds == {
+        "tests/a/test_big.py": 15.0,
+        "tests/b/test_mid.py": 9.0,
+        "tests/c/test_mid2.py": 8.0,
+        "tests/d/test_small.py": pytest.approx(1.1),
+    }
+    # Slice 1 starts 12 s behind: loads 12/0/0, big -> 2 (a tie goes to the lower index), then
+    # mid -> 3 (9 < 12 and 15), mid2 -> 3 again (9 < 12), and the small file -> 1 (12 < 15, 17).
+    assert script.pack(seconds, 3, 12.0) == {
+        "tests/a/test_big.py": 2,
+        "tests/b/test_mid.py": 3,
+        "tests/c/test_mid2.py": 3,
+        "tests/d/test_small.py": 1,
+    }
+
+
+def test_the_generated_table_is_the_module_the_plugin_reads(tmp_path: Path) -> None:
+    script = _generator()
+    log = tmp_path / "log"
+    log.write_text(DURATIONS_LOG)
+    output = tmp_path / "shard_table.py"
+
+    assert (
+        script.main(["--slices", "3", "--prelude-seconds", "12", "--output", str(output), str(log)])
+        == 0
+    )
+
+    namespace: dict[str, object] = {}
+    exec(compile(output.read_text(), str(output), "exec"), namespace)  # noqa: S102  (our generator's output, in a test)
+    assert namespace["SLICE_COUNT"] == 3
+    assert namespace["SLICES"] == script.pack(script.file_seconds([DURATIONS_LOG]), 3, 12.0)
+
+
+def test_the_table_only_names_real_files_and_real_slices() -> None:
+    assert SLICE_COUNT == CI_SHARDS
+    for path, index in SLICES.items():
+        assert (ROOT / path).is_file(), f"{path} is in the shard table but does not exist"
+        assert 1 <= index <= SLICE_COUNT
+
+
+def test_the_table_decides_its_files_and_the_hash_everything_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(SLICES, "tests/a.py", 3)
+    assert shard_of("tests/a.py::test", SLICE_COUNT) == 3
+    # A table made for N slices says nothing about any other N.
+    assert (
+        shard_of("tests/a.py::test", SLICE_COUNT + 1)
+        == zlib.crc32(b"tests/a.py") % (SLICE_COUNT + 1) + 1
+    )
+    # A file the table does not know is placed by the hash.
+    assert (
+        shard_of("tests/new.py::test", SLICE_COUNT) == zlib.crc32(b"tests/new.py") % SLICE_COUNT + 1
+    )
+
+
+def test_the_shard_table_is_not_empty() -> None:
+    """An empty table is valid (everything falls back to the hash) but is unbalanced: it means
+    nobody ran scripts/shard_table.py on CI's durations (D36)."""
+    assert SLICES
