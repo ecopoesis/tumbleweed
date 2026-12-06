@@ -1310,29 +1310,39 @@ class BrokerService:
             ) from None
 
     def _tell_of_unapplied(
-        self, live: _Live, context: RunContext, grants: Sequence[Grant], selection: GrantSelection
+        self,
+        live: _Live,
+        context: RunContext,
+        grants: Sequence[Grant],
+        selection: GrantSelection,
+        now: datetime,
     ) -> None:
         """Tell the user, once per (tool, reason) in a task, that a grant that exists for this
-        tool did not apply to this run (#167). The broker's own selection decides, the run is
-        never waited for, and a failure to tell is never the run's."""
+        tool did not apply to this run (#167). The broker's own selection decides (at the `now`
+        it was made), the run is never waited for, and a failure to tell is never the run's. A
+        notice the interface did not take is not marked told, so the next run tries again."""
         try:
-            notices = tool_grant_notices(grants, selection, context, now=self._now())
+            notices = tool_grant_notices(grants, selection, context, now=now)
             _tool, name = self._tool_of(live, context)
             for notice in notices:
                 key = (notice.tool, notice.reason)
-                if key in live.told or name is None:
+                once = (live.owner, notice.tool)
+                per_session = notice.reason is NoticeReason.NOT_USER_TRIGGERED
+                if (
+                    key in live.told
+                    or name is None
+                    or (per_session and once in self._told_in_session)
+                ):
                     continue
-                if notice.reason is NoticeReason.NOT_USER_TRIGGERED:
-                    once = (live.owner, notice.tool)
-                    if once in self._told_in_session:
-                        continue
+                if not self._notices.notify(live.owner, live.state.task, notice, name):
+                    continue
+                if per_session:
                     if len(self._told_in_session) >= MAX_SESSION_NOTICES:
                         del self._told_in_session[next(iter(self._told_in_session))]
                     self._told_in_session[once] = None
                 if len(live.told) >= MAX_NOTICES_PER_TASK:
                     del live.told[next(iter(live.told))]
                 live.told[key] = None
-                self._notices.notify(live.owner, live.state.task, notice, name)
         except Exception:  # noqa: BLE001  (a notice is never the run's failure)
             _log.warning("a notice about a tool grant could not be sent", exc_info=True)
 
@@ -2990,8 +3000,9 @@ class BrokerService:
             connected = self._inputs_of(live, context)
             payload = self._payload_of(live, request, context, connected)
             grants = self._grants_for(live)
-            selection = select_grants(live.state, context, grants, rules=rules, now=self._now())
-            self._tell_of_unapplied(live, context, grants, selection)
+            now = self._now()
+            selection = select_grants(live.state, context, grants, rules=rules, now=now)
+            self._tell_of_unapplied(live, context, grants, selection, now)
             mounts = disjoint_mounts(
                 [
                     Mount(

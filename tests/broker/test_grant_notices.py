@@ -40,11 +40,15 @@ class Recording:
     def __init__(self) -> None:
         self.told: list[tuple[Owner, TaskId, ToolId, NoticeReason, str]] = []
         self.explode = False
+        self.drop = False  # refuse notices, as a full or absent shell does
 
-    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> None:
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> bool:
         if self.explode:
             raise RuntimeError("the sink broke")
+        if self.drop:
+            return False
         self.told.append((owner, task, notice.tool, notice.reason, tool_name))
+        return True
 
     def reasons(self) -> list[NoticeReason]:
         return [reason for _o, _t, _tool, reason, _n in self.told]
@@ -190,6 +194,26 @@ class TestWhenItFires:
 
         run(scenario)
 
+    def test_a_notice_the_sink_dropped_is_offered_again_by_the_next_run(self) -> None:
+        async def scenario() -> None:
+            sink = Recording()
+            async with running(notices=sink) as rig:
+                client = await rig.client()
+                task, opened = await opened_tool(client)
+                await grant_for_tool(rig, client, task, opened)
+                again = origin_of(opened, trigger="model")
+
+                sink.drop = True
+                await run_tool(client, task, again)
+                assert sink.told == []
+                sink.drop = False
+                await run_tool(client, task, again)
+                await run_tool(client, task, again)
+
+                assert sink.reasons() == [NoticeReason.NOT_USER_TRIGGERED]
+
+        run(scenario)
+
     def test_a_sink_that_fails_does_not_fail_the_run(self) -> None:
         async def scenario() -> None:
             sink = Recording()
@@ -256,7 +280,7 @@ class TestShellPromptsNotify:
                     prompts.attach(Owner(1), await next_connection(server))
                     task, told = TaskId.new(), notice(NoticeReason.PROTECTED_PLACE)
 
-                    prompts.notify(Owner(1), task, told, "My tool")
+                    assert prompts.notify(Owner(1), task, told, "My tool")
                     async with asyncio.timeout(5):
                         while not shell.notices:  # noqa: ASYNC110  (bounded)
                             await asyncio.sleep(0.01)
@@ -284,8 +308,10 @@ class TestShellPromptsNotify:
                     prompts.attach(Owner(1), await next_connection(server))
 
                     before = asyncio.get_running_loop().time()
-                    for _ in range(10):
-                        prompts.notify(Owner(1), TaskId.new(), notice(), "x")
+                    taken = [
+                        prompts.notify(Owner(1), TaskId.new(), notice(), "x") for _ in range(10)
+                    ]
+                    assert taken == [True] * 4 + [False] * 6  # the rest may be offered again
                     assert asyncio.get_running_loop().time() - before < 0.2  # not awaited
 
                     await asyncio.sleep(0.1)
@@ -350,7 +376,7 @@ class TestShellPromptsNotify:
     def test_no_connection_a_closed_one_and_a_name_the_wire_refuses_drop_the_notice(self) -> None:
         async def scenario() -> None:
             prompts = ShellPrompts(timeout=timedelta(seconds=60))
-            prompts.notify(Owner(9), TaskId.new(), notice(), "x")  # never attached
+            assert not prompts.notify(Owner(9), TaskId.new(), notice(), "x")  # never attached
             with short_directory() as directory:
                 socket = SocketDirectory(directory, create=True).socket_path("direct")
                 shell = FakeShell()

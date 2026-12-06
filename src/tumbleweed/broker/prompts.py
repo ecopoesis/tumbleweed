@@ -180,10 +180,11 @@ class AutoDeny:
 class NoticeInterface(Protocol):
     """Tells the user something the broker decided (#167). Nothing is asked and nothing waits."""
 
-    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> None:
-        """Tell the user of `owner`'s connection that a grant of the tool was not applied. Never
-        blocks, never raises, and a notice that cannot be sent (no shell, too many in flight, a
-        shell that does not answer) is dropped: it must not delay or fail the run it is about."""
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> bool:
+        """Tell the user of `owner`'s connection that a grant of the tool was not applied.
+        Never blocks, never raises. True if the notice was taken for sending; False if it was
+        dropped (no shell, too many in flight, a name the wire refuses), and then it may be
+        offered again. It must not delay or fail the run it is about."""
         ...
 
 
@@ -191,5 +192,5 @@ class NoticeInterface(Protocol):
 class NoNotices:
     """The notice interface with nobody to tell."""
 
-    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> None:
-        return
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> bool:
+        return False

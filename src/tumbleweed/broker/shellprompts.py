@@ -334,16 +334,17 @@ class ShellPrompts:
                 request_timeout=_CLOSE_TIMEOUT,
             )
 
-    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> None:
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> bool:
         """Tell the shell of `owner` (#167), in a task of its own: the run it is about does not
         wait for it. Dropped when there is no connection, `tool_name` is not a name the wire
-        takes, or `_MAX_NOTICES_IN_FLIGHT` are already on their way to this connection."""
+        takes, or `_MAX_NOTICES_IN_FLIGHT` are already on their way to this connection. False
+        means it may be offered again (no connection, too many in flight)."""
         connection = self._connections.get(owner)
         if connection is None or connection.is_closed:
-            return
+            return False
         pending = self._notices.setdefault(owner, set())
         if len(pending) >= _MAX_NOTICES_IN_FLIGHT:
-            return
+            return False
         try:
             show = ShowNotice(
                 kind="show_notice",
@@ -354,10 +355,11 @@ class ShellPrompts:
             )
         except ValidationError:
             _log.warning("a notice could not be put on the wire")
-            return
+            return True  # no retry can change the name: it counts as told, as dropped for good
         sending = asyncio.get_running_loop().create_task(self._tell(connection, show))
         pending.add(sending)
         sending.add_done_callback(pending.discard)
+        return True
 
     @staticmethod
     async def _tell(connection: Connection, show: ShowNotice) -> None:
