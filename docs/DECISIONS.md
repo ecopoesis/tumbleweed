@@ -2796,23 +2796,37 @@ symbolic link counts as its target** (dotfile managers link `~/.config`, `~/.loc
 `~/.config`): at every check the rules read the names in the home and in each real hidden directory
 (not `~/.cache`, and not `~/.local/share/Trash` of a home: what the user deleted holds links nothing
 follows, a trashed link to `~/code/proj` must not refuse `~/code`, and it can be huge; a `Trash`
-anywhere else, a relocated data home included, is walked), **three levels deep** (a link at
-`~/.config/a/b/c` is found, `~/.config/a/b/c/d` is not: stow folds a package at the highest
-directory it can, so `~/.config/a/b -> ~/dotfiles/a/b` is the usual deep case, #180); of `~/.local`
+anywhere else, a relocated data home included, is walked), **four levels deep** (a link at
+`~/.config/a/b/c/d` is found, `~/.config/a/b/c/d/e` is not: stow folds a package at the highest
+directory it can, so `~/.config/a/b -> ~/dotfiles/a/b` is the usual deep case, #180, and
+`stow --no-folding` and plugin packs put links at level 4, #192); of `~/.local`
 only `share`, `state` and `bin` are walked (as deep, counted from each: the rest is programs and
-libraries) and its own direct children listed; a relocated XDG home is walked the same three levels.
+libraries) and its own direct children listed; a relocated XDG home is walked the same four levels.
 Each directory is opened once with `O_DIRECTORY|O_NOFOLLOW` and listed through that descriptor, so
 one swapped for a link after its parent was listed is recorded as a link and never scanned through
 (#187). Only real directories are walked: a link is recorded as a form, and the links inside what it
 leads to are not read (`~/.config/a -> ~/dotfiles/a` makes `~/dotfiles/a` protected whole, but a
-link inside it is not followed). Only three levels, and not the name cap alone, because the cap
+link inside it is not followed). Only four levels, and not the name cap alone, because the cap
 bounds the damage of a walk, not its cost or its meaning: a home that stays under 100,000 names can
 still hold a few hundred thousand directories one level further down (Steam, browser profiles,
-`node_modules`), and each decision would read them all; three levels is where stow's package folding
-puts its links (it links at the highest directory a package owns alone), and what lies further is
-the stow `--no-folding` case (#192): vim and nvim packs (`~/.vim/pack/<x>/start/<plugin> ->
-~/code/plugin`, level 4) are the example that is not covered, and depth 4 would also reach Wine's
-user-folder links (`~/.wine/drive_c/users/<u>/Documents`). **Each link found costs a resolution of
+`node_modules`), and each decision would read them all. Measured with the walk at each depth (the
+whole decision, rules built and one check, warm cache): a real developer home 21 ms at three
+levels (2,800 names), 24 ms at four (5,000), 34 ms at five (9,200), 45 ms at six; a fake heavy
+home (200 apps in `~/.config` with three sub-levels, Steam with 30 games, 500 cargo crates) 42, 59,
+65 and 77 ms (3,800, 16,000, 24,000, 37,000 names); a fake `~/.npm/_cacache` (`content-v2/sha512/
+xx/yy/files`, 16,000 directories) **37 ms at four levels (260 names), 42 ms at five (16,600) and
+130 ms at six (49,000)**: a 1 GB npm cache has 65,000 directories at level 5 and the files below
+them, so five levels would put a common home near the cap and six over it, which refuses every
+grant. Four levels is where the cases #192 names are: stow `--no-folding` trees
+(`~/.config/nvim/lua/plugins/x.lua`), vim packs (`~/.vim/pack/<x>/start/<plugin> ->
+~/code/plugin`) and Wine's user-folder links (`~/.wine/drive_c/users/<u>/Documents`; the ones to
+the home itself are left out by the rule below, at every depth). Not covered: a link at level 5 or
+deeper (`~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/...`), nor one
+inside what a link leads to. **The name cap counts every name read, regular files at the deepest
+level too** (not counting them would leave a directory with millions of files unbounded, and the
+deepest level is where most names are: the cap measures `readdir` work, which is what it is for).
+Near the cap (95,000 names in one level-4 directory) a decision costs 64 ms, and over it the
+scan fails at the 100,001st name, 66 ms, and refuses the home. **Each link found costs a resolution of
 its target, about 0.4 ms, so the form of each is kept across decisions** in a `LinkCache` the
 service holds (with its `SkipLog`), served only while the link's and the target's `lstat`/`stat`
 signature (device, inode, change time) and the **route** of the target are the ones it was resolved
@@ -2823,15 +2837,20 @@ the links in it, and of the whole if that target's own name is a link, so a link
 counts. It is what a moved repository changes: a repository moved with a compatibility link left
 behind (`mv ~/dotfiles ~/repos/dotfiles; ln -s repos/dotfiles ~/dotfiles`) keeps the link's and the
 target's inodes and times and changes only the route, and a form served after it would not protect
-`~/repos`. The cache holds at most 8,192 links (twice the link cap, so two homes do not thrash it),
-evicts the oldest inserted first (FIFO, not LRU), and never keeps a dangling link. Link paths are
+`~/repos`. The cache holds at most 16,384 links (`_MAX_HOMES` homes at the link cap each, so none thrashes
+it), evicts the oldest inserted first (FIFO, not LRU), and never keeps a dangling link. **The
+cache assumes that a rename updates the target's change time**, as Linux local file systems
+do; a FUSE or NFS mount that does not, or a bind mount laid over an ancestor of a target (which
+needs root), could leave an old directory's identity served, until the link's or the target's
+signature changes for another reason or the service restarts (the route, which is `realpath` and
+not a cached value, still catches a moved directory that leaves a link behind). Link paths are
 logged with `%r`, so a control character in a name cannot forge a journal line. The link cap is
 4,096 because cursor themes put 70 to 150 alias links each at level 3 (about eight of them, or a big
 recursive home-manager tree, would pass 1,024). With 1,000 links at level 3 (home-manager's
 `recursive = true`, cursor themes under `~/.icons`) a decision cost about 0.25-0.5 s before and
 12-15 ms after; with 4,000 links, 1.1-1.9 s for the first and 45 ms after (the first decision after
 the service starts, or after a link changes, still pays). A refusal by a link's target is logged by
-the journal with the link (INFO, never in the refusal text). The cost grows with the names: measured
+the journal with the link (INFO, never in the refusal text). The cost grows with the names (these figures are at three levels; the four-level ones are above): measured
 on a fake home (200 apps in `~/.config`, Steam and flatpak trees under `~/.local/share`, 8,500 names
 reached) 18 ms per decision, against 9 ms before; on a real developer home (2,800 names reached) 7
 ms against 3 ms; first read cold from disk, 70 ms once. **A link whose target is, or contains, the

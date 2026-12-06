@@ -31,11 +31,14 @@ held under `/System/Volumes/Data`, where the data volume is mounted and from whe
 Cost. `check` and `check_text` are not pure: each reads the names in the directories of every
 home that can hold a link out of the hidden namespace (`DenyRules._link_forms`, D33 (11)): the
 home, and each real hidden directory (not `~/.cache`; of `~/.local` only `share`, `state` and
-`bin`) down to `_MAX_DEPTH` (3) levels, so `~/.config/a/b/c` is looked at and `~/.config/a/b/c/d`
-is not. Names only (`os.scandir` of a directory opened once, no `stat` per entry): 7 ms for a
-home of 2,800 names, 18 ms for a fake one of 8,500 (Steam, flatpak, 200 apps in `~/.config`),
-and the caps are 100,000 names and 4096 links per home and check. A home that cannot be read,
-or is over a cap, refuses every request inside it. A link deeper than that is not followed.
+`bin`) down to `_MAX_DEPTH` (4) levels, so `~/.config/a/b/c/d` is looked at and
+`~/.config/a/b/c/d/e` is not. Names only (`os.scandir` of a directory opened once, no `stat` per
+entry): a decision costs 24 ms on a developer home (5,000 names; 21 ms at three levels) and
+59 ms on a fake heavy one (16,000 names: 200 apps in `~/.config`, Steam, a cargo registry; 42 ms at
+three levels), and the caps are 100,000 names and 4096 links per home and check. A home that
+cannot be read, or is over a cap, refuses every request inside it. A link deeper than that is not
+followed. The name cap counts every name read, regular files at the deepest level too: it bounds
+the `readdir` work, and the deepest level is where most names are.
 
 Limits.
 
@@ -565,7 +568,7 @@ _MAX_LOGGED: Final = 1024  # problems a `SkipLog` remembers having logged, in al
 
 _DIRECTORY: Final = os.O_DIRECTORY | os.O_CLOEXEC
 _O_PATH: Final = getattr(os, "O_PATH", None)  # Linux: a descriptor that needs no permission
-_MAX_DEPTH: Final = 3  # levels below each hidden directory whose names are read (see _link_forms)
+_MAX_DEPTH: Final = 4  # levels below each hidden directory whose names are read (see _link_forms)
 
 
 class _Dir(NamedTuple):
@@ -596,7 +599,7 @@ class _Dir(NamedTuple):
             os.close(self.fd)
 
 
-_MAX_CACHED: Final = 2 * _MAX_LINKS  # links whose resolved form is kept (all homes)
+_MAX_CACHED: Final = _MAX_HOMES * _MAX_LINKS  # links whose form is kept: every home at its cap
 
 
 @final
@@ -1083,7 +1086,7 @@ class DenyRules:
         `~/.local/share`, `~/.local/state` and `~/.local/bin` to the same depth, and of a
         relocated XDG home; `~/.cache` and `~/.local/share/Trash` are skipped, and so is the rest of
         `~/.local`. **Not covered:** a link more than `_MAX_DEPTH` levels below one of those
-        (`~/.config/a/b/c/d`, #192).
+        (`~/.config/a/b/c/d/e`; `~/.config/nvim/pack/x/start/plugin` is the first that is common).
         Every directory is opened once, without following a link (a directory swapped for a link
         since it was listed is recorded as a link, never scanned through: #187); every name in
         it is read (names only, no `stat` per entry) and only links are resolved, so the cost is
