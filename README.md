@@ -642,8 +642,10 @@ default (closed).
 **Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
 entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to (for the
 links it looks at: those in your home and up to three levels below each hidden directory, such as
-`~/.config/nvim/lua`, or `~/.local/share/applications`; deeper ones, and links inside a linked
-folder, are not followed), nor to a folder that contains such a target: if `~/.local/bin/tool` is a
+`~/.config/nvim/lua`, or `~/.local/share/applications`; `~/.cache` is never read, the other
+folders of `~/.local` are listed one level only, and deeper links are not followed, which includes
+the files of `stow --no-folding` and links inside a linked folder), nor to a folder that contains
+such a target: if `~/.local/bin/tool` is a
 link to `~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because
 a grant of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even
 shown, and the message only says the place is protected and carries the rule's label (never a
@@ -654,7 +656,9 @@ refusal as `static_deny`. A hidden directory of yours that cannot be listed (a `
 that has died, or any dead mount) blocks grants anywhere in your home until you fix it (`chmod
 u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 1024 links in the places
 it looks at. The journal names the cause. Looking costs a few milliseconds per decision (7 ms on a
-home of 2,800 names). Root's own (`~/.docker` after `sudo docker
+home of 2,800 names). A link to `/` or to a folder that holds your home (Wine's
+`~/.wine/dosdevices/z:`) is left out, so that it does not block everything; the journal names it.
+Root's own (`~/.docker` after `sudo docker
 login`) is left out of the scan.
 
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own

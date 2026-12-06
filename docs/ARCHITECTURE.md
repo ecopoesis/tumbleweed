@@ -1216,7 +1216,8 @@ that prompts is a net producer's tool feeding a task that read files.
   started is caught; **the target's ancestors are refused too** (a grant is a tree: one on
   `~/dotfiles` would reach `~/.gitconfig -> ~/dotfiles/a.txt`), like a named entry's. A home over the caps (100,000 names,
   1024 links) or unreadable refuses every request inside it. A link more than three levels
-  below a hidden directory is not followed, nor is one inside what a link leads to. The cost: a tool cannot be given
+  below a hidden directory is not followed (#192), nor is one inside what a link leads to; a link
+  whose target contains its own directory or the home (Wine's `z: -> /`) is left out and logged. The cost: a tool cannot be given
   `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.
 - **Path handling.** At decision time the broker canonicalises the path once (absolute,
   `..` and symlinks resolved), checks it against the deny rules, and stores the canonical
