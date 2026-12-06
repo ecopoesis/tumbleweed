@@ -2597,26 +2597,57 @@ class TestLinksThatLeadToTheWholeFileSystem:
         assert relation_of(world, world.base / "elsewhere") is None
         assert relation_of(world, Path("/usr")) is None
 
-    def test_wines_user_folders_at_the_fourth_level_do_not_refuse_everything(
+    XDG: ClassVar = (
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Music",
+        "Pictures",
+        "Videos",
+        "Templates",
+    )
+
+    def user_folders(self, world: World, user: Path) -> None:
+        """What winecfg makes: `<X> -> ~/<X>` for each XDG folder that exists, and the home itself
+        in older prefixes."""
+        user.mkdir(parents=True)
+        for folder in self.XDG:
+            (world.home / folder).mkdir(exist_ok=True)
+            (world.home / folder / "report.odt").touch()
+            (user / folder).symlink_to(world.home / folder)
+        (user / "My Documents").symlink_to(world.home)
+
+    def test_wines_user_folders_at_the_fourth_level_do_not_refuse_the_folders(
         self, world: World, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """`~/.wine/drive_c/users/<u>/Desktop -> ~` (older prefixes link the user folders to the
-        home itself) is level 4: left out like `z:`, while a folder linked to a sibling of the
-        home's other entries is a target as any link."""
+        """`~/.wine/drive_c/users/<u>/Documents -> ~/Documents` leads to the user's files: left
+        out like `z:`, so every folder and file in them stays grantable."""
         drive_c = self.wine(world)
-        user = drive_c / "users" / "u"
-        user.mkdir(parents=True)
-        (user / "Desktop").symlink_to(world.home)
-        (user / "My Documents").symlink_to(world.home)
-        (world.home / "Downloads").mkdir()
-        (user / "Downloads").symlink_to(world.home / "Downloads")
+        self.user_folders(world, drive_c / "users" / "u")
+        (world.home / "code" / "proj").mkdir(parents=True)
 
         with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
-            assert relation_of(world, world.home / "Documents") is None
+            for folder in self.XDG:
+                assert relation_of(world, world.home / folder) is None
+                assert relation_of(world, world.home / folder / "report.odt") is None
+            assert relation_of(world, world.home / "code" / "proj") is None
             assert relation_of(world, world.home / "Photos") is None
+        lines = [r.getMessage() for r in caplog.records if "Wine user-folder" in r.getMessage()]
+        assert len(lines) == len(self.XDG) + 1  # each link once, however many decisions
+        assert relation_of(world, drive_c / "f") is not None  # the prefix itself stays protected
+
+    def test_the_same_links_in_a_directory_that_is_no_prefix_are_recorded(
+        self, world: World
+    ) -> None:
+        """No `dosdevices`: a tree of this shape is a stow package or a plugin, and its links to
+        the home's folders are targets as any other."""
+        self.user_folders(world, world.home / ".config" / "drive_c" / "users" / "u")
+
         assert relation_of(world, world.home / "Downloads") == (self.HIDDEN, EQUAL)
-        lines = [r.getMessage() for r in caplog.records if "Desktop" in r.getMessage()]
-        assert len(lines) == 1
+        assert relation_of(world, world.home / "Downloads" / "report.odt") == (
+            self.HIDDEN,
+            INSIDE,
+        )
 
     def test_the_link_is_named_once_in_the_journal(
         self, world: World, caplog: pytest.LogCaptureFixture

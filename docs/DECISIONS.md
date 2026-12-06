@@ -2825,8 +2825,12 @@ name after 29 ms and refuses the home. 1,000 links: 267 ms first, 12 ms warm; 4,
 first, 50 ms warm; the same at three and four levels (the links are at level 3 and resolved once).
 Four levels is where the cases #192 names are: stow `--no-folding` trees
 (`~/.config/nvim/lua/plugins/x.lua`), vim packs (`~/.vim/pack/<x>/start/<plugin> ->
-~/code/plugin`) and Wine's user-folder links (`~/.wine/drive_c/users/<u>/Documents`; the ones to
-the home itself are left out by the rule below, at every depth). **Not covered (a link there leaves its target grantable):** a link at level 5 or deeper:
+~/code/plugin`). Wine's user-folder links (`~/.wine/drive_c/users/<u>/Documents -> ~/Documents`,
+and Desktop, Downloads, Music, Pictures, Videos, Templates: winecfg makes them in a stock prefix)
+are also at level 4, but lead to the user's files, so they are **left out** like `z:` (below),
+only for links directly in `<prefix>/drive_c/users/<u>` where `<prefix>` holds a real `dosdevices`
+directory; the same shape elsewhere is recorded, since a stow or plugin link into `~/code` is not
+that. **Not covered (a link there leaves its target grantable):** a link at level 5 or deeper:
 `~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, a
 stow `--no-folding` package with more than three directories between the hidden directory and
 the file, anything in a deep tree such as `~/.cargo/registry`, `~/.npm/_cacache` or a Wine
@@ -2862,7 +2866,8 @@ the journal with the link (INFO, never in the refusal text). The cost grows with
 on a fake home (200 apps in `~/.config`, Steam and flatpak trees under `~/.local/share`, 8,500 names
 reached) 18 ms per decision, against 9 ms before; on a real developer home (2,800 names reached) 7
 ms against 3 ms; first read cold from disk, 70 ms once. **A link whose target is, or contains, the
-directory the link is in or a home of the rules protects nothing meaningful and is left out**:
+directory the link is in or a home of the rules protects nothing meaningful and is left out** (and
+so is a Wine user-folder link, above):
 Wine's `~/.wine/dosdevices/z: -> /` (also `~/.cxoffice/<bottle>/dosdevices/z:`) would make every
 path inside a protected target, and every grant would be refused; the link is named once in the
 journal (a WARNING through the `SkipLog`, the path in the journal only), the other links of the

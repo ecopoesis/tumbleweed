@@ -643,11 +643,11 @@ default (closed).
 **Refused grants and dotfile links.** Tumbleweed never grants access to anything under a hidden
 entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link points to (for the
 links it looks at: those in your home and up to four levels below each hidden directory, such as
-`~/.config/nvim/lua/plugins/x.lua`, `~/.vim/pack/<x>/start/<plugin>` or `~/.local/share/applications`; `~/.cache` and `~/.local/share/Trash`
-are never read, the other
+`~/.config/nvim/lua/plugins/x.lua`, `~/.vim/pack/<x>/start/<plugin>` or
+`~/.local/share/applications`; `~/.cache` and `~/.local/share/Trash` are never read, the other
 folders of `~/.local` are listed one level only, and deeper links are not followed, which includes
-`~/.config/nvim/pack/<x>/start/<plugin>` and links inside a linked folder), nor to a folder that contains
-such a target: if `~/.local/bin/tool` is a
+`~/.config/nvim/pack/<x>/start/<plugin>` and links inside a linked folder), nor to a folder that
+contains such a target: if `~/.local/bin/tool` is a
 link to `~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because
 a grant of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even
 shown, and the message only says the place is protected and carries the rule's label (never a
@@ -658,10 +658,12 @@ refusal as `static_deny`. A hidden directory of yours that cannot be listed (a `
 that has died, or any dead mount) blocks grants anywhere in your home until you fix it (`chmod
 u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 4096 links in the places
 it looks at. The journal names the cause; move a ccache or maildir tree out of your hidden
-folders (or deeper than four levels below one), or reduce the links, and the block ends. Looking costs a few milliseconds per decision (about 3 ms more for four levels than for three on a
-home of 5,000 names). A link to `/` or to a folder that holds your home (Wine's
-`~/.wine/dosdevices/z:`) is left out, so that it does not block everything; the journal names it.
-Root's own (`~/.docker` after `sudo docker
+folders (or deeper than four levels below one), or reduce the links, and the block ends. Looking
+costs a few milliseconds per decision (7 ms on a developer home of 5,000 names; the walk adds
+about 3 ms per decision over the three-level one). A link to `/` or to a folder that holds your home
+(Wine's `~/.wine/dosdevices/z:`) is left out, so that it does not block everything, and so are
+Wine's user-folder links (`~/.wine/drive_c/users/<you>/Documents -> ~/Documents`), which lead to
+your own files; the journal names them. Root's own (`~/.docker` after `sudo docker
 login`) is left out of the scan.
 
 **The key and the config.** Put the API key in `~/.config/tumbleweed/api-key` (mode 0600, your own

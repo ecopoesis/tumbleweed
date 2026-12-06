@@ -680,6 +680,22 @@ class LinkCache:
         return form
 
 
+def _in_wine_user_folder(directory: str) -> bool:
+    """`directory` is `<prefix>/drive_c/users/<user>` of a Wine prefix (it holds `dosdevices`,
+    a real directory). Wine makes `Desktop`, `Documents`, `Downloads`, ... there as links to the
+    same folders of the home; they lead to the user's files, not to configuration, and protecting
+    them would refuse every grant on those folders."""
+    users, name = posixpath.split(directory)
+    drive, users_name = posixpath.split(users)
+    prefix, drive_name = posixpath.split(drive)
+    if not name or users_name != "users" or drive_name != "drive_c" or not prefix:
+        return False
+    try:
+        return stat.S_ISDIR(os.lstat(posixpath.join(prefix, "dosdevices")).st_mode)
+    except OSError:
+        return False
+
+
 @final
 class _Forms:
     """The forms of the links found in one home, and the links left out.
@@ -715,6 +731,12 @@ class _Forms:
         return self._scoped[directory]
 
     def add(self, form: DenyForm, link: str) -> None:
+        if _in_wine_user_folder(posixpath.dirname(link)):
+            self.ignored.append(
+                f"{link!r} is a Wine user-folder link (a shortcut to your own folders): "
+                "not treated as a protected target"
+            )
+            return
         wide = len(form.folded)
         if any(scope[:wide] == form.folded for scope in self._scopes(posixpath.dirname(link))):
             self.ignored.append(
