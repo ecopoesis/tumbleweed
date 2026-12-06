@@ -264,6 +264,7 @@ class TestWhichEndServesWhat:
                         scopes=("task",),
                         reason="x",
                         expires_in_ms=1000,
+                        queue_ms=1000,
                     )
                     with pytest.raises(RemoteError) as caught:
                         await raw.call(show, PromptAnswered)
@@ -286,6 +287,7 @@ class TestWhichEndServesWhat:
                     scopes=("task",),
                     reason="x",
                     expires_in_ms=1000,
+                    queue_ms=1000,
                 )
                 with pytest.raises(TypeError):
                     await client.connection.call(show, PromptAnswered)
@@ -954,5 +956,120 @@ class TestTheShellsRoom:
                 assert len(shell.shown) == 8
                 for pending in waiting:
                     pending.cancel()
+
+        run(scenario)
+
+
+class TestAPromptShownLateOverTheWire:
+    """#145 through a real daemon: the shell's `prompt_displayed` is what starts the user's time."""
+
+    def test_a_prompt_shown_after_the_brokers_timeout_would_have_ended_it_is_still_answerable(
+        self,
+    ) -> None:
+        async def scenario() -> None:
+            async with running(
+                ask_shell=True,
+                config=lambda c: replace_config(c, prompt_timeout=timedelta(milliseconds=600)),
+            ) as rig:
+                shell = FakeShell()
+                shell.auto_display = False  # it waits behind another prompt
+                client = await rig.client(handler=shell)
+                task = await task_of(client)
+
+                pending = await asked(client, task, rig)
+                shown = await shell.next_prompt()
+                await asyncio.sleep(0.8)  # past `prompt_timeout` from the send
+                assert not pending.done()
+                await shell.display(client.connection, shown.prompt)
+                await asyncio.sleep(0.3)
+                assert not pending.done()  # its own time runs from the display
+                assert isinstance(await allow(client, shown), PromptAnswered)
+
+                assert (await pending).granted
+                assert [type(r).__name__ for r in shell.display_results] == ["PromptDisplayedAck"]
+
+        run(scenario)
+
+    def test_another_connections_shown_is_refused_and_does_not_start_the_prompts_time(
+        self,
+    ) -> None:
+        async def scenario() -> None:
+            async with running(
+                ask_shell=True,
+                config=lambda c: replace_config(c, prompt_timeout=timedelta(milliseconds=400)),
+            ) as rig:
+                shell = FakeShell()
+                shell.auto_display = False
+                client = await rig.client(handler=shell)
+                other = await rig.client(handler=FakeShell())
+                task = await task_of(client)
+
+                pending = await asked(client, task, rig)
+                shown = await shell.next_prompt()
+                forged = FakeShell()
+                await forged.display(other.connection, shown.prompt)
+
+                assert [r.reason for r in forged.display_results if isinstance(r, Refused)] == [
+                    "unknown_prompt"
+                ]
+                await asyncio.sleep(0.6)  # more than the prompt's own time, were it started
+                assert not pending.done()  # still in its queue wait: nothing was extended
+                assert isinstance(await allow(client, shown), PromptAnswered)
+                assert (await pending).granted
+
+        run(scenario)
+
+    def test_a_repeated_shown_is_refused_and_an_unknown_one_too(self) -> None:
+        async def scenario() -> None:
+            async with running(ask_shell=True) as rig:
+                shell = FakeShell()
+                shell.auto_display = False
+                client = await rig.client(handler=shell)
+                task = await task_of(client)
+
+                pending = await asked(client, task, rig)
+                shown = await shell.next_prompt()
+                await shell.display(client.connection, shown.prompt)
+                await shell.display(client.connection, shown.prompt)
+                await shell.display(client.connection, PromptId.new())
+
+                assert [type(r).__name__ for r in shell.display_results] == [
+                    "PromptDisplayedAck",
+                    "Refused",
+                    "Refused",
+                ]
+                await allow(client, shown)
+                assert (await pending).granted
+
+        run(scenario)
+
+    def test_a_flood_of_shown_for_foreign_ids_changes_nothing_and_stalls_no_answer(
+        self,
+    ) -> None:
+        async def scenario() -> None:
+            async with running(ask_shell=True) as rig:
+                shell = FakeShell()
+                shell.auto_display = False
+                client = await rig.client(handler=shell)
+                other = await rig.client(handler=FakeShell())
+                task = await task_of(client)
+                pending = await asked(client, task, rig)
+                shown = await shell.next_prompt()
+
+                flood = FakeShell()
+                await asyncio.gather(
+                    *(
+                        flood.display(other.connection, shown.prompt if n % 2 else PromptId.new())
+                        for n in range(200)
+                    ),
+                    return_exceptions=True,
+                )
+                async with asyncio.timeout(5):  # the real answer is not queued behind the flood
+                    assert isinstance(await allow(client, shown), PromptAnswered)
+
+                assert (await pending).granted
+                assert not any(
+                    type(r).__name__ == "PromptDisplayedAck" for r in flood.display_results
+                )
 
         run(scenario)

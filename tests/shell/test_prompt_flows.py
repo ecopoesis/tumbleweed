@@ -171,8 +171,8 @@ class TestAGrant:
         offered: list[bool] = []
         real_offer = controller.offer
 
-        def recording(card: PromptCard, expires_in: float) -> bool:
-            taken = real_offer(card, expires_in)
+        def recording(card: PromptCard, expires_in: float, queue_wait: float | None = None) -> bool:
+            taken = real_offer(card, expires_in, queue_wait)
             current = controller.current  # offer presents at once: it is what is on screen
             offered.append(taken and current is not None and current.prompt == card.prompt)
             return taken

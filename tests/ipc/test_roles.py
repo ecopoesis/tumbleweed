@@ -56,6 +56,7 @@ def show() -> ShowPrompt:
         scopes=("task",),
         reason="x",
         expires_in_ms=1000,
+        queue_ms=1000,
     )
 
 

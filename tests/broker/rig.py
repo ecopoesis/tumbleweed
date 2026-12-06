@@ -137,6 +137,11 @@ class ScriptedPrompts:
 
         self.answers.append(Allowed(scope=GrantScope(scope)))
 
+    queue_wait = timedelta(0)
+
+    def displayed(self, owner: Owner, prompt: PromptId, /) -> bool:
+        return False
+
     async def ask(self, prompt: GrantPrompt, owner: Owner, /) -> PromptAnswer:
         self.asked.append(prompt)
         if self.explode:

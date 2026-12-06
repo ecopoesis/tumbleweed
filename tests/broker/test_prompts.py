@@ -65,6 +65,7 @@ class TestDenialReasons:
         assert set(get_args(DenialReason.__value__)) == {
             "user_denied",
             "prompt_timeout",
+            "prompt_not_shown",
             "no_prompt_ui",
             "prompt_busy",
             "prompt_failed",
