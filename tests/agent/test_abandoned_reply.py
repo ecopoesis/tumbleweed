@@ -114,6 +114,21 @@ def test_a_reply_the_user_cancels_takes_its_prompt_down_and_a_late_allow_grants_
         assert w.decisions() == [("denied", "request_cancelled")]  # not the user's "user_denied"
 
 
+def test_a_new_session_mid_prompt_takes_the_prompt_down_and_a_late_allow_grants_nothing() -> None:
+    with world() as w, reply_asking(w) as rig:
+        shown = w.shown()
+
+        rig.controller.cancel()  # what the shell's new_session does first,
+        w.tasks.end_session()  # then the lineage ends the task at once
+        w.wait_for(lambda: w.shell.closed == [shown.prompt])
+        late = w.late_allow(shown)
+
+        assert isinstance(late, Refused)
+        assert late.reason == "unknown_prompt"
+        assert w.grants() == 0
+        assert [outcome for outcome, _ in w.decisions()] == ["denied"]
+
+
 def test_a_reply_that_times_out_takes_its_prompt_down_and_a_late_allow_grants_nothing() -> None:
     limits = AgentLimits(reply_timeout_seconds=1, prompt_wait_seconds=0)  # no pause: it times out
     with world() as w, reply_asking(w, limits) as rig:

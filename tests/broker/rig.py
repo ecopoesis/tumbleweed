@@ -157,6 +157,9 @@ class ScriptedPrompts:
         self.cancelled.append((task, run))
         return 0
 
+    def task_ended(self, owner: Owner, task: TaskId, /) -> int:
+        return 0
+
 
 def replace_config(config: BrokerConfig, **changes: object) -> BrokerConfig:
     """`config` with some settings changed (they are validated again, by the dataclass)."""

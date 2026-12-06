@@ -298,7 +298,10 @@ class AgentResponder:
             # A reply that did not finish (cancel, timeout, failure) may leave a prompt of its
             # own waiting at the broker: take it down, so that a late Allow grants nothing (#189).
             if not finished and tasks is not None and reply_run is not None:
-                tasks.abandon_reply(reply_run)
+                try:
+                    tasks.abandon_reply(reply_run)
+                except Exception:
+                    logger.exception("could not tell the broker that a reply was abandoned")
 
     def _post(self, run: _Run, event: ReplyEvent) -> None:
         try:

@@ -180,3 +180,51 @@ def test_a_connection_that_ends_while_a_prompt_waits_leaves_no_grant() -> None:
             assert all(entry.outcome != "granted" for entry in rig.audit_of(GrantDecision))
 
     run(scenario)
+
+
+def test_ending_the_task_mid_prompt_takes_the_prompt_down_and_a_late_allow_grants_nothing() -> None:
+    async def scenario() -> None:
+        async with running(ask_shell=True) as rig:
+            shell = FakeShell()
+            client = await rig.client(handler=shell)
+            task = await task_of(client)
+
+            pending = await asking(client, task, RunId.new(), str(rig.home / "Photos"))
+            shown = await shell.next_prompt()
+            await client.end_task(task)
+            outcome = await pending
+            await shell.wait_closed()
+            late = await allow(client, shown, scope="task")
+
+            assert shell.closed == [shown.prompt]
+            assert not outcome.granted
+            assert isinstance(late, Refused)
+            assert late.reason == "unknown_prompt"
+            assert rig.rows("select count(*) from grants") == [(0,)]
+            assert [(e.outcome, e.reason) for e in rig.audit_of(GrantDecision)] == [
+                ("denied", "task_ended")
+            ]
+
+    run(scenario)
+
+
+def test_another_connections_task_ending_leaves_this_connections_prompt_alone() -> None:
+    async def scenario() -> None:
+        async with running(ask_shell=True) as rig:
+            shell = FakeShell()
+            client = await rig.client(handler=shell)
+            other = await rig.client(handler=FakeShell())
+            task = await task_of(client)
+            theirs = await task_of(other)
+
+            pending = await asking(client, task, RunId.new(), str(rig.home / "Photos"))
+            shown = await shell.next_prompt()
+            await other.end_task(theirs)
+            await asyncio.sleep(0.05)
+
+            assert not pending.done()
+            assert shell.closed == []
+            await allow(client, shown, scope="once")
+            assert (await pending).granted
+
+    run(scenario)

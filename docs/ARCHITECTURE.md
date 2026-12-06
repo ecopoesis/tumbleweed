@@ -192,12 +192,13 @@ concurrently, on that one connection.
   progress ends the connection. Which *prompt* an answer is for is a different matter, and not the
   transport's: the broker keeps each prompt under the connection it sent it to (I5, D25).
 - **Directions (#61, D25).** Requests go one way each. `BROKER_SERVES` are what the shell asks the
-  broker (including `answer_prompt`, the user's answer, and `cancel_prompts`, D35), `SHELL_SERVES` what the broker asks the
-  shell (`show_prompt`, `close_prompt`); `ping` and `echo` go both ways. A connection made with a
-  `Role` (the broker's server and the shell's client always are) answers a request of the other
-  direction with `unsupported_request` before its handler sees it, and `call` refuses to send one
-  that no peer of the other role serves. The wire still has one union of requests, which is all a
-  frame can say; a handler's exhaustive match is not split by direction (what remains of #61).
+  broker (including `answer_prompt`, the user's answer, and `cancel_prompts`, D35), `SHELL_SERVES`
+  what the broker asks the shell (`show_prompt`, `close_prompt`); `ping` and `echo` go both ways. A
+  connection made with a `Role` (the broker's server and the shell's client always are) answers a
+  request of the other direction with `unsupported_request` before its handler sees it, and `call`
+  refuses to send one that no peer of the other role serves. The wire still has one union of
+  requests, which is all a frame can say; a handler's exhaustive match is not split by direction
+  (what remains of #61).
 - **Bounds (I9).** Per connection and direction, 32 requests in flight; a request counts until
   its reply has been written to the transport. Callers wait 30 s for an answer, writing the
   request included; handlers get 25 s to produce one, so that the callee's `timeout` error
@@ -576,10 +577,12 @@ the broker imports the agent or an LLM (I2).
   the broker's timeout ends the wait it sends `close_prompt`, and so it does when a `show_prompt`
   failed after the shell may have taken it; when the shell's connection ends, whatever waits for it
   is denied at once. **A reply that ends takes its prompts with it (D35, #189):** when a reply is
-  cancelled, times out or fails, the agent sends `cancel_prompts(task, run)`; the broker answers
-  the waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`),
+  cancelled, times out or fails, the agent sends `cancel_prompts(task, run)`; the broker answers the
+  waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`),
   sends `close_prompt`, and refuses a late `answer_prompt` as `unknown_prompt`, so no grant is
-  issued for a reply that is gone. Only the connection that owns the task can cancel its prompts. **At most 5 prompts per task in 10 minutes** (`prompts_per_window`,
+  issued for a reply that is gone. Only the connection that owns the task can cancel its prompts. A
+  task that ends (new session, `start_task`, `end_task`) takes all its waiting prompts down the same
+  way. **At most 5 prompts per task in 10 minutes** (`prompts_per_window`,
   `prompt_window`; a picker counts): the rest are denied without asking, with fixed text for the
   model, and audited (`rate_limited`). The allowance is the lineage's: a task started with
   `previous` has what is left of its predecessor's (`fresh_context` or not), whether the predecessor

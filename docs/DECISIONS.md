@@ -3010,13 +3010,20 @@ still being checked. The run is therefore remembered for 150 s (the longest a re
 way, `PROMPT_WAIT`; at most 32 per connection, dropped with the connection) and a prompt for it
 asked in that time is denied without being shown. A `RunId` is new for every reply, so the memory
 never denies a later reply. The crossing prompt, whose run is not the requester's, is not
-remembered, so a cancel that beats a `connect_tools` crossing prompt by that margin leaves the
-prompt to its own timeout. (6) *An answer that wins the race stays.* An Allow taken before the
+remembered, and needs no memory: `connect_tools` runs without an `await` from its handler's first
+step to the registration of its prompt, and handlers start in frame order, so the cancel that was
+sent after it always finds the prompt waiting. (7) *The task ending takes its prompts too.* "New
+session", `start_task` and `end_task` end the task at once, so a later `cancel_prompts` is refused
+as `unknown_task` and the agent may not send one. `_apply_ended` therefore calls
+`PromptInterface.task_ended(owner, task)`, which ends every prompt the task has waiting, of any
+run, as `Denied(task_ended)` (a cancelled crossing is `crossing_cancelled`), sends `close_prompt`,
+and refuses a late answer. Owner-scoped like `cancel`. (6) *An answer that wins the race stays.* An Allow taken before the
 cancel is a grant, as before: the user did decide, and the cancel only ends what is still waiting.
 **Tests.** `tests/broker/test_prompt_cancel_direct.py` (`ShellPrompts` by itself: owner, task, run,
 crossing, the remembered run), `tests/broker/test_prompt_cancel.py` (real daemon and `FakeShell`:
 close sent, audit reason, late Allow refused and no grant row, another connection refused, answer
 before cancel unchanged, connection loss) and `tests/agent/test_abandoned_reply.py` (the whole
-chain: a user cancel and a reply timeout mid-prompt, a finished reply, a chat with no broker).
+chain: a user cancel, a reply timeout and a new session mid-prompt, a finished reply, a chat with no
+broker); the task-end cases are in `tests/broker/test_prompt_cancel.py` and the direct file.
 **Consequences.** One more request in the broker's set (`cancel_prompts`); `PromptInterface` gains
-`cancel`. The shell's prompt UI goes away at once when its reply does, instead of up to 120 s later.
+`cancel`. The shell's prompt UI goes away at once when its reply or its task does, instead of up to 120 s later.

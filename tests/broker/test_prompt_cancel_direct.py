@@ -202,3 +202,24 @@ def test_a_cancel_of_one_connection_does_not_deny_the_same_run_asked_by_another(
         assert not pending.done()
 
     run(scenario)
+
+
+def test_a_task_ending_takes_down_its_prompts_of_every_run_and_no_other_tasks_or_owners() -> None:
+    async def scenario(b: Bench) -> None:
+        task = TaskId.new()
+        first = await b.asking(net(task, RunId.new()))
+        second = await b.asking(crossing(task))
+        elsewhere = await b.asking(net(TaskId.new(), RunId.new()))
+        theirs = await b.asking(net(task, RunId.new()), OTHER)
+
+        assert b.prompts.task_ended(MINE, task) == 2
+
+        for each in (first, second):
+            answer = await asyncio.wait_for(each, 5)
+            assert isinstance(answer, Denied)
+            assert answer.reason == "task_ended"
+        await asyncio.sleep(0.05)
+        assert not elsewhere.done()
+        assert not theirs.done()
+
+    run(scenario)

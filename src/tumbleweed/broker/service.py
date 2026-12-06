@@ -383,6 +383,7 @@ _DENIAL_MESSAGES: Final = {
     "scope_not_offered": "the answer was not one the prompt offered, so nothing was granted",
     "user_denied": "the user did not allow it",
     "request_cancelled": "the request was cancelled before the user answered",
+    "task_ended": "the task ended before the user answered",
 }
 _DENIED: Final = "the request was denied"
 MAX_TOOL_GRANTS: Final = 100
@@ -1646,6 +1647,7 @@ class BrokerService:
     def _apply_ended(self, live: _Live) -> None:
         """Make an ended task unusable in memory and stop its runs."""
         self._live.pop(live.state.task, None)
+        self._prompts.task_ended(live.owner, live.state.task)  # its prompts go; no grant follows
         self._remember_allowance(live)
         self._remember_instances(live)
         live.connections.clear()
@@ -1899,7 +1901,7 @@ class BrokerService:
             raise self._refuse_connection(
                 live, "crossing_unavailable", "denied", CROSSING_UNAVAILABLE_TEXT, asked
             )
-        if reason == "request_cancelled":
+        if reason in ("request_cancelled", "task_ended"):
             raise self._refuse_connection(
                 live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
             )

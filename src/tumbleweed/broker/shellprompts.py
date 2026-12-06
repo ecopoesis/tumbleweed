@@ -25,12 +25,14 @@ it makes is audited as a prompt's decision all the same.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Final, final
 
 from pydantic import ValidationError
 
 from tumbleweed.broker.capabilities import FsRead, FsWrite, NetFull
+from tumbleweed.broker.config import PROMPT_WAIT
 from tumbleweed.broker.errors import SnapshotFault
 from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
@@ -67,9 +69,9 @@ _MAX_WAITING_PER_OWNER: Final = 8
 """The shell holds 8 prompts (`viewmodel.prompts.MAX_QUEUED`); one connection cannot take the
 rest of the room from another."""
 
-_CANCELLED_FOR: Final = 150.0
+_CANCELLED_FOR: Final = PROMPT_WAIT.total_seconds()
 """How long a cancelled run is remembered (seconds): the longest a request of the run can still be
-on its way to its prompt (`PROMPT_WAIT`, which bounds the whole request)."""
+on its way to its prompt (`PROMPT_WAIT` bounds the whole request)."""
 _MAX_CANCELLED_PER_OWNER: Final = 32
 
 _SCOPES: Final[dict[GrantScope, Scope]] = {
@@ -259,18 +261,23 @@ class ShellPrompts:
             del kept[next(iter(kept))]
         kept[(task, run)] = now + _CANCELLED_FOR
         self._cancelled[owner] = kept
+        return self._end_waiting(
+            owner, lambda w: w.task == task and (w.run == run or w.crossing), "request_cancelled"
+        )
+
+    def task_ended(self, owner: Owner, task: TaskId, /) -> int:
+        """`task` of `owner` ended (end_task, a new task, a new session): every prompt it has
+        waiting, of any run, is answered `task_ended` and taken down at the shell."""
+        return self._end_waiting(owner, lambda w: w.task == task, "task_ended")
+
+    def _end_waiting(self, owner: Owner, which: Callable[[_Waiting], bool], reason: str) -> int:
         connection = self._connections.get(owner)
         count = 0
         for prompt, waiting in list(self._waiting.items()):
-            if (
-                waiting.owner != owner
-                or waiting.task != task
-                or not (waiting.run == run or waiting.crossing)
-                or waiting.answer.done()
-            ):
+            if waiting.owner != owner or waiting.answer.done() or not which(waiting):
                 continue
             del self._waiting[prompt]
-            waiting.answer.set_result(Denied(reason="request_cancelled", prompt=prompt))
+            waiting.answer.set_result(Denied(reason=reason, prompt=prompt))
             if connection is not None:
                 self._close_later(connection, prompt)
             count += 1
