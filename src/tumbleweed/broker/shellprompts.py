@@ -59,7 +59,6 @@ from tumbleweed.ipc.broker_messages import (
 from tumbleweed.ipc.connection import Connection
 from tumbleweed.ipc.errors import ErrorCode, IpcError, RemoteError, UnexpectedResponseError
 from tumbleweed.ipc.prompt_messages import (
-    MAX_PROMPT_SECONDS,
     ClosePrompt,
     PromptClosed,
     PromptedAccess,
@@ -176,9 +175,9 @@ class ShellPrompts:
     when it ends."""
 
     def __init__(self, *, timeout: timedelta, queue_wait: timedelta = PROMPT_QUEUE_WAIT) -> None:
-        if not timedelta(0) < queue_wait <= timedelta(seconds=MAX_PROMPT_SECONDS):
+        if queue_wait <= timedelta(0) or timeout + queue_wait > PROMPT_WAIT:
             raise InvalidValueError(
-                f"queue_wait must be positive and at most {MAX_PROMPT_SECONDS} s"
+                f"queue_wait must be positive, and with the timeout at most {PROMPT_WAIT}"
             )
         self._timeout = timeout
         self.queue_wait = queue_wait

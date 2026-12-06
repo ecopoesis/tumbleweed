@@ -83,6 +83,7 @@ RUN_SETUP_WAIT: Final = (
     + MAX_SNAPSHOT_TIMEOUT
     + SNAPSHOT_SLACK  # the snapshot of what the run may write
     + MAX_PROMPT_TIMEOUT  # and, if it cannot be taken, the user's answer to "no undo?"
+    + PROMPT_QUEUE_WAIT  # after waiting to be shown (#145)
 )
 """What a caller of `run_in_sandbox` waits for the broker's setup, on top of the run's wall time
 and the launcher's own allowance (S21, D28 H13). The agent and the client derive their deadlines
@@ -91,6 +92,7 @@ UNDO_WAIT: Final = (
     timedelta(minutes=3)  # waiting for another undo, and stopping the runs in the way
     + 3 * (MAX_SNAPSHOT_TIMEOUT + SNAPSHOT_SLACK)  # the safety snapshot, the restore, a rollback
     + MAX_PROMPT_TIMEOUT  # "undo without being able to undo this undo?"
+    + PROMPT_QUEUE_WAIT  # after waiting to be shown (#145)
 )
 """What a caller of an undo waits."""
 

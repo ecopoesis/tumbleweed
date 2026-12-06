@@ -213,6 +213,33 @@ class TestAShownPrompt:
 
         run(scenario)
 
+    def test_the_two_times_of_a_prompt_are_not_mixed_up(self, sock_path: SocketPath) -> None:
+        """`expires_in_ms` is the user's time once shown, `queue_ms` how long it may wait to come
+        up: a queued prompt with clearly different values is denied unshown only at `queue_ms`.
+        Killed by: passing one where the other belongs."""
+
+        async def scenario() -> None:
+            with shell_end() as shell:
+                server, broker, to_shell, client = await pair(sock_path, shell)
+                try:
+                    first = show_message(expires_in_ms=1_000_000, queue_ms=1_000_000)
+                    queued = show_message(expires_in_ms=5_000, queue_ms=30_000)
+                    await to_shell.call(first, PromptShown)
+                    await to_shell.call(queued, PromptShown)
+
+                    shell.user_waits(10)  # past the user's time, inside the queue wait
+                    assert shell.act(lambda: shell.prompts.controller.queued) == 1
+                    shell.user_waits(25)  # past the queue wait
+                    answered, _ = await broker.next()
+
+                    assert answered.prompt == queued.prompt
+                    assert answered.decision == DenyDecision(kind="deny", reason="prompt_not_shown")
+                finally:
+                    await client.close()
+                    await server.close()
+
+        run(scenario)
+
     def test_a_repeated_prompt_id_leaves_the_live_prompts_route_alone(
         self, sock_path: SocketPath
     ) -> None:

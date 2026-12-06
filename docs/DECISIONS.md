@@ -1697,7 +1697,8 @@ model.* The `undo_last_change` result is our fixed text with counts, nothing a f
 carries nothing untrusted to frame; a refusal is the broker's fixed text. The system prompt becomes v5.
 `request_access` gains `kind=write`. **Waits:** a write run's caller waits for the broker's setup, its
 snapshot and, if none can be saved, the user's answer (`RUN_SETUP_WAIT`), an undo's caller for the
-lock, the stop, two snapshots and a prompt (`UNDO_WAIT`); the agent, the client and the IPC handler
+lock, the stop, two snapshots and a prompt (`UNDO_WAIT`); each prompt counts its wait to be shown
+as well as the user's time since D37 (#145); the agent, the client and the IPC handler
 timeout derive from those constants, and a test checks the relation. (12) *#157.* S21 reads no stored
 task id (the chrome list shows no task), so `HIDDEN_TASK` does not apply. **Tests.** A real daemon with
 a fake sandbox that writes files (every acceptance item over IPC), the real sandbox under `linux` (a
@@ -3234,7 +3235,9 @@ changes nothing (it goes through the same per-connection request limits and size
 the visible time is whatever the controller holds. (5) *Callers.* `PROMPT_WAIT` is now
 `MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT + PROMPT_MARGIN` = 275 s; the client's wait, the daemon's
 handler budget, the agent's tool waits (`+10 s`, `+5 s`) and the remembered-cancel window (D35 (5))
-follow it, and `BrokerConfig` still requires `prompt_timeout`, the queue wait, three file system
+follow it, as do `RUN_SETUP_WAIT` and `UNDO_WAIT` (each adds `PROMPT_QUEUE_WAIT` for the "no undo?"
+prompt, which goes through the same `_ask`: without it the agent would give up while the broker
+still asked, and a late Allow would start an unwaited run, the #60 class), and `BrokerConfig` still requires `prompt_timeout`, the queue wait, three file system
 calls and 5 s to fit. (6) *D34's budget must cover it.* A queued prompt can now take up to 245 s
 (its tool waits up to 290 s), so the old 300 s budget covered one such prompt and no more: with the
 budget spent the reply deadline runs again, D35 takes the prompt down and the fix would largely be cosmetic.

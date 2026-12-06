@@ -134,7 +134,7 @@ def show_message(
     tool_name: str | None = None,
     prompt: PromptId | None = None,
     expires_in_ms: int = 60_000,
-    queue_ms: int = 60_000,
+    queue_ms: int = 90_000,  # not equal to expires_in_ms: a swapped pair must show
 ) -> ShowPrompt:
     return ShowPrompt(
         kind="show_prompt",
