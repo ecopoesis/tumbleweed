@@ -332,11 +332,11 @@ class TestRefusalsAfterTheUserHasSaidYes:
                 real = DenyRules.build
                 calls = [0]
 
-                def build(context: object) -> DenyRules:
+                def build(context: object, log: object = None) -> DenyRules:
                     calls[0] += 1
                     if calls[0] >= 2:  # the second build: when the grant is issued
                         time.sleep(1.5)
-                    return real(context)  # type: ignore[arg-type]  # a stand-in takes object
+                    return real(context, log)  # type: ignore[arg-type]  # a stand-in takes object
 
                 monkeypatch.setattr(DenyRules, "build", staticmethod(build))
 
