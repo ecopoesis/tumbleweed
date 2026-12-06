@@ -2,6 +2,7 @@
 
 import os
 import resource
+import shutil
 import stat
 import time
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.broker.fsutil import make_fifo, make_socket, remove_chain
+from tests.broker.rig import scratch_home
 from tumbleweed.broker.errors import SnapshotError, SnapshotFault
 from tumbleweed.broker.treeops import (
     TreeBudget,
@@ -804,3 +806,18 @@ def test_remove_chain_needs_a_constant_number_of_descriptors(tmp_path: Path) -> 
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     assert list(parent.iterdir()) == []
+
+
+@pytest.mark.linux  # macOS resolves a chain that deep in quadratic time
+def test_a_scratch_home_holding_a_chain_too_deep_for_rmtree_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def too_deep(*args: object, **kwargs: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(shutil, "rmtree", too_deep)
+    with scratch_home() as root:
+        chain(root, "deep", 3000)
+        (root / "file.txt").write_text("x")
+
+    assert not root.exists()
