@@ -727,11 +727,12 @@ class _Forms:
     would be inside it and every grant refused. It is not recorded; the link is named in
     `ignored`, for the journal."""
 
-    __slots__ = ("_routes", "_scoped", "cache", "homes", "ignored", "items")
+    __slots__ = ("_routes", "_scoped", "cache", "homes", "ignored", "items", "limit")
 
-    def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache) -> None:
+    def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache, limit: int) -> None:
         self.homes = homes
         self.cache = cache
+        self.limit = limit  # links the cache may keep: `_MAX_LINKS` for each home of the rules
         self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
         self._routes: dict[str, str] = {}  # the directories of targets, resolved once
         self.items: list[DenyForm] = []
@@ -739,7 +740,7 @@ class _Forms:
 
     def add_link(self, link: str) -> None:
         """Record where the link at `link` leads (see `LinkCache`)."""
-        form = self.cache.form(link, self._routes, max(1, len(self.homes)) * _MAX_LINKS)
+        form = self.cache.form(link, self._routes, self.limit)
         if form is not None:
             self.add(form, link)
 
@@ -1157,7 +1158,7 @@ class DenyRules:
         for home in self._home_paths:
             budget = _Budget()
             messages: list[str] = []
-            found = _Forms(self._homes, self._log.links)
+            found = _Forms(self._homes, self._log.links, max(1, len(self._home_paths)) * _MAX_LINKS)
             try:
                 _scan_home(home, self._xdg_roots, found, budget, messages)
             except _Unchecked as failure:

@@ -2320,6 +2320,35 @@ class TestTheLinkCache:
 
         assert len(log.links._items) == 6  # noqa: SLF001  (the bound is what is tested)
 
+    def test_a_home_reached_through_a_link_is_one_home_for_the_cache_bound(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`/home -> /var/home`: the home as written and as resolved are two folded forms of one
+        home, and the bound is `_MAX_LINKS` for it, not for each form."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        alias = world.base / "alias"
+        alias.symlink_to(world.home)
+        for number in range(6):
+            self.link(world, f"l{number}")
+        log = SkipLog()
+        context = DenyContext(
+            homes=(str(alias),),
+            config_home=str(alias / ".config"),
+            data_home=str(alias / ".local" / "share"),
+            state_home=str(alias / ".local" / "state"),
+            cache_home=str(alias / ".cache"),
+        )
+        for number in range(3, 6):
+            (world.home / ".config" / f"l{number}").unlink()
+
+        DenyRules.build(context, log=log).check(resolve(world.home / "Documents"))
+        for number in range(3):
+            (world.home / ".config" / f"l{number}").unlink()
+            self.link(world, f"m{number}")
+        DenyRules.build(context, log=log).check(resolve(world.home / "Documents"))
+
+        assert len(log.links._items) == 3  # noqa: SLF001  (the bound is what is tested)
+
     def test_a_refusal_names_the_link_in_the_journal_only(
         self, world: World, caplog: pytest.LogCaptureFixture
     ) -> None:
