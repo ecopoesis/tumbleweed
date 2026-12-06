@@ -390,15 +390,31 @@ _TOML_SAFE = re.compile(
 _TOML_WHERE = re.compile(rf" (?P<where>{_TOML_POSITION})$")
 
 
+_TOML_DEFINED_TWICE: Final = (
+    "Cannot declare ",
+    "Cannot redefine namespace ",
+    "Cannot mutate immutable namespace ",
+    "Duplicate inline table key ",
+)
+_TOML_BAD_CHARACTER: Final = ("Illegal character ", "Found invalid character ")
+
+
 def _toml_reason(exc: tomllib.TOMLDecodeError) -> str:
-    """The parser's message if it is on the list of those that quote nothing of the input, else
-    "a syntax error" and the position (digits only)."""
+    """The parser's message if it is on the list of those that quote nothing of the input; our
+    own words for the ones that quote a name or a character (only their opening words are used);
+    else "a syntax error". The position (digits only) is kept."""
     text = str(exc)
     if match := _TOML_SAFE.match(text):
         return f"{match['msg']} {match['where']}"
+    if text.startswith(_TOML_DEFINED_TWICE):
+        what = "a table or key is defined twice"
+    elif text.startswith(_TOML_BAD_CHARACTER):
+        what = "a character not allowed here (often an unclosed quote)"
+    else:
+        what = "a syntax error"
     if match := _TOML_WHERE.search(text):
-        return f"a syntax error {match['where']}"
-    return "a syntax error"
+        return f"{what} {match['where']}"
+    return what
 
 
 def parse_config(text: str, environ: Mapping[str, str], *, source: str) -> TumbleweedConfig:

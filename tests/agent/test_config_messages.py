@@ -128,6 +128,14 @@ class TestNoKeyNameIsEchoed:
         assert message.count("an unknown key") == 1
 
 
+class _FreeFormError(tomllib.TOMLDecodeError):
+    """A parser error with a message of the test's choosing. `TOMLDecodeError(text)` is
+    deprecated from Python 3.14 (it wants msg, doc and pos), hence the direct initialiser."""
+
+    def __init__(self, text: str) -> None:
+        ValueError.__init__(self, text)
+
+
 class TestTomlParserMessages:
     @pytest.mark.parametrize(
         ("text", "raw"),
@@ -156,16 +164,16 @@ class TestTomlParserMessages:
 
         assert "not valid TOML" in message
         assert CANARY not in message
-        assert "a syntax error (at line " in message  # the position is kept: it finds the mistake
+        assert (
+            "a table or key is defined twice (at line " in message
+        )  # the position is kept: it finds the mistake
 
     def test_a_message_not_on_the_list_is_replaced_whatever_it_says(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Mutant: a block list again (an unknown, new parser message would pass through).
         def loads(text: str) -> dict[str, object]:
-            raise tomllib.TOMLDecodeError(
-                f"Brand new complaint about {CANARY} (at line 3, column 4)"
-            )
+            raise _FreeFormError(f"Brand new complaint about {CANARY} (at line 3, column 4)")
 
         monkeypatch.setattr(tomllib, "loads", loads)
 
@@ -179,11 +187,27 @@ class TestTomlParserMessages:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def loads(text: str) -> dict[str, object]:
-            raise tomllib.TOMLDecodeError(f"complaint about {CANARY}")
+            raise _FreeFormError(f"complaint about {CANARY}")
 
         monkeypatch.setattr(tomllib, "loads", loads)
 
         assert CANARY not in refused("")
+
+    @pytest.mark.parametrize(
+        "text",
+        ['[agent]\nx = "abc\n', "# c\x01\n", '[agent]\nx = "a\x01"\n', "x = 'a\n'"],
+    )
+    def test_a_message_that_quotes_a_character_is_reworded(self, text: str) -> None:
+        # Mutant: passing "Illegal character '<c>'" through (or the bare "a syntax error").
+        with pytest.raises(tomllib.TOMLDecodeError) as parsed:
+            tomllib.loads(text)
+        assert str(parsed.value).startswith(("Illegal character", "Found invalid character"))
+
+        message = refused(text)
+
+        assert "a character not allowed here (often an unclosed quote) (at line " in message
+        assert "Illegal" not in message
+        assert "invalid character" not in message
 
     @pytest.mark.parametrize(
         ("text", "kept"),
