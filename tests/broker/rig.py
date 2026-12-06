@@ -8,6 +8,7 @@ data and its sockets live elsewhere (a short path, for the socket address).
 
 import asyncio
 import dataclasses
+import logging
 import os
 import shutil
 import sqlite3
@@ -19,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import final
 
+from tests.broker.fsutil import remove_chain
 from tests.broker.support import World, make_world
 from tests.ipc.paths import unchecked_socket_path as unchecked
 from tumbleweed.broker.audit import AuditEntry, parse_entry
@@ -46,6 +48,8 @@ from tumbleweed.sandbox.result import (
     Termination,
 )
 
+LOG = logging.getLogger(__name__)
+
 START = datetime(2026, 10, 17, 12, 0, tzinfo=UTC)
 
 
@@ -56,7 +60,24 @@ def scratch_home() -> Iterator[Path]:
     try:
         yield Path(str(CanonicalPath.resolve(directory)))
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            shutil.rmtree(directory, ignore_errors=True)
+        except RecursionError:  # a test left a chain of thousands of directories (#151)
+            remove_chains_in(directory)
+
+
+def remove_chains_in(directory: Path) -> None:
+    """Remove `directory` when `shutil.rmtree` cannot: each directory in it is a chain of any
+    depth (files are unlinked). A tree that branches deeply is left and named in a warning."""
+    try:
+        for entry in list(directory.iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                remove_chain(directory, entry.name)
+            else:
+                entry.unlink()
+        directory.rmdir()
+    except OSError:
+        LOG.warning("could not remove the scratch directory %s", directory, exc_info=True)
 
 
 @contextmanager

@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from tests.broker.fsutil import can_search_denied_directories, make_fifo, make_socket
+from tests.broker.fsutil import (
+    can_search_denied_directories,
+    make_fifo,
+    make_socket,
+    remove_chain,
+)
 from tumbleweed.broker import (
     FsIdentity,
     OpenStrategy,
@@ -184,21 +189,26 @@ class TestResolve:
         limit = os.pathconf("/", "PC_PATH_MAX")
         depth = (min(limit, 4096) - len(str(tmp_path)) - 16) // 2
         deep = tmp_path
-        for _ in range(depth):  # one step at a time: `mkdir(parents=True)` recurses per level
-            deep = deep / "d"
-            deep.mkdir()
+        try:
+            for _ in range(depth):  # one step at a time: `mkdir(parents=True)` recurses per level
+                deep = deep / "d"
+                deep.mkdir()
 
-        resolved = ResolvedPath.resolve(str(deep))
-        started = time.monotonic()
-        chain = identity_chain(resolved.components)
-        elapsed = time.monotonic() - started
+            resolved = ResolvedPath.resolve(str(deep))
+            started = time.monotonic()
+            chain = identity_chain(resolved.components)
+            elapsed = time.monotonic() - started
 
-        assert resolved.identity == identity_of_path(deep)
-        assert chain == resolved.chain
-        assert len(chain) == len(deep.parts)
-        # The walk of this module is linear. (`CanonicalPath.resolve`, S01, is not: it joins a
-        # growing path once per component, which is why only the walk is timed.)
-        assert elapsed < 2
+            assert resolved.identity == identity_of_path(deep)
+            assert chain == resolved.chain
+            assert len(chain) == len(deep.parts)
+            # The walk of this module is linear. (`CanonicalPath.resolve`, S01, is not: it joins a
+            # growing path once per component, which is why only the walk is timed.)
+            assert elapsed < 2
+        finally:
+            # pytest rotates old basetemps with a recursive `shutil.rmtree`, which dies on a tree
+            # this deep (#151): nothing this deep may outlive the test.
+            remove_chain(tmp_path, "d")
 
     def test_the_root(self) -> None:
         resolved = ResolvedPath.resolve("/")

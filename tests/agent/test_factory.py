@@ -71,7 +71,9 @@ def chat(agent: AgentSetup, dispatcher: ManualDispatcher, text: str = "hello") -
 
 class TestChoice:
     def test_echo_is_chosen_by_the_config(self, home: Path, agents: AgentFactory) -> None:
-        (home / "config" / "tumbleweed" / "config.toml").write_text('[agent]\nresponder = "echo"\n')
+        path = home / "config" / "tumbleweed" / "config.toml"
+        path.write_text('[agent]\nresponder = "echo"\n')
+        path.chmod(0o600)  # the file's mode is checked; don't inherit the umask's
 
         agent, _ = agents(environ_for(home))
 
@@ -135,6 +137,7 @@ class TestChoice:
     ) -> None:
         path = home / "config" / "tumbleweed" / "config.toml"
         path.write_text("[agent\n")
+        path.chmod(0o600)
 
         agent, dispatcher = agents(environ_for(home, ANTHROPIC_API_KEY=CANARY))
 
@@ -190,7 +193,9 @@ class TestStartupNeverCrashes:
     def test_the_key_leaves_the_environment_when_the_config_is_broken_too(
         self, home: Path, agents: AgentFactory
     ) -> None:
-        (home / "config" / "tumbleweed" / "config.toml").write_text("[agent\n")
+        path = home / "config" / "tumbleweed" / "config.toml"
+        path.write_text("[agent\n")
+        path.chmod(0o600)
         environ = environ_for(home, ANTHROPIC_API_KEY=CANARY, ANTHROPIC_AUTH_TOKEN="tok-0123456789")  # noqa: S106
 
         agents(environ)

@@ -1,6 +1,8 @@
 """Copying, restoring, removing and measuring trees through descriptors (S21, I11)."""
 
 import os
+import resource
+import shutil
 import stat
 import time
 from pathlib import Path
@@ -8,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.broker.fsutil import make_fifo, make_socket, remove_chain
+from tests.broker.rig import scratch_home
 from tumbleweed.broker.errors import SnapshotError, SnapshotFault
 from tumbleweed.broker.treeops import (
     TreeBudget,
@@ -666,6 +669,7 @@ def test_a_file_swapped_while_it_is_unlocked_is_refused(
             swapped.append(True)
             (root / "secret.txt").rename(root / "moved.txt")
             (root / "secret.txt").write_text("another")
+            (root / "secret.txt").chmod(0o644)  # not the umask's
         return real(path, flags, *args, **kwargs)  # type: ignore[arg-type]  # delegating
 
     monkeypatch.setattr(os, "open", swap)
@@ -787,3 +791,44 @@ def test_a_file_that_grows_while_it_is_copied_is_stopped_at_the_cap_chunk_by_chu
 
     assert caught.value.fault is SnapshotFault.TOO_MANY_BYTES
     assert len([n for n in reads if n]) <= 4  # stopped near the cap, not at the end of the file
+
+
+@pytest.mark.linux  # macOS resolves a chain that deep in quadratic time
+def test_remove_chain_needs_a_constant_number_of_descriptors(tmp_path: Path) -> None:
+    parent = tmp_path / "p"
+    parent.mkdir()
+    chain(parent, "deep", 1500)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))  # fewer than there are levels
+    try:
+        remove_chain(parent, "deep")
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    assert list(parent.iterdir()) == []
+
+
+@pytest.mark.linux  # macOS resolves a chain that deep in quadratic time
+def test_a_scratch_home_holding_a_chain_too_deep_for_rmtree_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def too_deep(*args: object, **kwargs: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(shutil, "rmtree", too_deep)
+    with scratch_home() as root:
+        chain(root, "deep", 3000)
+        (root / "file.txt").write_text("x")
+
+    assert not root.exists()
+
+
+def test_remove_chain_that_cannot_remove_a_level_does_not_raise(tmp_path: Path) -> None:
+    parent = tmp_path / "p"
+    parent.mkdir()
+    chain(parent, "deep", 5)
+    (parent / "deep" / "x" / "stray.txt").write_text("not a directory of the chain")
+
+    remove_chain(parent, "deep")  # logs; raising here would hide the failure of the test
+
+    assert (parent / "deep" / "x" / "stray.txt").exists()
