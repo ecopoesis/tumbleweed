@@ -2103,6 +2103,19 @@ class TestToolGrantNotices:
 
         assert found == [(tool, NoticeReason.NEW_VERSION)]
 
+    def test_an_older_grant_adds_no_new_version_news_to_a_run_of_a_granted_version(
+        self, world: World, task: TaskState
+    ) -> None:
+        (world.home / "Docs").mkdir(exist_ok=True)
+        tool = ToolId.new()
+        old = self.grant(world, tool, content_hash=HASH_A)
+        current = self.grant(world, tool, content_hash=HASH_B, path=world.home / "Docs")
+        run = run_context(RunTrigger.MODEL, tool=tool, content_hash=HASH_B)
+
+        found = self.notices(world, task, run, [old, current])
+
+        assert found == [(tool, NoticeReason.NOT_USER_TRIGGERED)]
+
     def test_two_grants_skipped_for_one_reason_are_told_once(
         self, world: World, task: TaskState
     ) -> None:
