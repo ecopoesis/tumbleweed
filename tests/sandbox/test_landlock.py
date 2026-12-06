@@ -5,7 +5,8 @@ Two halves. The first runs on any host: the refusal when Landlock is required an
 seccomp filter makes the Landlock syscalls answer `ENOSYS` (`no_landlock_runner`). The second
 needs a kernel with Landlock, which Docker Desktop's linuxkit does not have (#44): it skips there
 with that reason, and in CI (`TUMBLEWEED_CI=1`, an Ubuntu runner) a skip fails the run, so it
-cannot pass by skipping. The CI log lists each test as run (`pytest -v -rP -m "linux or gtk"`).
+cannot pass by skipping. The CI log lists each test as run (the verbose smoke step of
+`scripts/linux-checks`).
 """
 
 import json

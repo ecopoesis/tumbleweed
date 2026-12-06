@@ -157,3 +157,33 @@ def test_the_ci_flag_is_passed_through_by_name_not_value(stub_dir: Path) -> None
     run = recorded(stub_dir, "run")
     assert run[run.index("--env") + 1] == "TUMBLEWEED_CI"
     assert "TUMBLEWEED_CI=1" not in run
+
+
+def test_linux_checks_smoke_step_is_not_every_linux_gtk_test(tmp_path: Path) -> None:
+    """The verbose smoke step is `tests/smoke` and the Landlock tests, and both pytest calls get
+    TUMBLEWEED_CI: the full run executes every linux/gtk test under the guard, so a second
+    `-m "linux or gtk"` run only cost ~4 minutes."""
+    log = tmp_path / "uv.log"
+    for name, body in (
+        ("bwrap", "exit 0"),
+        ("uv", 'printf "%s CI=%s\\n" "$*" "${TUMBLEWEED_CI-unset}" >> "$UV_LOG"'),
+    ):
+        tool = tmp_path / name
+        tool.write_text(f"#!/bin/bash\n{body}\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+    result = subprocess.run(  # noqa: S603  (argv list, no shell)
+        [str(ROOT / "scripts" / "linux-checks")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "UV_LOG": str(log), "TUMBLEWEED_CI": "1"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    pytests = [line for line in log.read_text().splitlines() if line.startswith("run pytest")]
+    assert pytests == [
+        "run pytest --no-cov -v -rP tests/smoke tests/sandbox/test_landlock.py CI=1",
+        "run pytest CI=1",
+    ]
