@@ -163,6 +163,7 @@ def test_the_ci_flag_is_passed_through_by_name_not_value(stub_dir: Path) -> None
 
 
 SMOKE = "run pytest --no-cov -v -rP tests/smoke tests/sandbox/test_landlock.py"
+SLICED = "run pytest --durations=0 --durations-min=0.05 --shard"
 PRELUDE = [SMOKE, "run ruff format --check .", "run ruff check .", "run mypy", "run lint-imports"]
 
 
@@ -235,7 +236,7 @@ def test_the_first_shard_runs_the_prelude_and_its_slice(tmp_path: Path) -> None:
     result, calls = run_linux_checks(tmp_path, TUMBLEWEED_SHARD="1/3")
 
     assert result.returncode == 0, result.stderr
-    assert calls == [f"{call} CI=1" for call in [*PRELUDE, "run pytest --shard 1/3"]]
+    assert calls == [f"{call} CI=1" for call in [*PRELUDE, f"{SLICED} 1/3"]]
 
 
 @pytest.mark.parametrize("shard", ["2/3", "3/3", "10/12"])
@@ -243,7 +244,7 @@ def test_the_other_shards_run_only_their_slice_under_the_guard(tmp_path: Path, s
     result, calls = run_linux_checks(tmp_path, TUMBLEWEED_SHARD=shard)
 
     assert result.returncode == 0, result.stderr
-    assert calls == [f"run pytest --shard {shard} CI=1"]
+    assert calls == [f"{SLICED} {shard} CI=1"]
     assert "bwrap OK" in result.stdout  # every shard proves bubblewrap works
 
 
@@ -253,12 +254,10 @@ def test_a_malformed_shard_reaches_pytest_and_is_never_a_full_run(
 ) -> None:
     """pytest refuses it (tests/test_shard.py); the script must pass it on as given, and neither
     fall back to the full suite nor run the prelude on a shard it cannot identify as the first."""
-    result, calls = run_linux_checks(
-        tmp_path, fail_on=f"run pytest --shard {shard}", TUMBLEWEED_SHARD=shard
-    )
+    result, calls = run_linux_checks(tmp_path, fail_on=f"{SLICED} {shard}", TUMBLEWEED_SHARD=shard)
 
     assert result.returncode != 0
-    assert calls == [f"run pytest --shard {shard} CI=1"]
+    assert calls == [f"{SLICED} {shard} CI=1"]
 
 
 def test_linux_checks_uses_no_bash_arrays() -> None:

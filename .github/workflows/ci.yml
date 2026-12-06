@@ -30,9 +30,10 @@ jobs:
     # One job ran the whole suite: 28-40 minutes on main in December 2026, 36 of them in pytest
     # (the image build is ~1.5), against a limit that already cancelled passing runs twice (#161).
     # Now N jobs each run a slice of the test files (tests/plugins/shard.py: a table of measured
-    # times, and a stable hash of the file path for files not in it), so a slice takes 13 to 17
-    # minutes in all and the suite can nearly double before one nears its limit. The matrix is the only place N is written: tests/test_shard.py fails if a
-    # shard of the list is missing or this job stops passing it, so no test file can fall out of CI.
+    # times, and a stable hash of the file path for files not in it), so a slice's job takes 13 to 15
+    # minutes (D36) and the suite can grow by about half before one nears its limit. The matrix is
+    # the only place in this workflow that writes N: tests/test_shard.py fails if a shard of the list
+    # is missing or this job stops passing it, so no test file can fall out of CI.
     # Hangs are still caught per test by pytest-timeout (120 s).
     timeout-minutes: 30
     strategy:

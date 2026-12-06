@@ -47,8 +47,9 @@ if [ "$first_shard" = 1 ]; then
 fi
 
 if [ "$sharded" = 1 ]; then
+    # The durations make any CI log enough to rebuild tests/plugins/shard_table.py (D36).
     step "pytest --shard $TUMBLEWEED_SHARD"
-    uv run pytest --shard "$TUMBLEWEED_SHARD"
+    uv run pytest --durations=0 --durations-min=0.05 --shard "$TUMBLEWEED_SHARD"
 else
     step "pytest"
     uv run pytest
