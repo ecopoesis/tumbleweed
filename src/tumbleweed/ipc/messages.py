@@ -74,12 +74,14 @@ from tumbleweed.ipc.prompt_messages import (
     AnswerPrompt,
     CancelPrompts,
     ClosePrompt,
+    NoticeShown,
     PromptAnswered,
     PromptClosed,
     PromptDisplayed,
     PromptDisplayedAck,
     PromptsCancelled,
     PromptShown,
+    ShowNotice,
     ShowPrompt,
 )
 from tumbleweed.ipc.tool_messages import (
@@ -171,7 +173,8 @@ RequestBody = Annotated[
     | PromptDisplayed
     | CancelPrompts
     | ShowPrompt
-    | ClosePrompt,
+    | ClosePrompt
+    | ShowNotice,
     Field(discriminator="kind"),
 ]
 """Every request a peer may send. The closed union to extend (see the module docstring)."""
@@ -205,6 +208,7 @@ ResponseBody = Annotated[
     | PromptAnswered
     | PromptDisplayedAck
     | PromptsCancelled
+    | NoticeShown
     | Refused,
     Field(discriminator="kind"),
 ]
@@ -251,7 +255,7 @@ BROKER_SERVES: Final[tuple[type[Request], ...]] = (
 )
 """The requests the broker serves: what the shell (and `tumbleweed-tools`) asks it."""
 
-SHELL_SERVES: Final[tuple[type[Request], ...]] = (ShowPrompt, ClosePrompt)
+SHELL_SERVES: Final[tuple[type[Request], ...]] = (ShowPrompt, ClosePrompt, ShowNotice)
 """The requests the shell serves: what the broker asks it."""
 
 DIAGNOSTICS: Final[tuple[type[Request], ...]] = (Ping, Echo)

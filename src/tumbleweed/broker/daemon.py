@@ -49,7 +49,7 @@ from tumbleweed.broker.errors import BrokerError
 from tumbleweed.broker.fsworker import FsWorker
 from tumbleweed.broker.nixruntime import RUNTIME_MANIFEST_ENV, load_nix_runtime
 from tumbleweed.broker.owner import Owner
-from tumbleweed.broker.prompts import PromptInterface
+from tumbleweed.broker.prompts import NoticeInterface, PromptInterface
 from tumbleweed.broker.service import BrokerService, Sandbox, utc_now
 from tumbleweed.broker.shellprompts import ShellPrompts
 from tumbleweed.broker.snapshots import BtrfsTool, SnapshotManager
@@ -179,6 +179,7 @@ async def start_broker(
     *,
     environ: Mapping[str, str] | None = None,
     prompts: PromptInterface | None = None,
+    notices: NoticeInterface | None = None,
     sandbox: Sandbox | None = None,
     clock: Callable[[], datetime] = utc_now,
     monotonic: Callable[[], float] = time.monotonic,
@@ -220,6 +221,7 @@ async def start_broker(
             fs=fs,
             sandbox=runner,
             prompts=prompts,
+            notices=notices if notices is not None else shell_prompts,
             environ=env,
             snapshots=snapshots,
             clock=clock,

@@ -193,7 +193,8 @@ concurrently, on that one connection.
   transport's: the broker keeps each prompt under the connection it sent it to (I5, D25).
 - **Directions (#61, D25).** Requests go one way each. `BROKER_SERVES` are what the shell asks the
   broker (including `answer_prompt`, the user's answer, `prompt_displayed`, #145, and
-  `cancel_prompts`, D35), `SHELL_SERVES` what the broker asks the shell (`show_prompt`, `close_prompt`); `ping` and `echo` go both ways. A
+  `cancel_prompts`, D35), `SHELL_SERVES` what the broker asks the shell (`show_prompt`,
+  `close_prompt`, and `show_notice`, #167); `ping` and `echo` go both ways. A
   connection made with a `Role` (the broker's server and the shell's client always are) answers a
   request of the other direction with `unsupported_request` before its handler sees it, and `call`
   refuses to send one that no peer of the other role serves. The wire still has one union of
@@ -1392,7 +1393,10 @@ Each invariant names where it is enforced. Reviews check every change against th
   buttons ignore input for the first 750 ms; at most one prompt is shown at a time, and
   prompts per task are rate-limited (beyond the limit, requests are auto-denied and the model
   is told why). Prompt IDs are unguessable and single-use. The broker accepts an answer only
-  from the connection it sent the prompt to.
+  from the connection it sent the prompt to. **Notices (#167, D30)**: when a grant the user gave a
+  stored tool is not applied to a run, the broker's own selection says so with a closed reason and
+  the chrome shows our fixed sentence for it plus the tool's name (plain, capped, labelled as the
+  tool's); only the broker sends one and it grants nothing.
   **The prompt (S18, D25).** `tumbleweed.shell.viewmodel.prompts.PromptController` (no GTK) holds
   the rules and `tumbleweed.shell.prompt_chrome.PromptBanner` draws them in the chrome region. *What
   is shown*: our heading, "From task ..." (and the tool's own name, when a verified binding names a stored tool: S24), one sentence

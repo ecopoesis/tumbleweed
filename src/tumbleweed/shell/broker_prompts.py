@@ -34,12 +34,15 @@ from tumbleweed.ipc.messages import RequestBody, Response, ResponseBody
 from tumbleweed.ipc.prompt_messages import (
     AnswerPrompt,
     ClosePrompt,
+    NoticeShown,
     PromptClosed,
     PromptDecision,
     PromptDisplayed,
     PromptShown,
+    ShowNotice,
     ShowPrompt,
 )
+from tumbleweed.shell.viewmodel.notices import NoticeController
 from tumbleweed.shell.viewmodel.prompts import PromptController, PromptView, card_of
 
 if TYPE_CHECKING:
@@ -94,8 +97,10 @@ class BrokerPrompts:
         scheduler: Scheduler,
         clock: Callable[[], float] = time.monotonic,
         titles: Callable[[TaskId], str | None] = lambda _task: None,
+        notices: NoticeController | None = None,
     ) -> None:
         self._titles = titles
+        self._notices = notices
         self.controller = PromptController(
             view, self._answered, scheduler, clock, on_shown=self._displayed
         )
@@ -128,6 +133,13 @@ class BrokerPrompts:
             case ClosePrompt():
                 await on_main_thread(self._dispatcher, lambda: self._withdraw(request.prompt))
                 return PromptClosed(kind="prompt_closed")
+            case ShowNotice():
+                if self._notices is None:
+                    raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "no place for a notice")
+                notices = self._notices
+                self._watch(connection, asyncio.get_running_loop())
+                await on_main_thread(self._dispatcher, lambda: self._notice(notices, request))
+                return NoticeShown(kind="notice_shown")
             case _:
                 # The connection's role has already refused what the shell never serves.
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a shell request")
@@ -167,6 +179,8 @@ class BrokerPrompts:
         gone = [prompt for prompt, (owner, _loop) in self._routes.items() if owner is connection]
         for prompt in gone:
             self._withdraw(prompt)
+        if self._notices is not None:
+            self._notices.clear()  # nobody is left to be told about, and nothing to act on
 
     # --- on the main thread ----------------------------------------------------------------
 
@@ -184,6 +198,10 @@ class BrokerPrompts:
             self._routes.pop(card.prompt, None)
             return False
         return True
+
+    def _notice(self, notices: NoticeController, request: ShowNotice) -> None:
+        if not self._closed:
+            notices.offer(request)
 
     def _withdraw(self, prompt: PromptId) -> None:
         self._routes.pop(prompt, None)

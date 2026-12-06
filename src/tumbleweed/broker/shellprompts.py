@@ -34,7 +34,7 @@ import contextlib
 import logging
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Final, Literal, final
+from typing import Final, Literal, assert_never, final
 
 from pydantic import ValidationError
 
@@ -43,6 +43,7 @@ from tumbleweed.broker.config import PROMPT_QUEUE_WAIT, PROMPT_WAIT
 from tumbleweed.broker.errors import SnapshotFault
 from tumbleweed.broker.grants import GrantScope
 from tumbleweed.broker.owner import Owner
+from tumbleweed.broker.policy import NoticeReason, ToolNotice
 from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, PromptAnswer
 from tumbleweed.core.errors import InvalidValueError
 from tumbleweed.core.ids import PromptId, RunId, TaskId
@@ -60,9 +61,12 @@ from tumbleweed.ipc.connection import Connection
 from tumbleweed.ipc.errors import ErrorCode, IpcError, RemoteError, UnexpectedResponseError
 from tumbleweed.ipc.prompt_messages import (
     ClosePrompt,
+    GrantNoticeReason,
+    NoticeShown,
     PromptClosed,
     PromptedAccess,
     PromptShown,
+    ShowNotice,
     ShowPrompt,
 )
 
@@ -72,6 +76,9 @@ _SHOW_TIMEOUT: Final = timedelta(seconds=10)
 """How long the shell has to acknowledge a prompt. It does so at once (the user is not waited for
 inside this call), so this is only the bound on a shell that does not answer."""
 _CLOSE_TIMEOUT: Final = timedelta(seconds=5)
+_NOTICE_TIMEOUT: Final = timedelta(seconds=5)
+_MAX_NOTICES_IN_FLIGHT: Final = 4
+"""Notices on their way to one connection: one that does not answer cannot pile up tasks."""
 _MAX_WAITING: Final = 64
 _MAX_WAITING_PER_OWNER: Final = 8
 """The shell holds 8 prompts (`viewmodel.prompts.MAX_QUEUED`); one connection cannot take the
@@ -169,6 +176,20 @@ def _scopes_of(prompt: GrantPrompt) -> tuple[Scope, ...]:
     return tuple(text for scope, text in _SCOPES.items() if scope in prompt.scopes)
 
 
+def _wire_reason(reason: NoticeReason) -> GrantNoticeReason:
+    match reason:
+        case NoticeReason.NEW_VERSION:
+            return "new_version"
+        case NoticeReason.NOT_USER_TRIGGERED:
+            return "not_user_triggered"
+        case NoticeReason.TAINT_CONFLICT:
+            return "taint_conflict"
+        case NoticeReason.PROTECTED_PLACE:
+            return "protected_place"
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
 @final
 class ShellPrompts:
     """Asks the shell. The daemon `attach`es each connection when it first speaks and `detach`es it
@@ -184,6 +205,7 @@ class ShellPrompts:
         self._connections: dict[Owner, Connection] = {}
         self._waiting: dict[PromptId, _Waiting] = {}
         self._closing: set[asyncio.Task[None]] = set()
+        self._notices: dict[Owner, set[asyncio.Task[None]]] = {}
         # Cancelled (task, run)s of each connection, until when (the loop's clock).
         self._cancelled: dict[Owner, dict[tuple[TaskId, RunId], float]] = {}
 
@@ -192,6 +214,8 @@ class ShellPrompts:
 
     def detach(self, owner: Owner) -> None:
         """The connection of `owner` is gone: whoever waits for its user is told no."""
+        for notice in self._notices.pop(owner, set()):
+            notice.cancel()
         self._connections.pop(owner, None)
         self._cancelled.pop(owner, None)
         for prompt, waiting in list(self._waiting.items()):
@@ -361,8 +385,47 @@ class ShellPrompts:
                 request_timeout=_CLOSE_TIMEOUT,
             )
 
+    def notify(self, owner: Owner, task: TaskId, notice: ToolNotice, tool_name: str, /) -> bool:
+        """Tell the shell of `owner` (#167), in a task of its own: the run it is about does not
+        wait for it. Dropped when there is no connection, `tool_name` is not a name the wire
+        takes, or `_MAX_NOTICES_IN_FLIGHT` are already on their way to this connection. False
+        means it may be offered again (no connection, too many in flight)."""
+        connection = self._connections.get(owner)
+        if connection is None or connection.is_closed:
+            return False
+        pending = self._notices.setdefault(owner, set())
+        if len(pending) >= _MAX_NOTICES_IN_FLIGHT:
+            return False
+        try:
+            show = ShowNotice(
+                kind="show_notice",
+                task=task,
+                tool=notice.tool,
+                tool_name=tool_name,
+                reason=_wire_reason(notice.reason),
+            )
+        except ValidationError:
+            _log.warning("a notice could not be put on the wire")
+            return True  # no retry can change the name: it counts as told, as dropped for good
+        sending = asyncio.get_running_loop().create_task(self._tell(connection, show))
+        pending.add(sending)
+        sending.add_done_callback(pending.discard)
+        return True
+
+    @staticmethod
+    async def _tell(connection: Connection, show: ShowNotice) -> None:
+        try:
+            await connection.call(show, NoticeShown, request_timeout=_NOTICE_TIMEOUT)
+        except IpcError as error:
+            _log.info("a notice was not taken by the shell: %s", error)
+
     async def close(self) -> None:
-        """Wait for the shell to be told of the prompts that ended (shutdown)."""
+        """Wait for the shell to be told of the prompts that ended (shutdown); the notices still
+        on their way are not waited for."""
+        for sending in self._notices.values():
+            for notice in sending:
+                notice.cancel()
+        self._notices.clear()
         if self._closing:
             _done, stuck = await asyncio.wait(
                 set(self._closing), timeout=_CLOSE_TIMEOUT.total_seconds()

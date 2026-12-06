@@ -28,7 +28,7 @@ from tumbleweed.broker.client import BrokerClient
 from tumbleweed.broker.config import BrokerConfig
 from tumbleweed.broker.daemon import BrokerDaemon, start_broker
 from tumbleweed.broker.owner import Owner
-from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, PromptAnswer
+from tumbleweed.broker.prompts import Allowed, Denied, GrantPrompt, NoticeInterface, PromptAnswer
 from tumbleweed.broker.service import Sandbox
 from tumbleweed.core.ids import PromptId, RunId, TaskId
 from tumbleweed.core.types import ByteCount, CanonicalPath
@@ -344,6 +344,7 @@ async def running(
     before_start: Callable[[BrokerConfig], None] | None = None,
     socket_at: Path | None = None,
     runner: Sandbox | None = None,
+    notices: NoticeInterface | None = None,
 ) -> AsyncIterator[Rig]:
     """A started broker over a fake user in a scratch home, closed on exit.
 
@@ -372,6 +373,7 @@ async def running(
             socket,
             environ={},
             prompts=None if ask_shell else script,
+            notices=notices,
             sandbox=fake if runner is None else runner,
             clock=clock,
             monotonic=clock.monotonic,

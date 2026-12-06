@@ -167,6 +167,7 @@ from tumbleweed.broker.policy import (
     GrantSelection,
     Issued,
     NeedsPrompt,
+    NoticeReason,
     Refusal,
     ScopeUnavailable,
     StaticDeny,
@@ -179,6 +180,7 @@ from tumbleweed.broker.policy import (
     issue_grant,
     open_granted,
     select_grants,
+    tool_grant_notices,
 )
 from tumbleweed.broker.prompts import (
     Allowed,
@@ -186,6 +188,8 @@ from tumbleweed.broker.prompts import (
     DenialReason,
     Denied,
     GrantPrompt,
+    NoNotices,
+    NoticeInterface,
     NoUndoSubject,
     PromptAnswer,
     PromptInterface,
@@ -293,6 +297,7 @@ from tumbleweed.ipc.prompt_messages import (
     PromptDisplayed,
     PromptDisplayedAck,
     PromptsCancelled,
+    ShowNotice,
     ShowPrompt,
 )
 from tumbleweed.ipc.tool_messages import (
@@ -381,6 +386,11 @@ type RateLimitReason = Literal["rate_limited", "rate_limited_connection"]
 values are the strings the audit has always carried."""
 MAX_TOOL_GRANTS: Final = 100
 """Stored tool grants (I9): beyond it the prompt no longer offers `tool` (D30 (8))."""
+MAX_NOTICES_PER_TASK: Final = 32
+"""Grant notices a task remembers sending: each (tool, reason) is told once (#167, I9)."""
+MAX_SESSION_NOTICES: Final = 64
+"""Not-user-triggered notices a connection remembers: by D31 (4) a connection run never gets a tool
+grant, so the same notice every task would be noise (#167)."""
 MAX_INSTANCES_PER_TASK: Final = 32
 """Stored tools a task has opened and may still name in a binding (D30 (4))."""
 MAX_SAVES_PER_TASK: Final = 20
@@ -503,6 +513,7 @@ class _Live:
     running: set["asyncio.Future[ResponseBody]"] = field(default_factory=set)
     instances: dict[ToolInstanceId, "_OpenedTool"] = field(default_factory=dict)
     connections: dict[ConnectionId, "_Connection"] = field(default_factory=dict)
+    told: dict[tuple[ToolId, NoticeReason], None] = field(default_factory=dict)  # #167, I9
     saves: int = 0  # saves, refinements and reverts this task has made (not inherited)
     root: TaskId | None = None  # the root of its context (None: itself), which holds the bit budget
 
@@ -778,6 +789,7 @@ class BrokerService:
         fs: FsWorker,
         sandbox: Sandbox,
         prompts: PromptInterface,
+        notices: NoticeInterface | None = None,
         environ: Mapping[str, str],
         snapshots: SnapshotManager,
         clock: Callable[[], datetime] = utc_now,
@@ -798,6 +810,7 @@ class BrokerService:
         self._fs = fs
         self._sandbox = sandbox
         self._prompts = prompts
+        self._notices: NoticeInterface = NoNotices() if notices is None else notices
         self._clock = clock
         self._deny = config.deny_context(environ)
         self._skip_log = SkipLog()  # one for all requests: a skipped directory is logged once
@@ -816,6 +829,7 @@ class BrokerService:
         self._stopped_for_undo: set[RunId] = set()
         self._sweep_lock = asyncio.Lock()
         self._background: set[asyncio.Task[bool | None]] = set()
+        self._told_in_session: dict[tuple[Owner, ToolId], None] = {}
 
     # --- life cycle ----------------------------------------------------------------------------
 
@@ -1078,7 +1092,7 @@ class BrokerService:
                 return self._prompt_displayed(owner, request)
             case CancelPrompts():
                 return self._cancel_prompts(owner, request)
-            case ShowPrompt() | ClosePrompt() | Ping() | Echo():
+            case ShowPrompt() | ClosePrompt() | ShowNotice() | Ping() | Echo():
                 raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "not a broker request")
             case _:
                 assert_never(request)
@@ -1300,6 +1314,43 @@ class BrokerService:
                 "the stored tool's handler run is not acceptable",
                 f"bound_{error.fault}",
             ) from None
+
+    def _tell_of_unapplied(
+        self,
+        live: _Live,
+        context: RunContext,
+        grants: Sequence[Grant],
+        selection: GrantSelection,
+        now: datetime,
+    ) -> None:
+        """Tell the user, once per (tool, reason) in a task, that a grant that exists for this
+        tool did not apply to this run (#167). The broker's own selection decides (at the `now`
+        it was made), the run is never waited for, and a failure to tell is never the run's. A
+        notice the interface did not take is not marked told, so the next run tries again."""
+        try:
+            notices = tool_grant_notices(grants, selection, context, now=now)
+            _tool, name = self._tool_of(live, context)
+            for notice in notices:
+                key = (notice.tool, notice.reason)
+                once = (live.owner, notice.tool)
+                per_session = notice.reason is NoticeReason.NOT_USER_TRIGGERED
+                if (
+                    key in live.told
+                    or name is None
+                    or (per_session and once in self._told_in_session)
+                ):
+                    continue
+                if not self._notices.notify(live.owner, live.state.task, notice, name):
+                    continue
+                if per_session:
+                    if len(self._told_in_session) >= MAX_SESSION_NOTICES:
+                        del self._told_in_session[next(iter(self._told_in_session))]
+                    self._told_in_session[once] = None
+                if len(live.told) >= MAX_NOTICES_PER_TASK:
+                    del live.told[next(iter(live.told))]
+                live.told[key] = None
+        except Exception:  # noqa: BLE001  (a notice is never the run's failure)
+            _log.warning("a notice about a tool grant could not be sent", exc_info=True)
 
     @staticmethod
     def _tool_of(live: _Live, context: RunContext) -> tuple[ToolId | None, str | None]:
@@ -2966,9 +3017,10 @@ class BrokerService:
             context = self._context(live, request.run, request.origin)
             connected = self._inputs_of(live, context)
             payload = self._payload_of(live, request, context, connected)
-            selection = select_grants(
-                live.state, context, self._grants_for(live), rules=rules, now=self._now()
-            )
+            grants = self._grants_for(live)
+            now = self._now()
+            selection = select_grants(live.state, context, grants, rules=rules, now=now)
+            self._tell_of_unapplied(live, context, grants, selection, now)
             mounts = disjoint_mounts(
                 [
                     Mount(

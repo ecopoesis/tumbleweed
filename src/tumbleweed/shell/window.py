@@ -39,6 +39,7 @@ from tumbleweed.shell.canvas_tools import CanvasTools
 from tumbleweed.shell.chat_panel import ChatPanel
 from tumbleweed.shell.chrome import ChromeRegion
 from tumbleweed.shell.dispatch import GlibDispatcher, GlibScheduler
+from tumbleweed.shell.notice_chrome import NoticeBanner
 from tumbleweed.shell.prompt_chrome import FilePicker, PromptBanner
 from tumbleweed.shell.prompt_guard import PromptGuard
 from tumbleweed.shell.speech_feed import SpeechFeed
@@ -47,6 +48,7 @@ from tumbleweed.shell.terminal_pane import TerminalPane, default_settings
 from tumbleweed.shell.tools_panel import ToolsPanel
 from tumbleweed.shell.undo_chrome import UndoPanel
 from tumbleweed.shell.viewmodel.chat import ChatController
+from tumbleweed.shell.viewmodel.notices import NoticeController
 from tumbleweed.shell.viewmodel.session import ChatSession, HistoryOpener
 from tumbleweed.shell.viewmodel.terminal import TerminalSettings
 from tumbleweed.shell.viewmodel.transcript import Transcript
@@ -74,7 +76,10 @@ class PromptWiring:
 class _TaskWatch:
     """Tells the chrome which task is current and the canvas which have ended (main thread)."""
 
-    def __init__(self, strip: StatusStrip, canvas_tools: CanvasTools) -> None:
+    def __init__(
+        self, strip: StatusStrip, canvas_tools: CanvasTools, notices: NoticeController
+    ) -> None:
+        self._notices = notices
         self._strip = strip
         self._canvas_tools = canvas_tools
         self._shown: TaskId | None = None
@@ -94,6 +99,7 @@ class _TaskWatch:
             self._shown = None
             self._strip.show_task(None)
         self._canvas_tools.task_ended(task)
+        self._notices.task_ended(task)
 
 
 @final
@@ -217,12 +223,15 @@ class ShellWindow(Adw.ApplicationWindow):
         )
         self.prompt_banner = PromptBanner(self, self.prompt_guard, wiring.picker)
         self.chrome.append(self.prompt_banner)
+        self.notice_banner = NoticeBanner()  # what the broker tells the user (#167)
+        self.chrome.append(self.notice_banner)
         self.broker_prompts = BrokerPrompts(
             self.prompt_banner,
             GlibDispatcher(),
             wiring.scheduler,
             wiring.clock,
             (lambda _task: None) if tasks is None else tasks.title_of,
+            self.notice_banner.controller,
         )
         self.prompt_banner.bind(self.broker_prompts.controller)
         # The undo list (S21): in the chrome region, opened by the strip's button, the user's own
@@ -237,7 +246,9 @@ class ShellWindow(Adw.ApplicationWindow):
             )
         # The shell's one connection to the broker answers the broker's prompts with this window's
         # (S19); the broker is started when something first needs it.
-        self._task_watch = _TaskWatch(self.status_strip, self.canvas_tools)
+        self._task_watch = _TaskWatch(
+            self.status_strip, self.canvas_tools, self.notice_banner.controller
+        )
         if broker_link is not None:
             broker_link.attach_handler(self.broker_prompts)
         if tasks is not None:

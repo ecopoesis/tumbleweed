@@ -1092,6 +1092,22 @@
       "title": "NoUndoAccess",
       "type": "object"
     },
+    "NoticeShown": {
+      "additionalProperties": false,
+      "description": "The shell has the notice (shown, or dropped as a repeat).",
+      "properties": {
+        "kind": {
+          "const": "notice_shown",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "NoticeShown",
+      "type": "object"
+    },
     "OpenTool": {
       "additionalProperties": false,
       "description": "Open one stored version (the newest if `version` is null) into `task`, to be shown. The\nbroker checks the version's taint against the task's, raises the task's taint, and names the\ninstance that must be shown (D30 (4)).",
@@ -1517,6 +1533,7 @@
               "revoke_tool_grant": "#/$defs/RevokeToolGrant",
               "run_in_sandbox": "#/$defs/RunInSandbox",
               "save_tool": "#/$defs/SaveTool",
+              "show_notice": "#/$defs/ShowNotice",
               "show_prompt": "#/$defs/ShowPrompt",
               "show_tool": "#/$defs/ShowTool",
               "start_task": "#/$defs/StartTask",
@@ -1624,6 +1641,9 @@
             },
             {
               "$ref": "#/$defs/ClosePrompt"
+            },
+            {
+              "$ref": "#/$defs/ShowNotice"
             }
           ],
           "title": "Body"
@@ -1729,6 +1749,7 @@
               "echoed": "#/$defs/Echoed",
               "file_content": "#/$defs/FileContent",
               "grant_outcome": "#/$defs/GrantOutcome",
+              "notice_shown": "#/$defs/NoticeShown",
               "pong": "#/$defs/Pong",
               "prompt_answered": "#/$defs/PromptAnswered",
               "prompt_closed": "#/$defs/PromptClosed",
@@ -1839,6 +1860,9 @@
             },
             {
               "$ref": "#/$defs/PromptsCancelled"
+            },
+            {
+              "$ref": "#/$defs/NoticeShown"
             },
             {
               "$ref": "#/$defs/Refused"
@@ -2237,6 +2261,52 @@
         "draft"
       ],
       "title": "SaveTool",
+      "type": "object"
+    },
+    "ShowNotice": {
+      "additionalProperties": false,
+      "description": "Tell the user that a grant that exists for `tool` was not applied to a run of `task`.\nNothing is asked and nothing is answered but `NoticeShown`. `tool_name` is the tool's own text\nfrom the broker's index: shown plain, capped and as the tool's, never as ours (I5).",
+      "properties": {
+        "kind": {
+          "const": "show_notice",
+          "title": "Kind",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "new_version",
+            "not_user_triggered",
+            "taint_conflict",
+            "protected_place"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "task": {
+          "pattern": "^tsk_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+          "title": "Task",
+          "type": "string"
+        },
+        "tool": {
+          "pattern": "^tool_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+          "title": "Tool",
+          "type": "string"
+        },
+        "tool_name": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Tool Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "task",
+        "tool",
+        "tool_name",
+        "reason"
+      ],
+      "title": "ShowNotice",
       "type": "object"
     },
     "ShowPrompt": {

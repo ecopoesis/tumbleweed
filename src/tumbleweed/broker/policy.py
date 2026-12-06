@@ -65,7 +65,7 @@ from tumbleweed.broker.task import (
     taint_of,
 )
 from tumbleweed.core.errors import InvalidValueError
-from tumbleweed.core.ids import GrantId, TaskId
+from tumbleweed.core.ids import GrantId, TaskId, ToolId
 from tumbleweed.core.types import WorkspaceRelPath
 
 # --- requests --------------------------------------------------------------------------------
@@ -418,6 +418,77 @@ def select_grants(
             if (reason := reasons[index]) is not None
         ),
         task_taint=taint,
+    )
+
+
+class NoticeReason(StrEnum):
+    """Why a stored tool's grant was not applied to a run, as the user is told (#167). Closed:
+    the broker's own reading of `select_grants`, never anything the run or the model said."""
+
+    NEW_VERSION = "new_version"  # granted for another version of the tool
+    NOT_USER_TRIGGERED = "not_user_triggered"  # the run was not started by the user's own event
+    TAINT_CONFLICT = "taint_conflict"  # I12: withheld because of what the task already holds
+    PROTECTED_PLACE = "protected_place"  # the granted place is now on the deny list
+
+
+@final
+class ToolNotice(PolicyModel):
+    tool: ToolId
+    reason: NoticeReason
+
+
+def tool_grant_notices(
+    grants: Sequence[Grant], selection: GrantSelection, run: RunContext, *, now: datetime
+) -> tuple[ToolNotice, ...]:
+    """What the user is to be told about the tool grants of the tool this run belongs to that
+    did not apply to it. Only a run with a verified binding names a tool, and only an unexpired
+    grant for that tool counts: a run with no binding (`run_code`) is told about nothing, and nor
+    is a tool with no grant. A grant for another version is no news when the version that runs is
+    granted as well. Each reason once, in a fixed order."""
+    _require_aware(now, "now")
+    binding = run.tool
+    if binding is None:
+        return ()
+    by_id = {grant.id: grant for grant in grants}
+    this_version_granted = any(
+        isinstance(grant, ToolGrant)
+        and grant.tool == binding.tool
+        and grant.content_hash == binding.content_hash
+        and not grant.is_expired(now)
+        for grant in grants
+    )
+    found: set[NoticeReason] = set()
+    for skipped in selection.skipped:
+        grant = by_id.get(skipped.grant)
+        if not isinstance(grant, ToolGrant) or grant.tool != binding.tool:
+            continue
+        match skipped.reason:
+            case SkipReason.NOT_USER_TRIGGERED:
+                # The trigger is checked first, but for another version the user's own press
+                # would not have applied it either: that is the news.
+                if grant.content_hash == binding.content_hash:
+                    found.add(NoticeReason.NOT_USER_TRIGGERED)
+                elif not this_version_granted:
+                    found.add(NoticeReason.NEW_VERSION)
+            case SkipReason.OTHER_TOOL:  # the same tool, so another version
+                if not this_version_granted:
+                    found.add(NoticeReason.NEW_VERSION)
+            case SkipReason.TAINT_CONFLICT:
+                found.add(NoticeReason.TAINT_CONFLICT)
+            case SkipReason.STATIC_DENY:
+                found.add(NoticeReason.PROTECTED_PLACE)
+            case (
+                SkipReason.EXPIRED
+                | SkipReason.TASK_ENDED
+                | SkipReason.CONSUMED
+                | SkipReason.OTHER_TASK
+                | SkipReason.OTHER_RUN
+            ):
+                pass
+            case _ as unreachable:
+                assert_never(unreachable)
+    return tuple(
+        ToolNotice(tool=binding.tool, reason=reason) for reason in NoticeReason if reason in found
     )
 
 
