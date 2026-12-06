@@ -596,7 +596,7 @@ class _Dir(NamedTuple):
             os.close(self.fd)
 
 
-_MAX_CACHED: Final = _MAX_LINKS  # links whose resolved form is kept (all homes)
+_MAX_CACHED: Final = 2 * _MAX_LINKS  # links whose resolved form is kept (all homes)
 
 
 @final

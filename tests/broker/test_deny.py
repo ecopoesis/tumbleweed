@@ -1975,6 +1975,74 @@ class TestTheLinkCache:
             assert shared.check_text(stored) == fresh.check_text(stored), each
         assert shared.check(resolve(home / "repos")) is not None
 
+    def compare(self, world: World, log: SkipLog, probes: tuple[str, ...]) -> None:
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in probes:
+            path = world.home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+
+    def test_a_store_outside_the_home_in_the_middle_of_the_chain(self, world: World) -> None:
+        """`~/.config/nvim -> <store outside the home>/nvim -> ~/dotfiles/nvim`."""
+        home = world.home
+        (home / "dotfiles" / "nvim").mkdir(parents=True)
+        (home / "repos").mkdir()
+        store = world.base / "store"
+        store.mkdir()
+        (store / "nvim").symlink_to(home / "dotfiles" / "nvim")
+        (home / ".config" / "nvim").symlink_to(store / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(home / "dotfiles")) is not None
+
+        (home / "dotfiles").rename(home / "repos" / "dotfiles")
+        (home / "dotfiles").symlink_to("repos/dotfiles")
+
+        self.compare(world, log, ("repos", "repos/dotfiles", "dotfiles", "dotfiles/nvim"))
+        assert self.rules(world, log).check(resolve(home / "repos")) is not None
+
+    def test_the_hop_is_re_pointed_with_a_link_forced_over_it(self, world: World) -> None:
+        """`~/.config/nvim -> ~/nvim-current -> ~/dotfiles/nvim`; then `mv ~/dotfiles
+        ~/code/dotfiles; ln -sfn ~/code/dotfiles/nvim ~/nvim-current`."""
+        home = world.home
+        (home / "dotfiles" / "nvim").mkdir(parents=True)
+        (home / "code").mkdir(exist_ok=True)
+        (home / "nvim-current").symlink_to(home / "dotfiles" / "nvim")
+        (home / ".config" / "nvim").symlink_to(home / "nvim-current")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(home / "dotfiles")) is not None
+
+        (home / "dotfiles").rename(home / "code" / "dotfiles")
+        (home / "nvim-current").unlink()
+        (home / "nvim-current").symlink_to(home / "code" / "dotfiles" / "nvim")
+
+        self.compare(world, log, ("code", "code/dotfiles", "code/dotfiles/nvim", "dotfiles"))
+        assert self.rules(world, log).check(resolve(home / "code")) is not None
+        stored = StoredPath(path=str(home / "code"), identity=FsIdentity(fsid=1, ino=2))
+        assert self.rules(world, log).check_text(stored) is not None
+
+    @pytest.mark.parametrize("moved", ["d1", "d2"])
+    def test_links_in_different_directories_are_routed_apart(
+        self, world: World, moved: str
+    ) -> None:
+        """Two links whose targets have the same name in different directories, one decision
+        reading both: only the directory that moved changes, and a route shared between them
+        (keyed by the name, or by one key) would serve the other's old form."""
+        home = world.home
+        for name in ("d1", "d2", "repos"):
+            (home / name / "t").mkdir(parents=True, exist_ok=True)
+        (home / ".config" / "l1").symlink_to(home / "d1" / "t")
+        (home / ".config" / "pkg").mkdir()
+        (home / ".config" / "pkg" / "l2").symlink_to(home / "d2" / "t")
+        log = SkipLog()
+        self.rules(world, log).check(resolve(home / "Documents"))
+
+        (home / moved).rename(home / "repos" / moved)
+        (home / moved).symlink_to(home / "repos" / moved)
+
+        self.compare(world, log, ("repos", f"repos/{moved}", "d1", "d2", "d1/t", "d2/t"))
+        assert self.rules(world, log).check(resolve(home / "repos")) is not None
+
     @pytest.mark.parametrize("moved", ["a", "b", "c"])
     def test_a_chain_of_three_links_with_any_part_moved_behind_a_compatibility_link(
         self, world: World, moved: str
