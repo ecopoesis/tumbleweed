@@ -4363,6 +4363,82 @@ class TestLinksBelowLevelFour:
         assert rules.check(resolve(evil / "f")) is None
         assert rules.check(resolve(fine / "f")) is not None
 
+    def test_two_link_heavy_apps_do_not_starve_the_nvim_packs(self, world: World) -> None:
+        """Flatpak exports (256 links) and an icon theme (256) in `~/.local`, then nvim."""
+        shared = self.target(world, "heavy")
+        for app in ("applications", "icons"):
+            directory = world.home / ".local" / "share" / app / "x" / "y" / "z"
+            directory.mkdir(parents=True)
+            for number in range(256):
+                (directory / f"l{number}").symlink_to(shared)
+        nvim = self.nvim_link(world, ".local/share/nvim", "site/pack/x/start/plug")
+
+        assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
+
+    def test_each_hidden_directory_starts_with_its_own_names_and_links(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`.aaa` spends most of its shares without stopping; `.zzz` needs as much again."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_ENTRIES", 5)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_HIDDEN_LINKS", 2)
+        targets = []
+        for hidden in (".aaa", ".zzz"):
+            directory = world.home / hidden / "a" / "b" / "c" / "d"
+            directory.mkdir(parents=True)
+            for number in range(2):
+                target = self.target(world, f"{hidden.strip('.')}{number}")
+                (directory / f"l{number}").symlink_to(target)
+                targets.append(target)
+            (directory / "f").touch()  # 3 names, 2 of them links, in each
+
+        for target in targets:
+            assert relation_of(world, target / "f") == (self.HIDDEN, INSIDE)
+
+    def test_each_relocated_xdg_home_starts_with_its_own_shares(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_ENTRIES", 5)
+        config, data = world.base / "elsewhere" / "cfg", world.base / "elsewhere" / "dat"
+        self.deep_tree(config / "a" / "b" / "c", 3, 4)  # stops there
+        target = self.target(world)
+        start = data / "nvim" / "pack" / "x" / "start"
+        start.mkdir(parents=True)
+        (start / "plug").symlink_to(target)
+        rules = DenyRules.build(
+            context_for(world.base, config_home=str(config), data_home=str(data))
+        )
+
+        assert rules.check(resolve(target / "f")) is not None
+
+    @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
+    @pytest.mark.parametrize("where", ["a/b/c/bad", "a/b/c/d/e/bad"])  # level 4 and level 6
+    def test_a_directory_that_cannot_be_examined_is_not_an_escape(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, where: str
+    ) -> None:
+        """The identity check must not raise (another user's FUSE mount: `fstat` fails with
+        `EACCES` after the open succeeded): the directory is walked as without the check."""
+        target = self.target(world)
+        bad = world.home / ".config" / where
+        bad.mkdir(parents=True)
+        (bad / "link").symlink_to(target)
+        real = os.fstat
+
+        def failing(fd: int) -> os.stat_result:
+            if str(Path(f"/proc/self/fd/{fd}").readlink()).endswith("/bad"):
+                raise PermissionError(errno.EACCES, "denied")
+            return real(fd)
+
+        monkeypatch.setattr(os, "fstat", failing)
+        rules = DenyRules.build(
+            context_for(
+                world.base, unscanned=(str(world.home / ".local" / "share" / "tumbleweed"),)
+            )
+        )
+        (world.home / ".local" / "share" / "tumbleweed").mkdir(parents=True, exist_ok=True)
+
+        assert rules.check(resolve(world.home / "Photos")) is None
+        assert rules.check(resolve(target / "f")) is not None
+
     def test_the_deep_link_cap_stops_the_walk_and_refuses_nothing(
         self,
         world: World,

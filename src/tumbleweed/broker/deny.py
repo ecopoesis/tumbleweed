@@ -579,7 +579,7 @@ class _Budget:
 
     def begin_hidden(self, offset: int = 0) -> None:
         """A new hidden directory of the home: its own shares of the deep walk, whose apps are
-        `offset` levels lower (`~/.local/share/<app>` is at level 2, `~/.config/<app>` at 1)."""
+        `offset` levels lower (`~/.config/nvim` is at level 2, `~/.local/share/nvim/mason` at 3)."""
         self.deep_entries = self.deep_links = 0
         self.stopped = False
         self.app_level = _APP_LEVEL + offset
@@ -665,8 +665,8 @@ _MAX_DEEP_APP: Final = 8_000  # names, for each directory at level 2
 _MAX_DEEP_PART: Final = 4_000  # names, for each directory at level 3
 _MAX_DEEP_APP_LINKS: Final = 256  # links, for each directory at level 2
 _MAX_DEEP_HOME: Final = 100_000  # names, for the home
-_MAX_DEEP_HIDDEN_LINKS: Final = 512  # links, for each hidden directory of the home
-_MAX_DEEP_LINKS: Final = 1024  # links, for the home (what the link cache is made room for)
+_MAX_DEEP_HIDDEN_LINKS: Final = 1024  # links, for each hidden directory of the home
+_MAX_DEEP_LINKS: Final = 2048  # links, for the home (what the link cache is made room for)
 
 
 class _Dir(NamedTuple):
@@ -1222,8 +1222,13 @@ def _descend(
             continue
         if budget.unscanned_ids and child.fd is not None:
             # By identity as well as by text: the configured directory may be named through a link
-            found = os.fstat(child.fd)
-            if (found.st_dev, found.st_ino) in budget.unscanned_ids:
+            try:
+                found = os.fstat(child.fd)
+            except OSError:
+                # A directory that cannot even be examined (another user's FUSE mount without
+                # `allow_other`) is not one of ours: the walk treats it as it always did
+                found = None
+            if found is not None and (found.st_dev, found.st_ino) in budget.unscanned_ids:
                 child.close()
                 continue
         try:

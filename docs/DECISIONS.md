@@ -2865,7 +2865,8 @@ there. For each hidden directory of the home `_MAX_DEEP_ENTRIES` (20,000), for t
 `_MAX_DEEP_HOME` (100,000). *Links:* `_MAX_DEEP_APP_LINKS` (256) for each directory at level 2 under
 any hidden directory (`~/.local/share/icons`: an icon theme has 300 links in each directory, and
 several themes together stop at 256 there, not at the share of `~/.local`),
-`_MAX_DEEP_HIDDEN_LINKS` (512) for each hidden directory, `_MAX_DEEP_LINKS` (1,024: what the
+`_MAX_DEEP_HIDDEN_LINKS` (1,024: two link-heavy apps, flatpak exports and an icon theme, fit) for each
+hidden directory, `_MAX_DEEP_LINKS` (2,048: what the
 `LinkCache` is made room for, with `_MAX_LINKS`, so that a second scan resolves none) for the home.
 A runaway tree costs its own part
 first, then its app, then its hidden directory; a huge tree in `~/.cargo` leaves a link in
@@ -2953,7 +2954,9 @@ link there leaves its target grantable):** a link at level 9 or deeper; one at l
 below a directory with more than 24 subdirectories at level 3 or deeper (the hole by size above:
 `~/.cargo/registry`, `~/.npm/_cacache`, `node_modules`, a Wine prefix's `drive_c/windows` are
 the trees that rule is there for, links nothing in practice makes there); one in a deep tree that
-used up its share (4,000 names in a directory at level 2, 20,000 in the home); nor a link inside
+used up its share (names: 4,000 in a directory at level 3, 8,000 at level 2, one level lower
+under `~/.local`, 20,000 in a hidden directory, 100,000 in the home; links: 256 in a directory at
+level 2, 1,024 in a hidden directory, 2,048 in the home); nor a link inside
 what a link leads to; nor `~/.cache` and the Trash. (`~/.config/nvim/pack/<x>/start/<plugin>`,
 `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, kickstart's `lua/kickstart/plugins/x.lua`, a
 stow `--no-folding` package, and the user folders of a CrossOver or PlayOnLinux prefix at
