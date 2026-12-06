@@ -45,7 +45,7 @@ class AgentLimits(BaseModel):
     reply_timeout_seconds: int = Field(default=120, ge=1, le=MAX_REPLY_TIMEOUT_SECONDS)
     """Wall-clock time of the whole reply, retries and tool calls included, except the time spent
     waiting for the user to decide on a prompt (`prompt_wait_seconds`, D34)."""
-    prompt_wait_seconds: int = Field(default=300, ge=0, le=MAX_PROMPT_WAIT_SECONDS)
+    prompt_wait_seconds: int = Field(default=600, ge=0, le=MAX_PROMPT_WAIT_SECONDS)
     """How long, in all, the reply's deadline stands still while the user decides on prompts. Past
     it, waiting counts against `reply_timeout_seconds` again, so a reply lasts at most the two
     added up however many prompts the model raises. 0 turns the pause off."""

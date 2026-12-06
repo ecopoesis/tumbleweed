@@ -17,6 +17,7 @@ from tumbleweed.agent.limits import MAX_PROMPT_WAIT_SECONDS, AgentLimits
 from tumbleweed.agent.loop import AgentLoop
 from tumbleweed.agent.recorder import InvocationRecorder
 from tumbleweed.agent.tools import ToolName, ToolRegistry
+from tumbleweed.broker.config import MAX_PROMPT_TIMEOUT, PROMPT_QUEUE_WAIT
 from tumbleweed.core.errors import InvalidValueError
 from tumbleweed.core.ids import SessionId
 
@@ -275,11 +276,19 @@ def test_the_budget_and_the_tools_own_bound_are_both_limits() -> None:
 
 class TestLimitsAndRegistration:
     def test_the_budget_has_a_default_and_a_ceiling(self) -> None:
-        assert AgentLimits().prompt_wait_seconds == 300
+        assert AgentLimits().prompt_wait_seconds == 600
         AgentLimits(prompt_wait_seconds=MAX_PROMPT_WAIT_SECONDS)
         for value in (-1, MAX_PROMPT_WAIT_SECONDS + 1):
             with pytest.raises(ValidationError):
                 AgentLimits(prompt_wait_seconds=value)
+
+    def test_the_default_budget_covers_two_prompts_that_each_waited_to_be_shown(self) -> None:
+        """#145, D36: a queued prompt takes up to its queue wait and then its own time. A budget
+        that cannot hold two of them lets the reply deadline run again mid-prompt, and D35 takes
+        the prompt down: the longer wait would be cosmetic. Killed by: the old default of 300."""
+        longest = (MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT).total_seconds()
+
+        assert AgentLimits().prompt_wait_seconds >= 2 * longest
 
     def test_a_tool_that_waits_for_the_user_needs_its_own_bound(self) -> None:
         async def handler(arguments: Nothing) -> str:

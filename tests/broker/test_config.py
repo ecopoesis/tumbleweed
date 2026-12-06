@@ -15,6 +15,7 @@ from tumbleweed.broker.config import (
     GIB,
     MAX_PROMPT_TIMEOUT,
     PROMPT_MARGIN,
+    PROMPT_QUEUE_WAIT,
     PROMPT_SLACK,
     PROMPT_WAIT,
     BrokerConfig,
@@ -211,7 +212,7 @@ class TestTheSettings:
         timeout the caller sees while the broker still asks, and an Allow after it would make a
         grant nobody hears about (#60)."""
         config = config_for(home_world, prompt_timeout=MAX_PROMPT_TIMEOUT)
-        spent = config.prompt_timeout + FS_CALLS_PER_PROMPT * config.fs_timeout
+        spent = config.prompt_timeout + PROMPT_QUEUE_WAIT + FS_CALLS_PER_PROMPT * config.fs_timeout
 
         assert spent + PROMPT_SLACK <= PROMPT_WAIT  # the caller outwaits everything one takes
         assert ipc_limits(config).handler_timeout >= spent + PROMPT_MARGIN
@@ -224,7 +225,12 @@ class TestTheSettings:
         the run grace: the bound is the longest of a request, a write run (its setup and snapshot
         and a prompt, S21) and an undo."""
         config = config_for(home_world, run_grace=timedelta(milliseconds=1))
-        asking = config.prompt_timeout + FS_CALLS_PER_PROMPT * config.fs_timeout + PROMPT_MARGIN
+        asking = (
+            config.prompt_timeout
+            + PROMPT_QUEUE_WAIT
+            + FS_CALLS_PER_PROMPT * config.fs_timeout
+            + PROMPT_MARGIN
+        )
 
         assert ipc_limits(config).handler_timeout >= asking
 
@@ -233,7 +239,9 @@ class TestTheSettings:
     ) -> None:
         """A grant request spends `fs_timeout` three times around the prompt: with a long one the
         caller would give up while the broker still asked (and an Allow would be a lost grant)."""
-        longest = (PROMPT_WAIT - MAX_PROMPT_TIMEOUT - PROMPT_SLACK) / FS_CALLS_PER_PROMPT
+        longest = (
+            PROMPT_WAIT - MAX_PROMPT_TIMEOUT - PROMPT_QUEUE_WAIT - PROMPT_SLACK
+        ) / FS_CALLS_PER_PROMPT
         ok = config_for(home_world, prompt_timeout=MAX_PROMPT_TIMEOUT, fs_timeout=longest)
         assert ipc_limits(ok).handler_timeout >= PROMPT_WAIT
 

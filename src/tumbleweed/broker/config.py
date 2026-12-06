@@ -50,12 +50,16 @@ DEFAULT_RETENTION: Final = timedelta(days=7)
 MAX_PROMPT_TIMEOUT: Final = timedelta(seconds=120)
 """The longest a prompt may wait."""
 PROMPT_MARGIN: Final = timedelta(seconds=30)
-PROMPT_WAIT: Final = MAX_PROMPT_TIMEOUT + PROMPT_MARGIN
+PROMPT_QUEUE_WAIT: Final = timedelta(seconds=120)
+"""The most a prompt may wait to be shown, behind other prompts (#145). It then has its own full
+time, so a prompt's wait from the send is at most `prompt_timeout` plus this: the absolute cap."""
+PROMPT_WAIT: Final = MAX_PROMPT_TIMEOUT + PROMPT_QUEUE_WAIT + PROMPT_MARGIN
 """How long a caller of `request_grant` waits (`client`), and the most one request may spend: the
-prompt's wait and the file system calls around it (`FS_CALLS_PER_PROMPT`, each bounded by
-`fs_timeout`). `BrokerConfig` refuses settings whose sum is longer, and the daemon's handlers get
-at least that: otherwise a transport timeout would reach the caller while the broker still asks, and
-an Allow after it would make a grant the caller never hears about (#60)."""
+prompt's wait (its time in the queue and its own time once shown) and the file system calls around
+it (`FS_CALLS_PER_PROMPT`, each bounded by `fs_timeout`). `BrokerConfig` refuses settings whose sum
+is longer, and the daemon's handlers get at least that: otherwise a transport timeout would reach
+the caller while the broker still asks, and an Allow after it would make a grant the caller never
+hears about (#60)."""
 PROMPT_SLACK: Final = timedelta(seconds=5)
 """What must be left of `PROMPT_WAIT` after the prompt and the file system calls."""
 FS_CALLS_PER_PROMPT: Final = 3
@@ -199,8 +203,9 @@ class BrokerConfig:
       reads or walks paths. `delete_timeout`: the same for deleting a workspace.
     - `prompt_timeout`: how long a prompt may wait for the user, at most `MAX_PROMPT_TIMEOUT`; a
       timeout is a denial. It and `fs_timeout` are limited together: a grant request spends the
-      prompt and three file system calls (`FS_CALLS_PER_PROMPT`), and those and `PROMPT_SLACK` must
-      fit in `PROMPT_WAIT` (150 s), which is what a caller waits. With the default `prompt_timeout`
+      prompt (its time once shown, and up to `PROMPT_QUEUE_WAIT` before that, #145) and three file
+      system calls (`FS_CALLS_PER_PROMPT`), and those and `PROMPT_SLACK` must fit in `PROMPT_WAIT`
+      (270 s), which is what a caller waits. With the default `prompt_timeout`
       that leaves `fs_timeout` at most about 8.3 s; a shorter prompt leaves more.
     - `prompts_per_window`, `prompt_window`: how many prompts a task may cause in that long (I5:
       5 in 10 minutes); the rest are denied without asking, and the model is told why. A task that
@@ -258,9 +263,10 @@ class BrokerConfig:
         _require_duration("prompt_window", self.prompt_window, maximum=timedelta(days=1))
         _require_duration("run_grace", self.run_grace, maximum=timedelta(minutes=5))
         _require_duration("write_run_wait", self.write_run_wait, maximum=MAX_WRITE_RUN_WAIT)
-        if self.prompt_timeout + FS_CALLS_PER_PROMPT * self.fs_timeout + PROMPT_SLACK > PROMPT_WAIT:
+        spent = self.prompt_timeout + PROMPT_QUEUE_WAIT + FS_CALLS_PER_PROMPT * self.fs_timeout
+        if spent + PROMPT_SLACK > PROMPT_WAIT:
             raise InvalidValueError(
-                "prompt_timeout and the file system calls around a prompt "
+                "prompt_timeout, the queue wait and the file system calls around a prompt "
                 f"({FS_CALLS_PER_PROMPT} x fs_timeout) and {PROMPT_SLACK} must fit in {PROMPT_WAIT}"
             )
         for name in ("prompts_per_window", "owner_prompts_per_window"):

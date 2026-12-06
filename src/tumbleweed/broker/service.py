@@ -290,6 +290,8 @@ from tumbleweed.ipc.prompt_messages import (
     ClosePrompt,
     DenyDecision,
     PromptAnswered,
+    PromptDisplayed,
+    PromptDisplayedAck,
     PromptsCancelled,
     ShowPrompt,
 )
@@ -436,6 +438,8 @@ def _prompt_denial_message(reason: DenialReason) -> str:
     match reason:
         case "prompt_timeout":
             return "the user did not answer in time"
+        case "prompt_not_shown":
+            return "the user could not be asked in time: other questions were waiting first"
         case "no_prompt_ui":
             return "there is nobody to ask here"
         case "prompt_busy":
@@ -1070,6 +1074,8 @@ class BrokerService:
                 return self._remove_connection(owner, request)
             case AnswerPrompt():
                 return self._answer_prompt(owner, request)
+            case PromptDisplayed():
+                return self._prompt_displayed(owner, request)
             case CancelPrompts():
                 return self._cancel_prompts(owner, request)
             case ShowPrompt() | ClosePrompt() | Ping() | Echo():
@@ -1929,7 +1935,7 @@ class BrokerService:
                 raise self._refuse_connection(
                     live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
                 )
-            case "user_denied" | "prompt_timeout" | "scope_not_offered":
+            case "user_denied" | "prompt_timeout" | "prompt_not_shown" | "scope_not_offered":
                 raise self._refuse_connection(
                     live, "crossing_denied", "denied", CROSSING_DENIED_TEXT, asked
                 )
@@ -2230,6 +2236,13 @@ class BrokerService:
         if not self._prompts.answer(owner, request.prompt, answer):
             raise _Refuse("unknown_prompt", "no such prompt")
         return PromptAnswered(kind="prompt_answered")
+
+    def _prompt_displayed(self, owner: Owner, request: PromptDisplayed) -> ResponseBody:
+        """The shell says a prompt is on screen: it gets its own time from now (#145), once, from
+        the connection it was sent to; any other is `unknown_prompt` and changes nothing."""
+        if not self._prompts.displayed(owner, request.prompt):
+            raise _Refuse("unknown_prompt", "no such prompt")
+        return PromptDisplayedAck(kind="prompt_displayed_ack")
 
     def _cancel_prompts(self, owner: Owner, request: CancelPrompts) -> ResponseBody:
         """The reply that asked for `request.task`'s prompts is over (#189, D35): take them down.
@@ -2543,7 +2556,11 @@ class BrokerService:
     async def _ask(self, prompt: GrantPrompt, owner: Owner) -> PromptAnswer:
         """The user's answer, or a denial: a timeout, a failure or an answer that is not allowed
         by what was offered all deny."""
-        limit = asyncio.timeout(self._config.prompt_timeout.total_seconds())
+        # The prompt interface keeps the stages (waiting to be shown, then the user's time: #145);
+        # this is the cap on the whole of it, which no interface can outlast.
+        limit = asyncio.timeout(
+            (self._config.prompt_timeout + self._prompts.queue_wait).total_seconds()
+        )
         answer: object
         try:
             async with limit:
