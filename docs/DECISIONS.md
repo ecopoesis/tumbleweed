@@ -3082,8 +3082,11 @@ was judged not worth a wire change. (9) *Closed reasons, and a cancel that beat 
 where the model's fixed text and the crossing's audit reason are chosen. The serialized values are
 the ones the log has always carried (`GrantDecision.reason` stays free text, since it also holds
 refusal kinds and rate limits); one value is added, `cancelled_unshown`: the prompt of a run that
-had already been cancelled, denied before it was shown (5). The model-side text and the crossing
-audit (`crossing_cancelled`) are those of `request_cancelled`. A prompt that was shown and then
+had already been cancelled, denied before it was shown (5). The model-side text is that of
+`request_cancelled`. For a crossing, `cancelled_unshown` cannot happen (its prompt's run is the
+broker's own `RunId.new()`, never remembered as cancelled) and is matched only so the match is
+exhaustive; it would audit as `crossing_cancelled` like `request_cancelled`. Rate-limit reasons are
+likewise a closed `RateLimitReason`, matched exhaustively, with the same audit values. A prompt that was shown and then
 cancelled keeps `request_cancelled`, so the log tells the two apart without a new audit field.
 Left as they are: the crossing scope (8), for the reason given there; and `prompts_per_window`,
 which still counts a prompt that is cancelled or denied before it is shown: a refund would make

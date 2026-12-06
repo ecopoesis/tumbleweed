@@ -578,7 +578,8 @@ the broker imports the agent or an LLM (I2).
   failed after the shell may have taken it; when the shell's connection ends, whatever waits for it
   is denied at once. **A reply that ends takes its prompts with it (D35, #189):** when a reply is
   cancelled, times out or fails, the agent sends `cancel_prompts(task, run)`; the broker answers the
-  waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`),
+  waiting request `Denied(request_cancelled)` (audited as that, not as the user's `user_denied`; a
+  prompt of a run already cancelled is `Denied(cancelled_unshown)`; every reason is a `DenialReason`),
   sends `close_prompt`, and refuses a late `answer_prompt` as `unknown_prompt`, so no grant is
   issued for a reply that is gone. Only the connection that owns the task can cancel its prompts. A
   task that ends (new session, `start_task`, `end_task`) takes all its waiting prompts down the same

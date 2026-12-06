@@ -7,6 +7,7 @@ that crossing in a trusted prompt, and then the consumer's taint is not raised.
 
 import dataclasses
 from datetime import timedelta
+from typing import get_args
 
 import pytest
 
@@ -16,7 +17,7 @@ from tests.ipc.bounded import run
 from tumbleweed.broker import connections as texts
 from tumbleweed.broker.audit import ConnectionMade, ConnectionRefused, ConnectionTainted
 from tumbleweed.broker.client import BrokerClient, BrokerRefused
-from tumbleweed.broker.prompts import AutoDeny, GrantPrompt
+from tumbleweed.broker.prompts import AutoDeny, DenialReason, Denied, GrantPrompt
 from tumbleweed.core.ids import RunId, TaskId, ToolInstanceId
 
 
@@ -25,6 +26,20 @@ class Ends:
     consumer_task: TaskId
     producer: ToolInstanceId
     consumer: ToolInstanceId
+
+
+CROSSING_OUTCOME: dict[DenialReason, tuple[str, str]] = {
+    "no_prompt_ui": ("crossing_unavailable", texts.CROSSING_UNAVAILABLE_TEXT),
+    "prompt_busy": ("crossing_unavailable", texts.CROSSING_UNAVAILABLE_TEXT),
+    "prompt_failed": ("crossing_unavailable", texts.CROSSING_UNAVAILABLE_TEXT),
+    "request_cancelled": ("crossing_cancelled", texts.CROSSING_DENIED_TEXT),
+    "cancelled_unshown": ("crossing_cancelled", texts.CROSSING_DENIED_TEXT),
+    "task_ended": ("crossing_cancelled", texts.CROSSING_DENIED_TEXT),
+    "user_denied": ("crossing_denied", texts.CROSSING_DENIED_TEXT),
+    "prompt_timeout": ("crossing_denied", texts.CROSSING_DENIED_TEXT),
+    "scope_not_offered": ("crossing_denied", texts.CROSSING_DENIED_TEXT),
+}
+"""The audit value and the model's text for a crossing the prompt did not allow, by reason."""
 
 
 def crossings(rig: Rig) -> list[GrantPrompt]:
@@ -244,6 +259,32 @@ class TestCrossing:
                 assert [e.reason for e in rig.audit_of(ConnectionRefused)] == ["crossing_denied"]
 
         run(scenario)
+
+    @pytest.mark.parametrize("reason", get_args(DenialReason.__value__))
+    def test_each_denial_reason_has_its_own_crossing_audit_value(
+        self, reason: DenialReason
+    ) -> None:
+        # Kills: moving a reason between the arms of `_ask_crossing` (say `prompt_timeout` into
+        # "unavailable", or `task_ended` into "denied"): mypy and the other tests accept that.
+        async def scenario() -> None:
+            async with running() as rig:
+                client = await rig.client()
+                ends = await self.setup(rig, client)
+                rig.prompts.answers.append(Denied(reason=reason))
+
+                with pytest.raises(BrokerRefused) as caught:
+                    await client.connect_tools(
+                        ends.consumer_task, ends.producer, "out", ends.consumer, "src"
+                    )
+
+                audit, text = CROSSING_OUTCOME[reason]
+                assert [e.reason for e in rig.audit_of(ConnectionRefused)] == [audit]
+                assert caught.value.message == text
+
+        run(scenario)
+
+    def test_the_outcome_table_covers_every_denial_reason(self) -> None:
+        assert set(CROSSING_OUTCOME) == set(get_args(DenialReason.__value__))
 
     def test_a_prompt_that_times_out_is_a_denial(self) -> None:
         async def scenario() -> None:

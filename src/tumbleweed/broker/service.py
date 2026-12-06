@@ -374,10 +374,9 @@ MAX_GRANTS_PER_TASK: Final = 64
 _MAX_ENDED_PER_OWNER: Final = 256
 _MAX_ENDED_WITH_INSTANCES: Final = 32
 """Ended tasks per connection whose instances are kept for connecting (D31 (2))."""
-_DENIAL_MESSAGES: Final = {
-    "rate_limited": "too many permission requests for this task; wait a while before asking again",
-    "rate_limited_connection": "too many permission requests in all; wait a while before asking",
-}
+type RateLimitReason = Literal["rate_limited", "rate_limited_connection"]
+"""Which prompt limit a request hit (I5): the task's lineage, or the connection's ceiling. The
+values are the strings the audit has always carried."""
 MAX_TOOL_GRANTS: Final = 100
 """Stored tool grants (I9): beyond it the prompt no longer offers `tool` (D30 (8))."""
 MAX_INSTANCES_PER_TASK: Final = 32
@@ -420,10 +419,16 @@ class Sandbox(Protocol):
     async def aclose(self) -> None: ...
 
 
-def _denial_message(reason: str) -> str:
+def _denial_message(reason: RateLimitReason) -> str:
     """What the model is told when a request is denied by a rate limit: fixed text (never the
     user's words, never a path)."""
-    return _DENIAL_MESSAGES.get(reason, "the request was denied")
+    match reason:
+        case "rate_limited":
+            return "too many permission requests for this task; wait a while before asking again"
+        case "rate_limited_connection":
+            return "too many permission requests in all; wait a while before asking"
+        case _:
+            assert_never(reason)
 
 
 def _prompt_denial_message(reason: DenialReason) -> str:
@@ -1918,6 +1923,9 @@ class BrokerService:
                     live, "crossing_unavailable", "denied", CROSSING_UNAVAILABLE_TEXT, asked
                 )
             case "request_cancelled" | "cancelled_unshown" | "task_ended":
+                # `cancelled_unshown` cannot arrive here (this prompt's run is `RunId.new()`, never
+                # remembered as cancelled); it is listed so the match stays exhaustive over
+                # `DenialReason`.
                 raise self._refuse_connection(
                     live, "crossing_cancelled", "denied", CROSSING_DENIED_TEXT, asked
                 )
@@ -2259,7 +2267,7 @@ class BrokerService:
     def _new_budget(self, limit: int) -> _Budget:
         return _Budget(limit, self._config.prompt_window)
 
-    def _rate_limited(self, live: _Live) -> str | None:
+    def _rate_limited(self, live: _Live) -> RateLimitReason | None:
         """Why the task may not be asked now, or None (I5: 5 in 10 minutes, by default): the rest
         are denied without asking, and the model is told which limit it hit. A task that asks for
         permission over and over is the user's attention under attack, or a loop. The allowance is

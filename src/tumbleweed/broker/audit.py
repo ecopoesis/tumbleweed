@@ -115,7 +115,8 @@ class GrantDecision(_AuditModel):
     """The decision on a request for access: already covered, granted by the user, or denied.
 
     `reason` is the refusal's kind (`static_deny`, `taint_conflict`, ...) or, for a denial by
-    the user, what the prompt said (`user_denied`, `prompt_timeout`, `prompt_failed`).
+    the user, what the prompt said (a `DenialReason`: `user_denied`, `prompt_timeout`,
+    `request_cancelled`, `cancelled_unshown`, ...).
     `model_reason` is what the model said it wants the access for: its words, cut to length,
     kept so that a reader of the log can see what the user was told.
     """
