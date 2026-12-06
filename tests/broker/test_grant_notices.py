@@ -297,6 +297,32 @@ class TestShellPromptsNotify:
 
         asyncio.run(asyncio.wait_for(scenario(), 20))
 
+    def test_detaching_cancels_the_notices_on_their_way_and_leaves_nothing_behind(self) -> None:
+        async def scenario() -> None:
+            with short_directory() as directory:
+                socket = SocketDirectory(directory, create=True).socket_path("direct")
+                shell = FakeShell()
+                shell.hang_notices = True
+                prompts = ShellPrompts(timeout=timedelta(seconds=60))
+                async with (
+                    IpcServer(socket, _noop, role=Role.BROKER) as server,
+                    await connect(socket, shell, role=Role.SHELL),
+                ):
+                    prompts.attach(Owner(1), await next_connection(server))
+                    prompts.notify(Owner(1), TaskId.new(), notice(), "x")
+                    await asyncio.sleep(0.1)
+                    tasks = [t for t in asyncio.all_tasks() if "_tell" in repr(t.get_coro())]
+                    assert len(tasks) == 1
+
+                    prompts.detach(Owner(1))
+                    await asyncio.sleep(0.05)
+                    prompts.notify(Owner(1), TaskId.new(), notice(), "x")  # after: dropped
+
+                    assert tasks[0].cancelled()
+                    assert [t for t in asyncio.all_tasks() if "_tell" in repr(t.get_coro())] == []
+
+        asyncio.run(asyncio.wait_for(scenario(), 20))
+
     def test_no_connection_a_closed_one_and_a_name_the_wire_refuses_drop_the_notice(self) -> None:
         async def scenario() -> None:
             prompts = ShellPrompts(timeout=timedelta(seconds=60))

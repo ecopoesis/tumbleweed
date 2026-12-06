@@ -339,8 +339,10 @@ class ShellPrompts:
         wait for it. Dropped when there is no connection, `tool_name` is not a name the wire
         takes, or `_MAX_NOTICES_IN_FLIGHT` are already on their way to this connection."""
         connection = self._connections.get(owner)
+        if connection is None or connection.is_closed:
+            return
         pending = self._notices.setdefault(owner, set())
-        if connection is None or connection.is_closed or len(pending) >= _MAX_NOTICES_IN_FLIGHT:
+        if len(pending) >= _MAX_NOTICES_IN_FLIGHT:
             return
         try:
             show = ShowNotice(

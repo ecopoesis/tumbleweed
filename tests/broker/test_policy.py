@@ -2077,6 +2077,21 @@ class TestToolGrantNotices:
 
         assert found == []
 
+    def test_an_expired_grant_for_this_version_does_not_hide_the_news(
+        self, world: World, task: TaskState
+    ) -> None:
+        (world.home / "Docs").mkdir(exist_ok=True)
+        tool = ToolId.new()
+        old = self.grant(world, tool, content_hash=HASH_A)
+        grant = self.grant(
+            world, tool, content_hash=HASH_B, path=world.home / "Docs", now=NOW - 2 * MINUTE
+        )
+        expired = ToolGrant.model_validate(grant.model_dump() | {"expires_at": NOW - MINUTE})
+
+        found = self.notices(world, task, tool_run(tool, content_hash=HASH_B), [old, expired])
+
+        assert found == [(tool, NoticeReason.NEW_VERSION)]
+
     def test_two_grants_skipped_for_one_reason_are_told_once(
         self, world: World, task: TaskState
     ) -> None:
