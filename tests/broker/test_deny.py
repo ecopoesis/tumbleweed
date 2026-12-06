@@ -1492,9 +1492,12 @@ class TestLinksDeeperInHiddenDirectories:
         assert relation_of(world, world.home / "Documents") == (UNCHECKED_HOME, INSIDE)
 
     @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    @pytest.mark.parametrize("o_path", [True, False], ids=["with-O_PATH", "without-O_PATH"])
     def test_a_foreign_unreadable_directory_below_the_first_level_is_skipped(
-        self, world: World, monkeypatch: pytest.MonkeyPatch
+        self, world: World, monkeypatch: pytest.MonkeyPatch, o_path: bool
     ) -> None:
+        if not o_path:
+            monkeypatch.setattr("tumbleweed.broker.deny._O_PATH", None)
         locked = world.home / ".config" / "a" / "b"
         locked.mkdir(parents=True)
         locked.chmod(0o000)
@@ -1730,21 +1733,32 @@ class TestADirectorySwappedForALinkIsNotScannedThrough:
             locked.chmod(0o700)
 
     @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    @pytest.mark.parametrize("o_path", [True, False], ids=["with-O_PATH", "without-O_PATH"])
     def test_the_owner_and_the_access_are_those_of_the_open_directory(
-        self, world: World, monkeypatch: pytest.MonkeyPatch
+        self, world: World, monkeypatch: pytest.MonkeyPatch, o_path: bool
     ) -> None:
-        """No path is looked at again for the skip: the owner is `fstat`, the access `faccessat`
-        of the descriptor (a path-based `stat` or `access` would see what a swap put there)."""
+        """No path is looked at again for the skip. With `O_PATH` the owner is `fstat` and the
+        access `faccessat` of the descriptor. Without it (macOS) every look is by the name in the
+        parent's descriptor (`dir_fd=`), never by a path: either way a path-based `stat` or
+        `access` would see what a swap put there."""
+        if o_path and not hasattr(os, "O_PATH"):
+            pytest.skip("O_PATH is Linux")
+        if not o_path:
+            monkeypatch.setattr("tumbleweed.broker.deny._O_PATH", None)
         locked = world.home / ".docker"
         locked.mkdir()
         locked.chmod(0o000)
         owned_by_someone_else(monkeypatch, locked)
-        seen: list[tuple[object, bool]] = []
-        real_access = os.access
+        seen: list[tuple[str, str, bool]] = []
+        real_access, real_lstat = os.access, os.lstat
 
         def access(path: str, mode: int, **kwargs: object) -> bool:
-            seen.append((path, isinstance(kwargs.get("dir_fd"), int)))
+            seen.append(("access", str(path), isinstance(kwargs.get("dir_fd"), int)))
             return real_access(path, mode, **kwargs)  # type: ignore[arg-type]  # pass-through
+
+        def lstat(path: str, *args: object, **kwargs: object) -> os.stat_result:
+            seen.append(("lstat", str(path), isinstance(kwargs.get("dir_fd"), int)))
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through
 
         def forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("a path was looked at again")
@@ -1754,14 +1768,19 @@ class TestADirectorySwappedForALinkIsNotScannedThrough:
             with monkeypatch.context() as patched:  # undone before the teardown needs `stat`
                 patched.setattr(os, "access", access)
                 patched.setattr(os, "stat", forbidden)
-                patched.setattr(os, "lstat", forbidden)
+                patched.setattr(os, "lstat", lstat if not o_path else forbidden)
                 match = world.rules.check(clean)
         finally:
             locked.chmod(0o700)
 
         assert match is None
         assert seen
-        assert all(entry == (".", True) for entry in seen)
+        if o_path:
+            assert all(entry == ("access", ".", True) for entry in seen)
+        else:
+            lookups = {entry for entry in seen if entry[1] == ".docker"}
+            assert {kind for kind, _, _ in lookups} == {"access", "lstat"}  # by name, and only
+            assert all(entry[2] and "/" not in entry[1] for entry in seen), seen
 
 
 class TestTheLinkCache:
