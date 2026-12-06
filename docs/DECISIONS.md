@@ -2796,12 +2796,13 @@ symbolic link counts as its target** (dotfile managers link `~/.config`, `~/.loc
 `~/.config`): at every check the rules read the names in the home and in each real hidden directory
 (not `~/.cache`, and not `~/.local/share/Trash` of a home: what the user deleted holds links nothing
 follows, a trashed link to `~/code/proj` must not refuse `~/code`, and it can be huge; a `Trash`
-anywhere else, a relocated data home included, is walked), **four levels deep** (a link at
-`~/.config/a/b/c/d` is found, `~/.config/a/b/c/d/e` is not: stow folds a package at the highest
+anywhere else, a relocated data home included, is walked), **four levels deep, and to eight
+below the fourth through narrow directories only** (#203, below; a link at `~/.config/a/b/c/d` is
+always found, `~/.config/a/b/c/d/e` only where `a/b/c` and `a/b/c/d` are narrow: stow folds a package at the highest
 directory it can, so `~/.config/a/b -> ~/dotfiles/a/b` is the usual deep case, #180, and
 `stow --no-folding` and plugin packs put links at level 4, #192); of `~/.local`
 only `share`, `state` and `bin` are walked (as deep, counted from each: the rest is programs and
-libraries) and its own direct children listed; a relocated XDG home is walked the same four levels.
+libraries) and its own direct children listed; a relocated XDG home is walked the same way.
 Each directory is opened once with `O_DIRECTORY|O_NOFOLLOW` and listed through that descriptor, so
 one swapped for a link after its parent was listed is recorded as a link and never scanned through
 (#187). Only real directories are walked: a link is recorded as a form, and the links inside what it
@@ -2823,6 +2824,64 @@ on the real home, 24 ms on the heavy one. Building the rules adds about 20 ms to
 at three). 95,000 names in one level-4 directory: 35 ms; 120,000: the scan fails at the 100,001st
 name after 29 ms and refuses the home. 1,000 links: 267 ms first, 12 ms warm; 4,000 links: 1.1 s
 first, 50 ms warm; the same at three and four levels (the links are at level 3 and resolved once).
+**Levels 5 to 8 (#203).** The walk goes on below level 4 into the places that are narrow, and
+nowhere else. Levels 1 to 4 are read exactly as before, every directory, with the caps below
+that refuse the home. Below level 4, to **level 8**, a directory's own names are read always
+(a plugin manager's `start/` holds hundreds of links) but **its subdirectories are entered only
+if no directory above it, from level 3 on, has more than 24 real subdirectories** (`_MAX_FANOUT`,
+`_GATE_FROM`). What a cache looks like is its width, not its name: npm's `_cacache/index-v5` (level
+3 below `~/.npm`) has 256 directories and `content-v2/sha512` (level 4) has 256, each with 256 below,
+cargo's `registry/src/index.*` has a directory for each crate, Steam a folder for each game,
+`node_modules` one for each package, and lazy.nvim's `lazy/` one for each plugin. What a config tree
+looks like is narrow: `nvim/pack/<x>/start`, `nvim/lua/kickstart/plugins`, a CrossOver bottle
+(`drive_c` has a handful). No name is listed, so nothing is a hole by name (a list of cache names
+would be one, and `CACHEDIR.TAG` does not help: npm writes none). Levels 1 and 2 are exempt from
+the width (`~/.config` has a hundred apps, `~/.var/app` a flatpak each); 24 is where the real
+home measured below stops growing (16 and 24 read the same 3,100 names; 32 reads 6,500 and runs a
+tree out of its share).
+
+*The hole by size, exactly:* a directory at level 3 or deeper with more than 24 real
+subdirectories closes the deep walk **below its children** (their own names, level 4, are read as
+before). Example that is missed: `~/.config/tool/plugins/<30 directories>/<x>/link` (the 30 are
+read and a link directly in one of them is found, `<x>` is not entered). A link in a directory with
+more than 24 directories of its own at level 5 or deeper is found (its own names are read); a
+link inside one of those 24+ is not.
+
+*Budgets.* The deep walk has its own caps, apart from the ones above, so that it cannot refuse a
+home that is checked today: names read below level 4 are **not** counted in `_MAX_ENTRIES`
+(a deep read cannot push a home over it; the sum of the two is at most 100,000 + 20,000 names),
+nor deep links in `_MAX_LINKS`. `_MAX_DEEP_ENTRIES` is 20,000 names and `_MAX_DEEP_LINKS` 1,024
+links per home and check; `_MAX_DEEP_APP` is 4,000 names in each directory at level 2 (an app
+directory under a hidden one), so one runaway tree (a narrow tree of 160,000 directories) cannot use
+the home's share and starve the nvim pack beside it. **Past either cap the deep walk stops and
+nothing is refused**: what levels 1 to 4 found and the deep links found before stay, the journal
+names the directory where it stopped (one WARNING), and the home is not unchecked. A directory
+that cannot be opened or listed below level 4 is skipped and logged, not refused (above it, it
+still refuses the home: nothing looked there before, so nothing is lost). A directory takes part in
+the deep budget **all or nothing**: it is read in full, or if its names do not fit the budget, not
+at all and the walk stops; the children are walked in name order. That makes the result the same
+for the same tree whatever order the file system lists in, so a decision with a cold `LinkCache`
+and one with a warm cache agree (tested at level 6, with a cap hit, and with the listing
+reversed). The `LinkCache` and the Wine rule are unchanged and work at any depth (a CrossOver
+bottle's `drive_c/users/<u>/Documents -> ~/Documents` at level 6 is left out like `~/.wine`'s;
+`AppData` there is a target).
+
+*Cost* (per decision, `check` on built rules, warm cache, min of 15; first / warm, ms, main versus
+this change; names read at levels 1-4 / deep): this host's real home (5,063 names, a 1 GB `~/.npm`,
+Gradle, nvm) 39 / 25 against 39 / 29.5 (+4 ms; 3,093 deep names); npm `_cacache` in the full shape (256 x 256 directories) 36 / 35
+against 36.5 / 35 (270 / 1: not entered); cargo registry with 1,500 crates 37 / 36 against 38 / 36
+(3,016 / 1); a Steam library (30 games, `compatdata` prefixes) 36 / 35 against 37 / 35 (74 / 1);
+40 flatpak ids 37 / 36 against 39.5 / 38 (372 / 1,401); lazy.nvim with 80 plugins 37 / 36 against
+37 / 36 (571 / 2: closed at `lazy/`); 800 `node_modules` packages under `~/.config/tool` 41 / 40
+against 42 / 40 (3,212 / 1); a narrow tree of 160,000 directories under one app (the worst case
+the gates allow: each level has 20) 44 / 40 against 50 / 47 (8,431 / 4,001: stopped at its share
+of 4,000, one WARNING, the nvim pack link beside it found); a CrossOver bottle 36 / 35 against 38 /
+35.5. No home was refused or hit `_MAX_ENTRIES`. Five runaway apps would add 20,000 names, about
+35 ms, the cost ceiling of the deep walk. Mutants the tests kill: the width gate off or `>=`, one
+level too late or too early (levels 2, 3, 4), the depth 7 or 9, each cap failing closed instead of
+stopping, deep names or links counted in the global caps, no per-app share or one that is not
+reset, the stop not reaching the siblings, a listing order that matters.
+
 Four levels is where the cases #192 names are: stow `--no-folding` trees
 (`~/.config/nvim/lua/plugins/x.lua`), vim packs (`~/.vim/pack/<x>/start/<plugin> ->
 ~/code/plugin`). Wine's user-folder links (`~/.wine/drive_c/users/<u>/Documents -> ~/Documents`,
@@ -2846,15 +2905,15 @@ dropped. A folder that Wine links to a place outside the home as text
 (`XDG_DOCUMENTS_DIR=/data/docs` is written into the link as it is) stays protected, which fails
 closed. Not walking a prefix's `drive_c` at all would also work and save its names, but would drop
 links in it that three levels already saw; the exception is the smaller change. **Not covered (a
-link there leaves its target grantable):** a link at level 5 or deeper:
-`~/.config/nvim/pack/<x>/start/<plugin>`, `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, a stow
-`--no-folding` package with more than three directories between the hidden directory and the file,
-anything in a deep tree such as `~/.cargo/registry`, `~/.npm/_cacache` or a Wine prefix's
-`drive_c/windows` (links nothing in practice makes there, and the trees are why the walk stops); nor
-a link inside what a link leads to; nor `~/.cache` and the Trash; a Wine prefix kept in a bottle or
-a CrossOver or PlayOnLinux prefix is at level 5 or deeper
-(`~/.cxoffice/<bottle>/drive_c/users/...`), so its user folders are not reached and never refuse
-anything. **The name cap counts every name read, regular files at the deepest level too** (not
+link there leaves its target grantable):** a link at level 9 or deeper; one at level 5 to 8
+below a directory with more than 24 subdirectories at level 3 or deeper (the hole by size above:
+`~/.cargo/registry`, `~/.npm/_cacache`, `node_modules`, a Wine prefix's `drive_c/windows` are
+the trees that rule is there for, links nothing in practice makes there); one in a deep tree that
+used up its share (4,000 names in a directory at level 2, 20,000 in the home); nor a link inside
+what a link leads to; nor `~/.cache` and the Trash. (`~/.config/nvim/pack/<x>/start/<plugin>`,
+`~/.local/share/nvim/site/pack/<x>/start/<plugin>`, kickstart's `lua/kickstart/plugins/x.lua`, a
+stow `--no-folding` package, and the user folders of a CrossOver, Bottles or PlayOnLinux prefix at
+`~/.cxoffice/<bottle>/drive_c/users/<u>` are covered since #203.) **The name cap counts every name read, regular files at the deepest level too** (not
 counting them would leave a directory with millions of files unbounded, and the deepest level is
 where most names are: the cap measures `readdir` work, which is what it is for). **Each link found
 costs a resolution of its target, about 0.4 ms, so the form of each is kept across decisions** in a
@@ -2954,10 +3013,8 @@ entry is the fixed `home whose links are unchecked`); the audit log has the kind
 (`reason: static_deny`); the journal has an INFO line with the deny rule's label and relation for
 every static-deny refusal, and, for an unchecked home only, a WARNING that names the directory (once
 per directory). Each decision or selection reads the homes once (`DenyRules.listed()`), not once per
-stored grant. **Not covered:** a link more than four levels below a hidden directory
-(`~/.config/a/b/c/d/e`: `~/.config/nvim/pack/<x>/start/<plugin>`, kickstart's
-`~/.config/nvim/lua/kickstart/plugins/x.lua` under stow `--no-folding`, #203), and links inside what
-a link leads to. The one file-system read of the otherwise pure decision is that listing. `~` itself
+stored grant. **Not covered:** a link more than eight levels below a hidden directory, or below a
+wide one (D33 (11), #203), and links inside what a link leads to. The one file-system read of the otherwise pure decision is that listing. `~` itself
 was already refused as the ancestor of those entries. Ordinary places (`~/Documents`,
 `~/Pictures/x`, a `.hidden` inside a project) are unaffected. The cost: a tool cannot be given
 `~/.config/<its own>` to keep settings in; its files go in its workspace (D7), and a user who wants

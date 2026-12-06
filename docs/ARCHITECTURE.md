@@ -1217,14 +1217,16 @@ that prompts is a net producer's tool feeding a task that read files.
   names cannot keep up (`~/bin`, which Debian's `~/.profile` puts on `PATH`, is a named entry).
   A hidden entry that is a **symbolic link counts as its target** (dotfile managers link
   `~/.config` out of the hidden namespace, and stow links `~/.config/nvim` inside it): at every
-  check the rules read the names of the home and, four levels deep, of each real hidden
+  check the rules read the names of the home and, four levels deep (to eight through narrow
+  directories, D33 (11)), of each real hidden
   directory (not `~/.cache`; of `~/.local` only `share`, `state` and `bin`), each directory opened
   once without following a link, resolve the links, and refuse a request that is or is inside
   a target (a dangling link refuses the text of its target), so a link made after the broker
   started is caught; **the target's ancestors are refused too** (a grant is a tree: one on
   `~/dotfiles` would reach `~/.gitconfig -> ~/dotfiles/a.txt`), like a named entry's. A home over the caps (100,000 names,
-  4096 links) or unreadable refuses every request inside it. A link more than four levels
-  below a hidden directory is not followed, nor is one inside what a link leads to; a link
+  4096 links) or unreadable refuses every request inside it. A link more than eight levels
+  below a hidden directory, or below a directory with more than 24 real subdirectories at level
+  3 or deeper, past level 4, is not followed, nor is one inside what a link leads to; a link
   whose target contains its own directory or the home (Wine's `z: -> /`) is left out and logged. The cost: a tool cannot be given
   `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.
 - **Path handling.** At decision time the broker canonicalises the path once (absolute,
