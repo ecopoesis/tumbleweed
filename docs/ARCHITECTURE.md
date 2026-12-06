@@ -1227,7 +1227,10 @@ that prompts is a net producer's tool feeding a task that read files.
   4096 links) or unreadable refuses every request inside it. A link more than eight levels
   below a hidden directory, or below a directory with more than 24 real subdirectories at level
   3 or deeper, past level 4, is not followed, nor is one inside what a link leads to; a link
-  whose target contains its own directory or the home (Wine's `z: -> /`) is left out and logged. The cost: a tool cannot be given
+  whose target contains its own directory or the home (Wine's `z: -> /`) is left out and logged.
+  The broker's workspaces and data directories (`DenyContext.unscanned`, from the configuration)
+  are never read for links, at any level: a sandboxed tool writes in its workspace, and a link it
+  makes there must protect nothing and lock nothing (#211). The cost: a tool cannot be given
   `~/.config/<its own>`; its files go in its workspace, and the user edits dotfiles in a terminal.
 - **Path handling.** At decision time the broker canonicalises the path once (absolute,
   `..` and symlinks resolved), checks it against the deny rules, and stores the canonical

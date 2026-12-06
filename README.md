@@ -664,7 +664,10 @@ u+rwx`, `fusermount -u`); so does a home with more than 100,000 names or 4096 li
 it looks at. The journal names the cause; move a ccache or maildir tree out of your hidden
 folders (or deeper than four levels below one), or reduce the links, and the block ends. Looking
 costs a few milliseconds per decision once the rules are built (about 12 ms on a developer home of
-5,000 names, 6 ms of them for the levels past the fourth; building them adds about 20 ms).
+5,000 names, 5 ms of them for the levels past the fourth, against 7 ms before those were read;
+building the rules adds about 20 ms). The folders where Tumbleweed keeps its task workspaces and its
+own data are not read for links: a tool cannot protect or lock anything by making a link in its
+workspace.
 A link to `/` or to a folder that holds your home (Wine's `~/.wine/dosdevices/z:`) is left out, so
 that it does not block everything, and so are Wine's own user-folder links
 (`~/.wine/drive_c/users/<you>/Documents -> ~/Documents`, and Desktop, Downloads, Music, ...), which

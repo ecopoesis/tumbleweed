@@ -2854,53 +2854,70 @@ decided today must be decided the same way after it, and running out of the deep
 leave a link unfound, which is exactly where #201 stood. So the deep walk has counters of its own
 and never touches `_MAX_ENTRIES` or `_MAX_LINKS` (levels 1 to 4 are counted as before, so a home at
 90,000 names there with any deep tree below still passes, tested): names read below level 4 are
-**not** counted in `_MAX_ENTRIES`, nor deep links in `_MAX_LINKS`. The shares: `_MAX_DEEP_APP`
-(4,000 names) for each directory at level 2 (an app directory under a hidden one: `~/.config/nvim`,
-`~/.local/share/nvim`), `_MAX_DEEP_ENTRIES` (20,000 names) and `_MAX_DEEP_LINKS` (1,024 links) for
-each hidden directory of the home (`~/.config`, `~/.cargo`, `~/.local` is one), and `_MAX_DEEP_HOME`
-(100,000 names) for the home. A runaway tree thus costs its own app first, then its hidden
-directory; a huge tree in `~/.cargo` leaves a link in `~/.config/nvim` found (tested), and the nvim
-pack beside a big `node_modules` in another app (tested). Past a share the deep walk **stops there
-and nothing is refused**: what levels 1 to 4 found and the deep links found before stay, the
-journal gets one WARNING naming the directory, the home is not unchecked. A directory that cannot
-be opened or listed below level 4 is skipped and logged, not refused (above it, it still refuses the
-home). *Order and determinism:* a directory takes part in a share **all or nothing** (read in full,
-or if its names do not fit, not at all and the walk stops), the hidden directories of the home and
-the children of each directory are walked **sorted by name**, depth first. That fixes what a share
-buys, for the same tree, whatever order the file system lists in or how big an unrelated tree
-grows in another app or hidden directory, so a decision with a cold `LinkCache` and one with a
-warm one agree (tested at level 6, with a cap hit, and with the listing reversed). Breadth first
-by level would also spread a share evenly inside one app, but needs a descriptor open for every
-directory of a level; the shares of the app and the hidden directory already keep a tree from
-starving anything outside itself, which is what matters, and inside one app a big tree can leave
-its later (sorted) siblings unread. *What a tool can write:* the broker's own data lives under the
-walked namespace (`~/.local/share/tumbleweed/{broker,workspaces,tool-blobs,snapshots}`, ARCHITECTURE
-section 9) and a task writes in its workspace, so a tool could plant a tree of names or links deep
-in it to use up the shares. The deep walk therefore does not go below the broker's own
-directories: every `ExtraDeny` path of the context (workspaces, snapshots, data, sockets) and
-`<config|data|state home>/tumbleweed`, compared as written (a data home reached through a symlink
-is not recognised; then the app share of `tumbleweed` bounds the damage to 4,000 names and 20,000
-of its hidden directory, and a tool can reach neither the home total nor another hidden directory).
-Levels 1 to 4 there are read as before (a link in a workspace's root is a target today and stays
-one). The `LinkCache` and the Wine rule are unchanged and work at any depth (a CrossOver bottle's
-`drive_c/users/<u>/Documents -> ~/Documents` at level 6 is left out like `~/.wine`'s; `AppData`
-there is a target).
+**not** counted in `_MAX_ENTRIES`, nor deep links in `_MAX_LINKS`. The shares, each stopping only
+what it covers: names for each directory at level 2 (`_MAX_DEEP_APP`, 8,000: `~/.config/nvim`),
+names (`_MAX_DEEP_PART`, 4,000) and links (`_MAX_DEEP_PART_LINKS`, 256) for each directory at level
+3 (`~/.local/share/nvim/mason`, `~/.local/share/icons/<theme>`: so a heavy mason install, which
+sorts before `site`, spends mason's share and not `site/pack`'s, and an icon theme with 300 links in
+each directory stops itself), names (`_MAX_DEEP_ENTRIES`, 20,000) and links
+(`_MAX_DEEP_HIDDEN_LINKS`, 512) for each hidden directory of the home (`~/.config`, `~/.cargo`;
+`~/.local` is one), and names (`_MAX_DEEP_HOME`, 100,000) and links (`_MAX_DEEP_LINKS`, 1,024: what
+the `LinkCache` is made room for, with `_MAX_LINKS`) for the home. A runaway tree costs its own part
+first, then its app, then its hidden directory; a huge tree in `~/.cargo` leaves a link in
+`~/.config/nvim` found (tested), and so does a 160,000-directory narrow tree beside it. Past a share
+the deep walk **stops there and nothing is refused**: what levels 1 to 4 found and the deep links
+found before stay, the journal gets one WARNING naming the directory, the home is not unchecked. A
+directory that cannot be opened or listed below level 4 is skipped and logged, not refused (above
+it, it still refuses the home). *Order and determinism:* a directory takes part in a share **all or
+nothing** (read in full, or if its names do not fit, not at all and the walk stops), and the hidden
+directories of the home and the children of each directory are walked **sorted by name**, depth
+first. That fixes what a share buys, for the same tree, whatever order the file system lists in or
+how big an unrelated tree grows in another app or hidden directory, so a decision with a cold
+`LinkCache` and one with a warm one agree (tested at level 6, with a cap hit, with the listing
+reversed, and for two hidden directories in both orders). Breadth first by level would also spread
+a share evenly inside one part, but needs a descriptor open for every directory of a level; the
+shares keep a tree from starving anything outside its own part, and inside one part a big tree can
+leave its later (sorted) siblings unread.
 
-*Cost* (per decision, `check` on built rules, warm cache, min of 15; first / warm, ms, main versus
-this change; names read at levels 1-4 / deep): this host's real home (5,063 names, a 1 GB `~/.npm`,
-Gradle, nvm) 39 / 25 against 39 / 29.5 (+4 ms; 3,093 deep names); npm `_cacache` in the full shape (256 x 256 directories) 36 / 35
-against 36.5 / 35 (270 / 1: not entered); cargo registry with 1,500 crates 37 / 36 against 38 / 36
-(3,016 / 1); a Steam library (30 games, `compatdata` prefixes) 36 / 35 against 37 / 35 (74 / 1);
-40 flatpak ids 37 / 36 against 39.5 / 38 (372 / 1,401); lazy.nvim with 80 plugins 37 / 36 against
-37 / 36 (571 / 2: closed at `lazy/`); 800 `node_modules` packages under `~/.config/tool` 41 / 40
-against 42 / 40 (3,212 / 1); a narrow tree of 160,000 directories under one app (the worst case
-the gates allow: each level has 20) 44 / 40 against 50 / 47 (8,431 / 4,001: stopped at its share
-of 4,000, one WARNING, the nvim pack link beside it found); a CrossOver bottle 36 / 35 against 38 /
-35.5. No home was refused or hit `_MAX_ENTRIES`. Five runaway apps in one hidden directory would add 20,000 names, about
-35 ms, the cost ceiling of the deep walk for it; 100,000 for the home. Mutants the tests kill: the width gate off or `>=`, one
-level too late or too early (levels 2, 3, 4), the depth 7 or 9, each cap failing closed instead of
-stopping, deep names or links counted in the global caps, no per-app share or one that is not
-reset, the stop not reaching the siblings, a listing order that matters.
+*The broker's own trees are not walked, at any level (#211).* A sandboxed tool's `/workspace` is
+`<data home>/tumbleweed/workspaces/<TaskId>`, level 4 of `~/.local/share`: on main a tool could
+`ln -s ~/Documents /workspace/evil` and make `~/Documents` ungrantable, or plant 4,097 links and
+lock the whole home (an untrusted writer failing closed). `BrokerConfig.deny_context` now names the
+workspaces directory, the broker's data directory (grants, tool blobs, snapshots, audit log) and a
+btrfs snapshots directory in `DenyContext.unscanned`, and `_descend` never opens them, at any
+level. They are located from the configuration (so a relocated `XDG_DATA_HOME` is followed, and a
+directory that merely is called `tumbleweed` elsewhere is walked like any other), as written: a data
+home reached through a symlink is not recognised, and then only the shares above bound what a tool
+can spend (it can reach its own part, app and hidden directory, which are `~/.local`'s, not another
+hidden directory's). The other directories of Tumbleweed under the walk (`<data>/tumbleweed/shell`
+history, speech models; `<state>`) are written by the shell and the broker, not by a sandboxed tool,
+which sees only its `/workspace`, `/tmp` and read-only `/inputs`, so they are walked as before. This
+is the one intended change to levels 1 to 4 of this PR. The `LinkCache` and the Wine rule are
+unchanged and work at any depth (a CrossOver bottle's `drive_c/users/<u>/Documents -> ~/Documents`
+at level 6 is left out like `~/.wine`'s; `AppData` there is a target). Of Bottles only the native
+`~/.local/share/bottles` install is covered (level 7); the Flatpak one, `~/.var/app/
+com.usebottles.bottles/data/bottles/bottles/<b>/drive_c/users/<u>`, puts the user folders at level
+10.
+
+*Cost* (per decision: `check` on built rules, warm `LinkCache`, min of 15, the basis of the figures
+above; building the rules adds about 20 ms to each, and a first decision with an empty cache costs
+about 9 ms more on the real home; main versus this change; names read at levels 1-4 / below): this
+host's real home (5,049 names, a 1 GB `~/.npm`, Gradle, nvm) 7.4 against 12.1 ms (+4.7; 3,102 deep
+names); npm `_cacache` in the full shape (256 x 256 directories) 0.4 / 0.5 (270 / 0: not entered);
+cargo registry with 1,500 crates 1.2 / 1.3 (3,016 / 0); a Steam library (30 games, `compatdata`
+prefixes) 0.3 / 0.4 (74 / 0); 40 flatpak ids 1.2 / 3.4 (372 / 1,401); lazy.nvim with 80 plugins 0.8 /
+0.9 (571 / 2: closed at `lazy/`); 800 `node_modules` packages under `~/.config/tool` 4.6 / 4.9
+(3,212 / 0: closed at `node_modules`); a CrossOver bottle 0.3 / 0.5; and the worst case the gates
+allow, a narrow tree of 160,000 directories (20 at each level) under one app, 4.3 / 19.5 (8,431 /
+8,001: stopped at the app's 8,000, one WARNING per part, the nvim pack link beside it found). No
+home was refused or hit `_MAX_ENTRIES`. The ceiling of the deep walk is 20,000 names for a hidden
+directory, about 35 ms, and 100,000 for the home. The cost is a few milliseconds on a home with
+nothing in the deep levels, and what the share of an app allows in the worst case. Mutants the tests
+kill: the width gate off, `>=`, one level too late or early (2, 3, 4), the depth 7 or 9, each cap
+failing closed instead of stopping, deep names or links counted in the global caps, each share
+missing or not reset (part, app, hidden directory, home; names and links), the stop not reaching
+the siblings, hidden directories or children unsorted, the link cache sized for the shallow links
+only, the broker's trees walked.
 
 Four levels is where the cases #192 names are: stow `--no-folding` trees
 (`~/.config/nvim/lua/plugins/x.lua`), vim packs (`~/.vim/pack/<x>/start/<plugin> ->
@@ -2932,8 +2949,8 @@ the trees that rule is there for, links nothing in practice makes there); one in
 used up its share (4,000 names in a directory at level 2, 20,000 in the home); nor a link inside
 what a link leads to; nor `~/.cache` and the Trash. (`~/.config/nvim/pack/<x>/start/<plugin>`,
 `~/.local/share/nvim/site/pack/<x>/start/<plugin>`, kickstart's `lua/kickstart/plugins/x.lua`, a
-stow `--no-folding` package, and the user folders of a CrossOver, Bottles or PlayOnLinux prefix at
-`~/.cxoffice/<bottle>/drive_c/users/<u>` are covered since #203.) **The name cap counts every name read, regular files at the deepest level too** (not
+stow `--no-folding` package, and the user folders of a CrossOver or PlayOnLinux prefix at
+`~/.cxoffice/<bottle>/drive_c/users/<u>`, and a native Bottles one, are covered since #203.) **The name cap counts every name read, regular files at the deepest level too** (not
 counting them would leave a directory with millions of files unbounded, and the deepest level is
 where most names are: the cap measures `readdir` work, which is what it is for). **Each link found
 costs a resolution of its target, about 0.4 ms, so the form of each is kept across decisions** in a

@@ -2285,6 +2285,7 @@ class TestTheLinkCache:
         """One home keeps `_MAX_LINKS` links, however many it has had: three links, then three
         others in their place, leave three entries (memory is about 7-14 KB each)."""
         monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_LINKS", 0)
         for number in range(3):
             self.link(world, f"l{number}")
         log = SkipLog()
@@ -2303,6 +2304,7 @@ class TestTheLinkCache:
         """Two homes, each at the cap, both fit: the oldest would otherwise be evicted and
         resolved again at every decision (a cost, never a stale answer)."""
         monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_LINKS", 0)
         other = world.base / "other"
         other.mkdir()
         for number in range(3):
@@ -2329,6 +2331,7 @@ class TestTheLinkCache:
         """`/home -> /var/home`: the home as written and as resolved are two folded forms of one
         home, and the bound is `_MAX_LINKS` for it, not for each form."""
         monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_LINKS", 0)
         alias = world.base / "alias"
         alias.symlink_to(world.home)
         for number in range(6):
@@ -3748,6 +3751,23 @@ class TestTheSkipLogCap:
         assert self.lines(caplog, "m3") == ["m3"]
 
 
+def reverse_listings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every directory listing come back in reverse order."""
+    real = os.scandir
+
+    class Reversed:
+        def __init__(self, fd: int) -> None:
+            self.inner = real(fd)
+
+        def __enter__(self) -> Iterator[os.DirEntry[str]]:
+            return iter(list(self.inner.__enter__())[::-1])
+
+        def __exit__(self, *exc: object) -> None:
+            self.inner.__exit__(None, None, None)
+
+    monkeypatch.setattr(os, "scandir", Reversed)
+
+
 def deep_rules(world: World, log: SkipLog | None = None) -> DenyRules:
     return DenyRules.build(world.context, log=log if log is not None else SkipLog())
 
@@ -3951,7 +3971,7 @@ class TestLinksBelowLevelFour:
         there; `nvim` and `zzz`, each with a small tree of their own, are read, though the home
         total (8) would have run out had `aaa` been let spend it."""
         monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_ENTRIES", 8)
-        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_APP", 5)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_PART", 5)
         big = world.home / ".config" / "aaa" / "b" / "c"
         for number in range(3):
             (big / f"e{number}").mkdir(parents=True)
@@ -4016,9 +4036,14 @@ class TestLinksBelowLevelFour:
 
         assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
 
+    @pytest.mark.parametrize("reverse", [False, True])
     def test_the_home_has_a_share_of_its_own(
-        self, world: World, monkeypatch: pytest.MonkeyPatch
+        self, world: World, monkeypatch: pytest.MonkeyPatch, reverse: bool
     ) -> None:
+        """Whichever order the file system lists the hidden directories in, `.aaa` is read first
+        and takes the home's share, so the outcome is the same."""
+        if reverse:
+            reverse_listings(monkeypatch)
         monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_HOME", 5)
         self.deep_tree(world.home / ".aaa" / "b" / "c" / "d", 1, 4)
         late = self.nvim_link(world, ".zzz", "nvim/pack/x/start/plug")
@@ -4027,31 +4052,138 @@ class TestLinksBelowLevelFour:
         assert relation_of(world, first / "f") == (self.HIDDEN, INSIDE)
         assert relation_of(world, late / "f") is None  # `.aaa` took the 5 of the home
 
-    def test_what_the_broker_keeps_in_the_hidden_namespace_is_not_walked_deep(
-        self, world: World
-    ) -> None:
-        """A tool writes in its workspace: a link or a tree of names deep inside it must not be
-        followed or spend the deep shares (the directories are `ExtraDeny` entries, and
-        `<data home>/tumbleweed`). Levels 1-4 there are read as before."""
-        data = world.home / ".local" / "share" / "tumbleweed"
-        workspace = data / "workspaces" / "tsk_1"
-        (workspace / "a" / "b").mkdir(parents=True)
-        near, far, other = (self.target(world, name) for name in ("near", "far", "other"))
-        (workspace / "link").symlink_to(near)  # level 4: read as always
-        (workspace / "a" / "link").symlink_to(far)  # level 5: not read
-        (data / "x" / "y" / "z" / "w").mkdir(parents=True)
-        (data / "x" / "y" / "z" / "w" / "link").symlink_to(other)  # level 6 below `share`
-        context = context_for(
-            world.base,
-            extra=(ExtraDeny(label="broker workspaces", path=str(data / "workspaces")),),
-        )
-        rules = DenyRules.build(context)
+    def test_a_symlink_heavy_icon_theme_does_not_starve_the_nvim_packs(self, world: World) -> None:
+        """~/.local/share/icons/<theme> has hundreds of links in each directory (Humanity: 308 of
+        344 names): 1,200 deep links must stop only that theme, not the walk of the home."""
+        icon = self.target(world, "icon")
+        for category in ("actions", "apps", "mimes", "places"):
+            directory = world.home / ".local" / "share" / "icons" / "Theme" / category / "22"
+            directory.mkdir(parents=True)
+            for number in range(300):
+                (directory / f"i{number}.svg").symlink_to(icon)
         nvim = self.nvim_link(world, ".local/share/nvim", "site/pack/x/start/plug")
 
-        assert rules.check(resolve(near / "f")) is not None
+        assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
+
+    def test_a_heavy_mason_install_does_not_starve_site_pack(self, world: World) -> None:
+        """`mason` sorts before `site` under `~/.local/share/nvim`: twenty packages with 300
+        directories each in `node_modules` use mason's share of names, and not site's."""
+        mason = world.home / ".local" / "share" / "nvim" / "mason" / "packages"
+        for package in range(20):
+            for number in range(300):
+                (mason / f"p{package}" / "node_modules" / f"m{number}").mkdir(parents=True)
+        nvim = self.nvim_link(world, ".local/share/nvim", "site/pack/x/start/plug")
+
+        assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
+
+    def unscanned_rules(self, world: World) -> DenyRules:
+        data = world.home / ".local" / "share" / "tumbleweed"
+        return DenyRules.build(
+            context_for(
+                world.base,
+                unscanned=(str(data / "workspaces"), str(data / "broker")),
+            )
+        )
+
+    def test_a_link_a_tool_makes_in_its_workspace_protects_nothing(self, world: World) -> None:
+        """#211: `ln -s ~/Documents /workspace/evil`, `/workspace` being a directory of the
+        workspaces (level 4 of `~/.local/share`): not read, at any level."""
+        workspace = world.home / ".local" / "share" / "tumbleweed" / "workspaces" / "tsk_1"
+        (workspace / "a" / "b").mkdir(parents=True)
+        near, far = self.target(world, "near"), self.target(world, "far")
+        (workspace / "evil").symlink_to(near)
+        (workspace / "a" / "b" / "evil").symlink_to(far)
+        broker = world.home / ".local" / "share" / "tumbleweed" / "broker" / "snapshots" / "s" / "1"
+        broker.mkdir(parents=True)
+        (broker / "evil").symlink_to(self.target(world, "snap"))
+        rules = self.unscanned_rules(world)
+
+        assert rules.check(resolve(near / "f")) is None
         assert rules.check(resolve(far / "f")) is None
-        assert rules.check(resolve(other / "f")) is None
-        assert rules.check(resolve(nvim / "f")) is not None
+        assert rules.check(resolve(world.home / "dotfiles" / "snap" / "f")) is None
+        assert world.rules.check(resolve(near / "f")) is not None  # what main does
+
+    def test_thousands_of_workspace_links_do_not_lock_the_home_or_spend_a_budget(
+        self, world: World
+    ) -> None:
+        workspace = world.home / ".local" / "share" / "tumbleweed" / "workspaces" / "tsk_1"
+        (workspace / "a").mkdir(parents=True)
+        shared = self.target(world, "ws")
+        for number in range(5000):  # past _MAX_LINKS at level 4
+            (workspace / f"l{number}").symlink_to(shared)
+        for number in range(1100):  # past the deep link cap of the home
+            (workspace / "a" / f"l{number}").symlink_to(shared)
+        victim = self.target(world, "victim")
+        state = world.home / ".local" / "state" / "app" / "b" / "c" / "d"
+        state.mkdir(parents=True)
+        (state / "link").symlink_to(victim)
+        rules = self.unscanned_rules(world)
+
+        assert rules.check(resolve(world.home / "Photos")) is None  # not unchecked
+        assert rules.check(resolve(victim / "f")) is not None  # the level-5 link is read
+        assert world.rules.check(resolve(world.home / "Photos")) is not None  # main: locked
+
+    def test_a_directory_named_like_the_brokers_is_scanned_elsewhere(self, world: World) -> None:
+        """The directories are located from the context, not by name."""
+        target = self.target(world)
+        (world.home / ".config" / "tumbleweed" / "workspaces").mkdir(parents=True)
+        (world.home / ".config" / "tumbleweed" / "workspaces" / "link").symlink_to(target)
+
+        assert self.unscanned_rules(world).check(resolve(target / "f")) is not None
+
+    def test_the_link_cache_has_room_for_the_deep_links_too(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A home with `_MAX_LINKS` links and `_MAX_DEEP_LINKS` deep ones keeps all of them:
+        a cache of the first size only would resolve every deep link at every decision."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_LINKS", 3)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_LINKS", 4)
+        shared = self.target(world)
+        for number in range(3):
+            (world.home / ".config" / f"k{number}").symlink_to(shared)
+        deep = world.home / ".config" / "a" / "b" / "c" / "d"
+        deep.mkdir(parents=True)
+        for number in range(4):
+            (deep / f"l{number}").symlink_to(shared)
+        log = SkipLog()
+
+        deep_rules(world, log).check(resolve(world.home / "Photos"))
+
+        assert len(log.links._items) == 7  # noqa: SLF001  (the bound is what is tested)
+
+    def test_an_app_with_many_parts_stops_at_its_own_share(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A narrow tree of many directories at level 3 (160,000 directories on a real home was
+        the worst case) spends the share of its app, not the hidden directory's."""
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_APP", 6)
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_PART", 5)
+        self.deep_tree(world.home / ".config" / "aaa" / "b0" / "c", 1, 4)
+        self.deep_tree(world.home / ".config" / "aaa" / "b1" / "c", 1, 2)  # and the link: 3 names
+        late = self.target(world, "late")
+        (world.home / ".config" / "aaa" / "b1" / "c" / "e0" / "link").symlink_to(late)
+        nvim = self.nvim_link(world, ".config", "nvim/pack/x/start/plug")
+
+        assert relation_of(world, late / "f") is None  # b1 would have been the 8th name of 6
+        assert relation_of(world, nvim / "f") == (self.HIDDEN, INSIDE)
+
+    def test_the_links_of_a_hidden_directory_stop_only_it(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_DEEP_HIDDEN_LINKS", 2)
+        shared = self.target(world)
+        for number in range(3):
+            directory = world.home / ".aaa" / "x" / "b" / "c" / "d"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f"l{number}").symlink_to(shared)
+        after = self.target(world, "after")
+        (world.home / ".aaa" / "y" / "b" / "c" / "d").mkdir(parents=True)
+        (world.home / ".aaa" / "y" / "b" / "c" / "d" / "link").symlink_to(after)
+        late = self.nvim_link(world, ".zzz", "nvim/pack/x/start/plug")
+
+        assert relation_of(world, shared / "f") is None  # `.aaa` stopped: 3 links, 2 allowed
+        assert relation_of(world, after / "f") is None  # and what came after it in `.aaa`
+        assert relation_of(world, late / "f") == (self.HIDDEN, INSIDE)
 
     def test_the_deep_link_cap_stops_the_walk_and_refuses_nothing(
         self,
@@ -4180,19 +4312,7 @@ class TestLinksBelowLevelFour:
         assert outcomes(deep_rules(world, log)) == expected
         assert outcomes(deep_rules(world, log)) == expected
         assert outcomes(DenyRules.build(world.context)) == expected
-        real = os.scandir
-
-        class Reversed:
-            def __init__(self, fd: int) -> None:
-                self.inner = real(fd)
-
-            def __enter__(self) -> Iterator[os.DirEntry[str]]:
-                return iter(list(self.inner.__enter__())[::-1])
-
-            def __exit__(self, *exc: object) -> None:
-                self.inner.__exit__(None, None, None)
-
-        monkeypatch.setattr(os, "scandir", Reversed)
+        reverse_listings(monkeypatch)
         assert outcomes(DenyRules.build(world.context)) == expected  # whatever order it lists in
 
     def test_a_deep_directory_that_cannot_be_opened_is_skipped_not_refused(

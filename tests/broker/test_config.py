@@ -122,6 +122,23 @@ class TestWhatTheBrokerKnows:
             assert check(rules, directory) is not None, directory
             assert check(rules, directory / "inside") is not None, directory
 
+    def test_the_workspaces_and_the_data_are_not_scanned_for_hidden_links(
+        self, home_world: World
+    ) -> None:
+        """#211: a sandboxed tool's `/workspace` is `<data>/workspaces/<TaskId>`, under the hidden
+        namespace of the home: a link it makes there protects nothing."""
+        config = config_for(home_world, data_home=home_world.home / ".local" / "share")
+        context = config.deny_context({})
+        assert context.unscanned == (str(config.workspaces_directory), str(config.broker_directory))
+        workspace = config.workspaces_directory / "tsk_1"
+        workspace.mkdir(parents=True)
+        (home_world.home / "Documents").mkdir(exist_ok=True)
+        (workspace / "evil").symlink_to(home_world.home / "Documents")
+
+        rules = DenyRules.build(context)
+
+        assert check(rules, home_world.home / "Documents" / "f") is None
+
     def test_the_agent_socket_directory_is_refused(self, home_world: World) -> None:
         agent = home_world.base / "agent-dir"
         agent.mkdir()
