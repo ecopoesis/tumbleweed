@@ -1904,6 +1904,29 @@ class TestTheLinkCache:
         stored = StoredPath(path=str(world.home / "repos"), identity=FsIdentity(fsid=1, ino=2))
         assert self.rules(world, log).check_text(stored) is not None
 
+    def test_a_link_to_a_link_to_a_repository_that_is_moved(self, world: World) -> None:
+        """`~/.config/nvim -> ~/cur/nvim`, `~/cur -> ~/dotfiles`; then `mv ~/dotfiles ~/dots` and
+        `ln -sfn ~/dots ~/cur`: the shared cache gives what a fresh one does."""
+        (world.home / "dotfiles" / "nvim").mkdir(parents=True)
+        (world.home / "cur").symlink_to(world.home / "dotfiles")
+        (world.home / ".config" / "nvim").symlink_to(world.home / "cur" / "nvim")
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(world.home / "dotfiles")) is not None
+
+        (world.home / "dotfiles").rename(world.home / "dots")
+        (world.home / "cur").unlink()
+        (world.home / "cur").symlink_to(world.home / "dots")
+
+        shared, fresh = self.rules(world, log), DenyRules.build(world.context)
+        for each in ("dots", "dots/nvim", "dotfiles", "cur"):
+            path = world.home / each
+            stored = StoredPath(path=str(path), identity=FsIdentity(fsid=1, ino=2))
+            assert shared.check(resolve(path)) == fresh.check(resolve(path)), each
+            assert shared.check_text(stored) == fresh.check_text(stored), each
+        stored = StoredPath(path=str(world.home / "dots"), identity=FsIdentity(fsid=1, ino=2))
+        assert shared.check_text(stored) is not None
+        assert shared.check(resolve(world.home / "dots")) is not None
+
     def test_a_parent_directory_renamed_without_a_link_leaves_no_old_form(
         self, world: World
     ) -> None:
