@@ -15,7 +15,11 @@ import pytest
 from pydantic import ValidationError
 
 from tests.broker.expected_deny import EXPECTED_HOME_DENY, EXPECTED_SYSTEM_DENY
-from tests.broker.fsutil import can_search_denied_directories
+from tests.broker.fsutil import (
+    can_search_denied_directories,
+    fail_listing,
+    owned_by_someone_else,
+)
 from tests.broker.support import World, resolve
 from tumbleweed.broker import (
     HOME_DENY,
@@ -32,7 +36,7 @@ from tumbleweed.broker import (
     StoredPath,
     deny_entries,
 )
-from tumbleweed.broker.deny import SHARED_DIRECTORY, DenyEntry, DenyForm
+from tumbleweed.broker.deny import SHARED_DIRECTORY, DenyEntry, DenyForm, SkipLog
 from tumbleweed.core.types import CanonicalPath
 
 EQUAL, INSIDE, ANCESTOR = DenyRelation.EQUAL, DenyRelation.INSIDE, DenyRelation.ANCESTOR
@@ -45,37 +49,6 @@ def first_entry_for(world: World, path: str) -> str:
 def relation_of(world: World, path: str | Path) -> tuple[str, DenyRelation] | None:
     match = world.rules.check(resolve(path))
     return None if match is None else (match.entry, match.relation)
-
-
-def fail_listing(monkeypatch: pytest.MonkeyPatch, suffix: str, code: int) -> None:
-    """Make listing a directory whose path ends in `suffix` fail with `code`."""
-    real = os.scandir
-
-    def broken(path: str) -> object:
-        if str(path).endswith(suffix):
-            raise OSError(code, os.strerror(code))
-        return real(path)
-
-    monkeypatch.setattr(os, "scandir", broken)
-
-
-def owned_by_someone_else(monkeypatch: pytest.MonkeyPatch, *places: Path) -> None:
-    """Make `os.stat` (which follows links) report another uid for each of `places`, and for a
-    link to one: a root-owned directory, which a test cannot create."""
-    targets = {os.path.realpath(place) for place in places}
-    real = os.stat
-
-    def fake(path: str, *args: object, **kwargs: object) -> os.stat_result:
-        found = real(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through of the call
-        # `lstat` (`follow_symlinks=False`) keeps its answer: a link is the user's, what it leads
-        # to is not.
-        if kwargs.get("follow_symlinks", True) and os.path.realpath(str(path)) in targets:
-            fields = list(found)
-            fields[4] = os.getuid() + 1  # st_uid
-            return os.stat_result(fields)
-        return found
-
-    monkeypatch.setattr(os, "stat", fake)
 
 
 class TestTheList:
@@ -1716,6 +1689,8 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         [
             (0o000, False, UNCHECKED),
             (0o000, True, None),  # nothing can search it: ~/.docker from `sudo docker login`
+            (0o200, False, UNCHECKED),
+            (0o200, True, None),  # not searchable: nothing of the user's can follow a link in it
             (0o100, False, UNCHECKED),
             (0o100, True, None),  # searchable, but not the user's to write
             (0o300, False, UNCHECKED),
@@ -1755,6 +1730,16 @@ class TestWhoOwnsTheDirectoryDecidesTheSkip:
         owned_by_someone_else(monkeypatch, world.home / ".mount")
 
         assert relation_of(world, world.home / "Documents") is None
+
+    @pytest.mark.parametrize("code", [errno.ENOSPC, errno.ELOOP])
+    def test_another_error_in_a_directory_of_another_user_still_refuses_the_home(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, code: int
+    ) -> None:
+        (world.home / ".mount").mkdir()
+        fail_listing(monkeypatch, ".mount", code)
+        owned_by_someone_else(monkeypatch, world.home / ".mount")
+
+        assert relation_of(world, world.home / "Documents") == self.UNCHECKED
 
     def test_a_dead_mount_that_cannot_be_examined_refuses_the_home(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1991,3 +1976,122 @@ class TestSurvivorsOfTheLastReview:
         [record] = [r for r in caplog.records if r.name == "tumbleweed.broker.service"]
         assert record.levelno == logging.INFO
         assert record.getMessage() == "grant refused by the deny rule ~/.ssh (ancestor)"
+
+
+@pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+class TestTheSkipLog:
+    def lines(self, caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if "not listed for hidden links" in r.getMessage()
+        ]
+
+    def lock(self, monkeypatch: pytest.MonkeyPatch, *places: Path) -> None:
+        for place in places:
+            place.mkdir(parents=True, exist_ok=True)
+            place.chmod(0o000)
+        owned_by_someone_else(monkeypatch, *places)
+
+    def test_two_builds_sharing_a_log_log_a_skip_once(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """What the service does: a rules object per request, one log for all of them."""
+        locked = world.home / ".docker"
+        self.lock(monkeypatch, locked)
+        log = SkipLog()
+        try:
+            with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+                for _ in range(3):
+                    DenyRules.build(world.context, log=log).check(resolve(world.home / "Documents"))
+        finally:
+            locked.chmod(0o700)
+
+        assert len(self.lines(caplog)) == 1
+
+    def test_a_recovery_seen_by_a_shared_log_logs_the_next_failure(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        locked = world.home / ".docker"
+        self.lock(monkeypatch, locked)
+        log = SkipLog()
+        try:
+            with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+                DenyRules.build(world.context, log=log).check(resolve(world.home / "Documents"))
+                locked.chmod(0o700)
+                DenyRules.build(world.context, log=log).check(resolve(world.home / "Documents"))
+                locked.chmod(0o000)
+                DenyRules.build(world.context, log=log).check(resolve(world.home / "Documents"))
+        finally:
+            locked.chmod(0o700)
+
+        assert len(self.lines(caplog)) == 2
+
+    def test_each_home_is_remembered_apart(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        second = world.base / "home2"
+        (second / "Documents").mkdir(parents=True)
+        context = DenyContext(
+            homes=(str(world.home), str(second)),
+            config_home=world.context.config_home,
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        one, two = world.home / ".docker", second / ".docker"
+        self.lock(monkeypatch, one, two)
+        rules = DenyRules.build(context)
+        try:
+            with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+                rules.check(resolve(world.home / "Documents"))
+                assert len(self.lines(caplog)) == 2  # one per home
+                one.chmod(0o700)  # the first recovers: only it is forgotten
+                rules.check(resolve(world.home / "Documents"))
+                assert len(self.lines(caplog)) == 2
+                one.chmod(0o000)
+                rules.check(resolve(world.home / "Documents"))
+                assert len(self.lines(caplog)) == 3  # the first again, the second not
+        finally:
+            one.chmod(0o700)
+            two.chmod(0o700)
+
+    @pytest.mark.parametrize("relative", [".local/share", ".local/state", ".local/bin"])
+    def test_a_skip_in_a_local_directory_is_logged(
+        self,
+        world: World,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        relative: str,
+    ) -> None:
+        locked = world.home / relative
+        self.lock(monkeypatch, locked)
+        try:
+            with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+                assert relation_of(world, world.home / "Documents") is None
+        finally:
+            locked.chmod(0o700)
+
+        assert [line for line in self.lines(caplog) if relative in line]
+
+    def test_a_skip_in_a_relocated_xdg_home_is_logged(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        moved = world.base / "moved-config"
+        self.lock(monkeypatch, moved)
+        context = DenyContext(
+            homes=(str(world.home),),
+            config_home=str(moved),
+            data_home=world.context.data_home,
+            state_home=world.context.state_home,
+            cache_home=world.context.cache_home,
+            runtime_dir=world.context.runtime_dir,
+        )
+        try:
+            with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+                assert DenyRules.build(context).check(resolve(world.home / "Documents")) is None
+        finally:
+            moved.chmod(0o700)
+
+        assert [line for line in self.lines(caplog) if "moved-config" in line]

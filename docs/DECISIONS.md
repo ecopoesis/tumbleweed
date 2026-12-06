@@ -2815,9 +2815,10 @@ docker login`), one that is neither writable by the user (root's `0750` or `--x`
 user's can be in it), and one that is a broken FUSE mount (`ENOTCONN`, `EIO`, `ESTALE`, `ENODEV`:
 a mount of another user's, e.g. `allow_other`). Only the owner can change such a directory, so no
 link inside it can become live behind the check. Ownership is `stat`ed through a link (a relocated
-XDG home that is a link is judged by what it leads to). Each skip is logged once per
-`DenyRules` object, naming the directory, and logged again if the home recovers and fails again
-(1024 messages at most). **A directory the user owns is never skipped** (issue #181): a mode `000`
+XDG home that is a link is judged by what it leads to). Each skip is logged once by a
+`SkipLog` the service keeps for its lifetime (a rules object is built per request), naming the
+directory, and logged again if the home recovers and fails again (1024 messages at most; a
+lock, as worker threads and the event loop both scan). **A directory the user owns is never skipped** (issue #181): a mode `000`
 directory, a mount of their own failing with `EIO`, or one that is dead (`ENOTCONN`: it cannot be
 `stat`ed, so no owner can be shown) refuses the whole home, because `chmod` or a remount makes a
 link inside live again, one the skip had not followed. The cost: a user's own locked or broken

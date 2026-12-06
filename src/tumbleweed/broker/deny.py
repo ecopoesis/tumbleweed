@@ -57,6 +57,7 @@ import os
 import platform
 import posixpath
 import pwd
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -661,13 +662,37 @@ def _scan_home(
 
 
 @final
+class SkipLog:
+    """What the scans have logged and not yet seen recover, as (home, message): one WARNING per
+    problem until its home is clean again. Meant to live as long as the service (a rules object
+    is built per request) and used from worker threads and the event loop, hence the lock."""
+
+    __slots__ = ("_lock", "_logged")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._logged: set[tuple[str, str]] = set()
+
+    def record(self, home: str, messages: list[str]) -> None:
+        """Log what is new in `messages` for `home`, and forget what no longer happens there, so
+        a home that recovers and fails again is logged again. At most `_MAX_LOGGED` are kept."""
+        current = {(home, message) for message in messages}
+        with self._lock:
+            self._logged -= {key for key in self._logged if key[0] == home and key not in current}
+            for key in sorted(current - self._logged):
+                if len(self._logged) < _MAX_LOGGED:
+                    self._logged.add(key)
+                    _LOG.warning("%s", key[1])
+
+
+@final
 class DenyRules:
     """The deny list for one user at one moment. Build with `DenyRules.build`; immutable.
 
     The constructor takes entries as they are (a test of the matching can give it forms with
     identities of its own); `build` is how the real ones are made."""
 
-    __slots__ = ("_entries", "_home_paths", "_homes", "_logged", "_snapshot", "_xdg_roots")
+    __slots__ = ("_entries", "_home_paths", "_homes", "_log", "_snapshot", "_xdg_roots")
 
     def __init__(
         self,
@@ -675,14 +700,13 @@ class DenyRules:
         homes: Sequence[tuple[str, ...]] = (),
         home_paths: Sequence[str] = (),
         xdg_roots: Sequence[str] = (),
+        log: SkipLog | None = None,
     ) -> None:
         self._entries = tuple(entries)
         self._homes = tuple(homes)  # folded components of each home: see `HIDDEN_HOME_ENTRIES`
         self._home_paths = tuple(home_paths)  # the homes as written, to list at check time
         self._xdg_roots = tuple(xdg_roots)  # relocated XDG homes, whose children are listed too
-        # What was logged and not yet recovered, as (home, message): one line per problem until
-        # the home is clean again (shared by the copies `listed()` makes, one per request).
-        self._logged: set[tuple[str, str]] = set()
+        self._log = log if log is not None else SkipLog()  # shared by the copies `listed()` makes
         self._snapshot: (
             tuple[tuple[DenyForm, ...], tuple[tuple[tuple[str, ...], str], ...]] | None
         ) = None
@@ -694,8 +718,7 @@ class DenyRules:
         the rules were built; this object must not be kept across requests."""
         if self._snapshot is not None:
             return self
-        copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots)
-        copy._logged = self._logged  # noqa: SLF001
+        copy = type(self)(self._entries, self._homes, self._home_paths, self._xdg_roots, self._log)
         copy._snapshot = copy._link_forms()  # noqa: SLF001  (a copy of our own class)
         return copy
 
@@ -731,18 +754,8 @@ class DenyRules:
                 messages.append(f"home {home} could not be checked for hidden links: {failure}")
                 for form in _forms_of("home", home):
                     unchecked.append((form.folded, UNCHECKED_HOME))
-            self._log_once(home, messages)
+            self._log.record(home, messages)
         return tuple(forms), tuple(unchecked)
-
-    def _log_once(self, home: str, messages: list[str]) -> None:
-        """Log what is new in `messages` for `home`, and forget what no longer happens there, so
-        a home that recovers and fails again is logged again."""
-        current = {(home, message) for message in messages}
-        self._logged -= {key for key in self._logged if key[0] == home and key not in current}
-        for key in current - self._logged:
-            if len(self._logged) < _MAX_LOGGED:
-                self._logged.add(key)
-                _LOG.warning("%s", key[1])
 
     def _linked(
         self,
@@ -778,8 +791,10 @@ class DenyRules:
         return None
 
     @classmethod
-    def build(cls, context: DenyContext) -> Self:
-        """Resolve every entry of `deny_entries(context)` against the file system now."""
+    def build(cls, context: DenyContext, log: SkipLog | None = None) -> Self:
+        """Resolve every entry of `deny_entries(context)` against the file system now. The
+        service passes one `SkipLog` for all its builds, so a skip is logged once, not per
+        request; without one the rules have a log of their own."""
         seen: set[str] = set()
         entries: list[DenyEntry] = []
         for definition in deny_entries(context):
@@ -799,7 +814,7 @@ class DenyRules:
             for root in (context.config_home, context.data_home, context.state_home)
             if not any(_under_hidden(home, root) for home in context.homes)
         ]
-        return cls(entries, homes, context.homes, roots)
+        return cls(entries, homes, context.homes, roots, log)
 
     @property
     def labels(self) -> tuple[str, ...]:

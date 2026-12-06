@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.broker.fsutil import can_search_denied_directories, owned_by_someone_else
 from tests.broker.rig import Rig, replace_config, running
 from tests.ipc.bounded import run
 from tumbleweed.broker.audit import AuditLog, GrantDecision, GrantRevoked
@@ -131,6 +132,32 @@ class TestAskingTheUser:
 
                 (prompt,) = rig.prompts.asked
                 assert prompt.capability.path.path == read_path(rig)  # type: ignore[union-attr]  # the prompt asked for a read: FsRead has a path
+
+        run(scenario)
+
+
+class TestAnUnreadableForeignDirectoryIsLoggedOnce:
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_requests_in_a_row_log_it_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def scenario() -> None:
+            async with running() as rig:
+                client = await rig.client()
+                task = await task_of(client)
+                locked = rig.home / ".docker"
+                locked.mkdir()
+                locked.chmod(0o000)
+                owned_by_someone_else(monkeypatch, locked)
+                try:
+                    with caplog.at_level("WARNING", logger="tumbleweed.broker.deny"):
+                        for _ in range(3):  # each request builds its own rules
+                            await client.request_read(task, RunId.new(), str(rig.home / "x"), "x")
+                finally:
+                    locked.chmod(0o700)
+
+                lines = [r for r in caplog.records if ".docker" in r.getMessage()]
+                assert len(lines) == 1
 
         run(scenario)
 
