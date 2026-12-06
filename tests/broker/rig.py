@@ -11,6 +11,7 @@ import dataclasses
 import os
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -56,7 +57,10 @@ def scratch_home() -> Iterator[Path]:
     try:
         yield Path(str(CanonicalPath.resolve(directory)))
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            shutil.rmtree(directory, ignore_errors=True)
+        except RecursionError:  # a test left a chain of thousands of directories (#151)
+            subprocess.run(["rm", "-rf", str(directory)], check=False)  # noqa: S603, S607
 
 
 @contextmanager

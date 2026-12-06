@@ -193,7 +193,9 @@ class TestStartupNeverCrashes:
     def test_the_key_leaves_the_environment_when_the_config_is_broken_too(
         self, home: Path, agents: AgentFactory
     ) -> None:
-        (home / "config" / "tumbleweed" / "config.toml").write_text("[agent\n")
+        path = home / "config" / "tumbleweed" / "config.toml"
+        path.write_text("[agent\n")
+        path.chmod(0o600)
         environ = environ_for(home, ANTHROPIC_API_KEY=CANARY, ANTHROPIC_AUTH_TOKEN="tok-0123456789")  # noqa: S106
 
         agents(environ)
