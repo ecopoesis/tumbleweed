@@ -5,8 +5,8 @@
 The inputs are the logs of CI's Linux jobs, run with `pytest --durations=0 --durations-min=0.05`
 (`scripts/linux-checks` passes it on every sliced run; save each Linux job's log from any recent
 run with `gh api --allow-escape-sequences repos/<owner>/<repo>/actions/jobs/<id>/logs`). The
-seconds of every setup, call and teardown line are summed per file, and the files are packed longest first
-into the slice with the least time so far; slice 1 starts with the seconds of the checks only it
+seconds of every setup, call and teardown line are summed per file, and the files are packed
+longest first into the slice with the least time so far; slice 1 starts with the seconds of the checks only it
 runs. Files the logs do not name (and files added later) fall back to the hash in
 `tests/plugins/shard.py`, so a stale table loses balance, never tests. Refresh it when a slice
 takes more than about 1.3 times as long as another.
