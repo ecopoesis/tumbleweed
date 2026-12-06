@@ -4,6 +4,7 @@
 #   scripts/test-linux                       format, lint, mypy, import contracts, pytest
 #   scripts/test-linux uv run pytest -k foo  any other command, in the same environment
 #   TUMBLEWEED_CI=1 scripts/test-linux       what CI does: a skipped gtk/linux test fails
+#   TUMBLEWEED_SHARD=2/3 scripts/test-linux  one of CI's three slices of the suite (unset: all)
 #
 # The image holds the source as of the build, so every run rebuilds it first; Docker's layer
 # cache keeps that fast unless pyproject.toml or uv.lock changed.
@@ -27,4 +28,5 @@ docker run --rm \
     --security-opt systempaths=unconfined \
     --device /dev/net/tun \
     --env TUMBLEWEED_CI \
+    --env TUMBLEWEED_SHARD \
     "$image" "$@"

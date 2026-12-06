@@ -527,7 +527,11 @@ cannot run each other's code.
 scripts/test-linux                          # format, lint, mypy, import contracts, pytest
 scripts/test-linux uv run pytest -k bwrap   # any other command, in the same environment
 TUMBLEWEED_CI=1 scripts/test-linux          # as CI: a skipped or xfailed gtk/linux test fails
+TUMBLEWEED_SHARD=2/3 scripts/test-linux     # one of the three slices CI runs in parallel (D36)
 ```
+
+CI runs the Linux suite as three such slices (each a slice of the test files, balanced by measured
+time), so each job takes a fraction of the full run; unset, `scripts/test-linux` runs everything.
 
 ### Nix
 
@@ -753,9 +757,11 @@ scripts/test-linux uv run pytest tests/sandbox -v
 
 The results say which limits the host could not enforce. In the container that is the memory total,
 `pids.max` and the CPU quota, because there is no systemd user manager (`systemd-run --user
---scope`); the rlimits still apply. Two switches make a missing tool fail a run instead of skipping
-a test: `TUMBLEWEED_REQUIRE_DOCKER=1` (the Docker build-context check) and `TUMBLEWEED_REQUIRE_GIT=1`
-(the lock-age check needs the git history; the macOS CI jobs set it).
+--scope`); the rlimits still apply. Three switches make a missing tool fail a run instead of skipping
+a test: `TUMBLEWEED_REQUIRE_DOCKER=1` (the Docker build-context check), `TUMBLEWEED_REQUIRE_GIT=1`
+(the lock-age check needs the git history; the macOS CI jobs set it) and
+`TUMBLEWEED_REQUIRE_WORKFLOWS=1` (the check that `ci.yml` runs every test slice needs `.github`,
+which the Linux image does not have; the macOS and Nix jobs set it).
 
 Inside the namespaces every sandbox also runs under a seccomp filter (no `ptrace`, mounts,
 keyring calls, unix sockets, nested namespaces, `io_uring`, ...) and, first, a launcher,
@@ -765,9 +771,8 @@ and a kernel without it refuses to run anything. Docker Desktop's kernel has non
 the Landlock tests skip with the kernel's answer, and a script of yours that runs a sandbox
 there must set `require_landlock=False`, after which each result says `hardening.landlock` is
 `unavailable`. In CI (an Ubuntu kernel) the Landlock tests are required, and the Linux job's
-verbose smoke step lists each one as run (`-v -rP`); a local
-`TUMBLEWEED_CI=1 scripts/test-linux` on Docker
-Desktop fails exactly those (`TestWithLandlock` in `tests/sandbox/test_landlock.py`) and, on
+verbose smoke step lists each one as run (`-v -rP`); a local `TUMBLEWEED_CI=1 scripts/test-linux`
+on Docker Desktop fails exactly those (`TestWithLandlock` in `tests/sandbox/test_landlock.py`) and, on
 Apple silicon, the few tests of x86-only ABIs (skipped there with that reason), which is the guard
 working.
 
