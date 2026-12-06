@@ -1,6 +1,8 @@
 """The notices of the broker in the shell (#167, I5): our sentence per reason, the tool's name as
 plain capped text, bounded and deduplicated, with no GTK; and the handler's end of the protocol."""
 
+import asyncio
+
 import pytest
 
 from tests.ipc.bounded import run
@@ -102,6 +104,23 @@ def test_only_the_newest_few_are_kept() -> None:
     assert controller.offer(first)  # forgotten, so it can be told again
 
 
+def test_the_taint_sentence_says_what_to_do_and_the_version_one_is_not_about_age() -> None:
+    assert "new task" in notice_text("taint_conflict")
+    assert "earlier" not in notice_text("new_version")
+
+
+def test_the_lines_of_a_task_go_when_it_ends() -> None:
+    view = Lines()
+    controller = NoticeController(view)
+    ended, kept = show(), show("protected_place")
+    controller.offer(ended)
+    controller.offer(kept)
+
+    controller.task_ended(ended.task)
+
+    assert [line.task for line in view.shown] == [kept.task]
+
+
 def test_a_dismissed_notice_goes_and_clear_empties() -> None:
     view = Lines()
     controller = NoticeController(view)
@@ -153,6 +172,25 @@ class TestTheHandler:
                         ]
                     finally:
                         await client.close()
+            finally:
+                main.stop()
+
+        run(scenario)
+
+    def test_the_lines_go_when_the_connection_drops(self, sock_path: SocketPath) -> None:
+        async def scenario() -> None:
+            handler, lines, main = self.make(with_notices=True)
+            try:
+                async with IpcServer(sock_path, Broker(), role=Role.BROKER) as server:
+                    client = await connect(sock_path, handler, role=Role.SHELL)
+                    to_shell = await next_connection(server)
+                    await to_shell.call(show(), NoticeShown)
+                    assert lines.shown
+
+                    await client.close()
+                    async with asyncio.timeout(5):
+                        while lines.shown:  # noqa: ASYNC110  (bounded)
+                            await asyncio.sleep(0.01)
             finally:
                 main.stop()
 

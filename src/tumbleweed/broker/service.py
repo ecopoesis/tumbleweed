@@ -385,6 +385,9 @@ values are the strings the audit has always carried."""
 MAX_TOOL_GRANTS: Final = 100
 """Stored tool grants (I9): beyond it the prompt no longer offers `tool` (D30 (8))."""
 MAX_NOTICES_PER_TASK: Final = 32
+MAX_SESSION_NOTICES: Final = 64
+"""Not-user-triggered notices a connection remembers: by D31 (4) a connection run never gets a tool
+grant, so the same notice every task would be noise (#167)."""
 """Grant notices a task remembers sending: each (tool, reason) is told once (#167, I9)."""
 MAX_INSTANCES_PER_TASK: Final = 32
 """Stored tools a task has opened and may still name in a binding (D30 (4))."""
@@ -822,6 +825,7 @@ class BrokerService:
         self._stopped_for_undo: set[RunId] = set()
         self._sweep_lock = asyncio.Lock()
         self._background: set[asyncio.Task[bool | None]] = set()
+        self._told_in_session: dict[tuple[Owner, ToolId], None] = {}
 
     # --- life cycle ----------------------------------------------------------------------------
 
@@ -1320,6 +1324,13 @@ class BrokerService:
                 key = (notice.tool, notice.reason)
                 if key in live.told or name is None:
                     continue
+                if notice.reason is NoticeReason.NOT_USER_TRIGGERED:
+                    once = (live.owner, notice.tool)
+                    if once in self._told_in_session:
+                        continue
+                    if len(self._told_in_session) >= MAX_SESSION_NOTICES:
+                        del self._told_in_session[next(iter(self._told_in_session))]
+                    self._told_in_session[once] = None
                 if len(live.told) >= MAX_NOTICES_PER_TASK:
                     del live.told[next(iter(live.told))]
                 live.told[key] = None

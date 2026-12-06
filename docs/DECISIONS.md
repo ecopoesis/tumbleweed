@@ -2146,7 +2146,10 @@ run" in #167, since otherwise a notice for a tool with no grant, or one that nam
 fire on every model run. Rate: once per (tool, reason) per task (the task remembers 32, oldest
 forgotten), at most 4 notices in flight per connection, each with a 5 s timeout, never awaited on
 the run's path (a hanging shell or a failing sink never delays or fails a run), and the shell keeps
-the newest 4 without repeats. `SkipReason` is unchanged and the audit has no new entry: a notice is
+the newest 4 without repeats (a notice that is dropped, with no connection or 4 in flight, is
+not retried in that task). `not_user_triggered`, which in shipped code is a connection run that
+by D31 (4) never gets a tool grant, is told once per (connection, tool), 64 remembered, not per
+task. Lines go when their task ends or the connection drops. `SkipReason` is unchanged and the audit has no new entry: a notice is
 a display of a decision the broker already made, and grants nothing.
 
 

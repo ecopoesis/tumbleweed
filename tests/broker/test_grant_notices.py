@@ -31,6 +31,7 @@ from tumbleweed.ipc.messages import RequestBody, ResponseBody, Role, serves
 from tumbleweed.ipc.prompt_messages import NoticeShown, ShowNotice
 from tumbleweed.ipc.server import IpcServer
 from tumbleweed.ipc.sockdir import SocketDirectory
+from tumbleweed.shell.viewmodel.notices import notice_text
 
 
 class Recording:
@@ -75,6 +76,47 @@ class TestWhenItFires:
                     NoticeReason.NEW_VERSION,
                 )
                 assert name == second.summary.name
+
+        run(scenario)
+
+    def test_an_older_version_still_open_is_told_when_a_newer_one_holds_the_grant(self) -> None:
+        async def scenario() -> None:
+            sink = Recording()
+            async with running(notices=sink) as rig:
+                client = await rig.client()
+                task, first = await opened_tool(client)  # keeps version 1 open
+                saver = (await client.start_task()).task
+                await client.save_tool(
+                    saver, draft_text(draft(name="Refined")), tool=first.summary.tool
+                )
+                newer_task = (await client.start_task()).task
+                newer = await client.open_tool(newer_task, first.summary.tool)
+                await grant_for_tool(rig, client, newer_task, newer)
+
+                await run_tool(client, task, origin_of(first))
+
+                assert newer.summary.version == 2
+                assert sink.reasons() == [NoticeReason.NEW_VERSION]
+                assert notice_text("new_version")  # neutral: true for an older version too
+                assert "earlier" not in notice_text("new_version")
+                assert "newer" not in notice_text("new_version")
+
+        run(scenario)
+
+    def test_a_run_a_connection_started_is_told_once_per_connection_not_per_task(self) -> None:
+        async def scenario() -> None:
+            sink = Recording()
+            async with running(notices=sink) as rig:
+                client = await rig.client()
+                task, opened = await opened_tool(client)
+                await grant_for_tool(rig, client, task, opened)
+                other = (await client.start_task()).task
+                again = await client.open_tool(other, opened.summary.tool)
+
+                await run_tool(client, task, origin_of(opened, trigger="model"))
+                await run_tool(client, other, origin_of(again, trigger="model"))
+
+                assert sink.reasons() == [NoticeReason.NOT_USER_TRIGGERED]
 
         run(scenario)
 

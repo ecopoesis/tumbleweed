@@ -10,7 +10,7 @@ At most `MAX_SHOWN` are held, each (tool, reason) once; the oldest goes when a n
 from dataclasses import dataclass
 from typing import Final, Protocol, assert_never, final
 
-from tumbleweed.core.ids import ToolId
+from tumbleweed.core.ids import TaskId, ToolId
 from tumbleweed.ipc.prompt_messages import GrantNoticeReason, ShowNotice
 from tumbleweed.shell.viewmodel.prompts import MAX_TITLE_SHOWN, plain_reason
 
@@ -22,8 +22,8 @@ def notice_text(reason: GrantNoticeReason) -> str:
     match reason:
         case "new_version":
             return (
-                "This is a new version of the tool, and the access you gave an earlier version "
-                "was not used. Give this version access again if you want it to have it."
+                "This version of the tool is not the one you gave access to, so the access was "
+                "not used. Give this version access if you want it to have it."
             )
         case "not_user_triggered":
             return (
@@ -33,7 +33,7 @@ def notice_text(reason: GrantNoticeReason) -> str:
         case "taint_conflict":
             return (
                 "The access you gave this tool was not used for this run, because this task "
-                "cannot hold it together with access it already has."
+                "cannot hold it together with access it already has. It can be used in a new task."
             )
         case "protected_place":
             return (
@@ -49,6 +49,7 @@ def notice_text(reason: GrantNoticeReason) -> str:
 class NoticeLine:
     """What the widgets draw: the tool's name (plain, capped) and our sentence."""
 
+    task: TaskId
     tool: ToolId
     reason: GrantNoticeReason
     tool_name: str
@@ -76,6 +77,7 @@ class NoticeController:
         name = plain_reason(notice.tool_name, MAX_TITLE_SHOWN)[0] or "(no name)"
         self._lines.append(
             NoticeLine(
+                task=notice.task,
                 tool=notice.tool,
                 reason=notice.reason,
                 tool_name=name,
@@ -90,6 +92,11 @@ class NoticeController:
         self._lines = [
             line for line in self._lines if not (line.tool == tool and line.reason == reason)
         ]
+        self._view.present(self.lines)
+
+    def task_ended(self, task: TaskId) -> None:
+        """What was said about a run of `task` is no longer news."""
+        self._lines = [line for line in self._lines if line.task != task]
         self._view.present(self.lines)
 
     def clear(self) -> None:

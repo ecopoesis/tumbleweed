@@ -48,6 +48,7 @@ from tumbleweed.shell.terminal_pane import TerminalPane, default_settings
 from tumbleweed.shell.tools_panel import ToolsPanel
 from tumbleweed.shell.undo_chrome import UndoPanel
 from tumbleweed.shell.viewmodel.chat import ChatController
+from tumbleweed.shell.viewmodel.notices import NoticeController
 from tumbleweed.shell.viewmodel.session import ChatSession, HistoryOpener
 from tumbleweed.shell.viewmodel.terminal import TerminalSettings
 from tumbleweed.shell.viewmodel.transcript import Transcript
@@ -75,7 +76,10 @@ class PromptWiring:
 class _TaskWatch:
     """Tells the chrome which task is current and the canvas which have ended (main thread)."""
 
-    def __init__(self, strip: StatusStrip, canvas_tools: CanvasTools) -> None:
+    def __init__(
+        self, strip: StatusStrip, canvas_tools: CanvasTools, notices: NoticeController
+    ) -> None:
+        self._notices = notices
         self._strip = strip
         self._canvas_tools = canvas_tools
         self._shown: TaskId | None = None
@@ -95,6 +99,7 @@ class _TaskWatch:
             self._shown = None
             self._strip.show_task(None)
         self._canvas_tools.task_ended(task)
+        self._notices.task_ended(task)
 
 
 @final
@@ -241,7 +246,9 @@ class ShellWindow(Adw.ApplicationWindow):
             )
         # The shell's one connection to the broker answers the broker's prompts with this window's
         # (S19); the broker is started when something first needs it.
-        self._task_watch = _TaskWatch(self.status_strip, self.canvas_tools)
+        self._task_watch = _TaskWatch(
+            self.status_strip, self.canvas_tools, self.notice_banner.controller
+        )
         if broker_link is not None:
             broker_link.attach_handler(self.broker_prompts)
         if tasks is not None:

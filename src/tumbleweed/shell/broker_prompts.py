@@ -134,6 +134,7 @@ class BrokerPrompts:
                 if self._notices is None:
                     raise RequestRefused(ErrorCode.UNSUPPORTED_REQUEST, "no place for a notice")
                 notices = self._notices
+                self._watch(connection, asyncio.get_running_loop())
                 await on_main_thread(self._dispatcher, lambda: self._notice(notices, request))
                 return NoticeShown(kind="notice_shown")
             case _:
@@ -175,6 +176,8 @@ class BrokerPrompts:
         gone = [prompt for prompt, (owner, _loop) in self._routes.items() if owner is connection]
         for prompt in gone:
             self._withdraw(prompt)
+        if self._notices is not None:
+            self._notices.clear()  # nobody is left to be told about, and nothing to act on
 
     # --- on the main thread ----------------------------------------------------------------
 

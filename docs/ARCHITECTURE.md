@@ -193,7 +193,7 @@ concurrently, on that one connection.
   transport's: the broker keeps each prompt under the connection it sent it to (I5, D25).
 - **Directions (#61, D25).** Requests go one way each. `BROKER_SERVES` are what the shell asks the
   broker (including `answer_prompt`, the user's answer, and `cancel_prompts`, D35), `SHELL_SERVES`
-  what the broker asks the shell (`show_prompt`, `close_prompt`); `ping` and `echo` go both ways. A
+  what the broker asks the shell (`show_prompt`, `close_prompt`, and `show_notice`, #167); `ping` and `echo` go both ways. A
   connection made with a `Role` (the broker's server and the shell's client always are) answers a
   request of the other direction with `unsupported_request` before its handler sees it, and `call`
   refuses to send one that no peer of the other role serves. The wire still has one union of
