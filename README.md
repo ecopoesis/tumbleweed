@@ -757,9 +757,11 @@ scripts/test-linux uv run pytest tests/sandbox -v
 
 The results say which limits the host could not enforce. In the container that is the memory total,
 `pids.max` and the CPU quota, because there is no systemd user manager (`systemd-run --user
---scope`); the rlimits still apply. Two switches make a missing tool fail a run instead of skipping
-a test: `TUMBLEWEED_REQUIRE_DOCKER=1` (the Docker build-context check) and `TUMBLEWEED_REQUIRE_GIT=1`
-(the lock-age check needs the git history; the macOS CI jobs set it).
+--scope`); the rlimits still apply. Three switches make a missing tool fail a run instead of skipping
+a test: `TUMBLEWEED_REQUIRE_DOCKER=1` (the Docker build-context check), `TUMBLEWEED_REQUIRE_GIT=1`
+(the lock-age check needs the git history; the macOS CI jobs set it) and
+`TUMBLEWEED_REQUIRE_WORKFLOWS=1` (the check that `ci.yml` runs every test slice needs `.github`,
+which the Linux image does not have; the macOS and Nix jobs set it).
 
 Inside the namespaces every sandbox also runs under a seccomp filter (no `ptrace`, mounts,
 keyring calls, unix sockets, nested namespaces, `io_uring`, ...) and, first, a launcher,

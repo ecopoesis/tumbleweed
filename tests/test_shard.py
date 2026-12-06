@@ -13,10 +13,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.plugins import host
 from tests.plugins.shard import parse_shard, shard_of
 
 ROOT = Path(__file__).resolve().parents[1]
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+# The number of Linux slices in ci.yml; test_ci_runs_every_slice_of_one_matrix makes them agree.
+CI_SHARDS = 3
 
 
 @pytest.mark.parametrize(
@@ -104,27 +107,33 @@ def test_a_shard_that_selects_nothing_is_a_usage_error(small_project: pytest.Pyt
     empty[0].stderr.fnmatch_lines(["*selects no tests*"])
 
 
-def _ci_linux_job() -> str:
+def _ci_job(name: str) -> str:
     text = CI_YML.read_text()
-    start = text.index("\n  linux:\n")
+    start = text.index(f"\n  {name}:\n")
     end = re.search(r"\n  [a-z-]+:\n", text[start + 1 :])
     assert end is not None
     return text[start : start + 1 + end.start()]
 
 
-def ci_shard_count() -> int:
-    """N, from the Linux job's matrix, which must be exactly 1..N."""
-    match = re.search(r"^\s+shard: \[([0-9, ]+)\]\s*$", _ci_linux_job(), re.MULTILINE)
+@pytest.fixture
+def ci_yml() -> None:
+    """The workflow is in a checkout, not in the Linux image (its context leaves `.github` out), so
+    the jobs that test from a checkout (macOS, `nix`) set TUMBLEWEED_REQUIRE_WORKFLOWS=1, which
+    makes its absence a failure there; in the container these tests skip, and the check that
+    matters there, the partition of the real suite, does not need the file."""
+    if CI_YML.exists():
+        return
+    if host.read_flag(host.REQUIRE_WORKFLOWS_ENV_VAR):
+        pytest.fail(f"{host.REQUIRE_WORKFLOWS_ENV_VAR}=1 but {CI_YML} does not exist")
+    pytest.skip(f"{CI_YML.name} is not in this checkout (the Linux image has no .github)")
+
+
+def test_ci_runs_every_slice_of_one_matrix(ci_yml: None) -> None:
+    job = _ci_job("linux")
+    match = re.search(r"^\s+shard: \[([0-9, ]+)\]\s*$", job, re.MULTILINE)
     assert match is not None, "the Linux job has no `shard: [...]` matrix"
-    shards = [int(part) for part in match.group(1).split(",")]
-    assert shards == list(range(1, len(shards) + 1)), f"every slice 1..N must run, got {shards}"
-    return len(shards)
-
-
-def test_ci_runs_every_slice_of_one_matrix() -> None:
-    job = _ci_linux_job()
-    assert ci_shard_count() >= 2
-    # N is written once: the job total of the matrix, so N and the list cannot disagree.
+    assert [int(part) for part in match.group(1).split(",")] == list(range(1, CI_SHARDS + 1))
+    # N is written once in the workflow: the job total of the matrix, so N and the list agree.
     assert re.search(
         r"TUMBLEWEED_SHARD: \$\{\{ matrix\.shard \}\}/\$\{\{ strategy\.job-total \}\}\s*\n"
         r"\s+run: scripts/test-linux\s*\n",
@@ -135,8 +144,18 @@ def test_ci_runs_every_slice_of_one_matrix() -> None:
     assert "exclude:" not in job
 
 
+def test_a_ci_job_requires_the_workflow_checks_to_run(ci_yml: None) -> None:
+    """Without this, every job could skip the checks above and nothing would notice."""
+    required = [
+        name
+        for name in ("macos", "nix")
+        if re.search(rf'{host.REQUIRE_WORKFLOWS_ENV_VAR}: "1"', _ci_job(name))
+    ]
+    assert required == ["macos", "nix"]
+
+
 def test_the_real_suite_is_split_into_disjoint_complete_shards() -> None:
-    count = ci_shard_count()
+    count = CI_SHARDS
     command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "--no-cov"]
     command += ["-p", "no:cacheprovider", "tests"]
     runs = [command, *([*command, "--shard", f"{i}/{count}"] for i in range(1, count + 1))]

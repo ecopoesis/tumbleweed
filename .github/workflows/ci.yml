@@ -96,6 +96,9 @@ jobs:
       # The lock-age check needs the full git history (fetch-depth: 0 below). With this set, a
       # checkout that lost it fails the check instead of skipping it quietly (tests/test_lock.py).
       TUMBLEWEED_REQUIRE_GIT: "1"
+      # The Linux image has no .github, so tests/test_shard.py reads ci.yml only where there is a
+      # checkout; with this set a missing file fails the test instead of skipping it.
+      TUMBLEWEED_REQUIRE_WORKFLOWS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -281,6 +284,7 @@ jobs:
       - name: The suite in nix develop
         env:
           TUMBLEWEED_REQUIRE_NIX_RUNTIME: "1"
+          TUMBLEWEED_REQUIRE_WORKFLOWS: "1" # tests/test_shard.py reads ci.yml; see the macOS job
         run: |
           nix develop --command bash -euc '
             lint-imports
