@@ -1644,6 +1644,40 @@ class TestADirectorySwappedForALinkIsNotScannedThrough:
 
         assert relation_of(world, theirs / "f") == (self.HIDDEN, INSIDE)
 
+    @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH is Linux")
+    @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
+    def test_the_second_open_of_an_unreadable_directory_does_not_follow_a_link_either(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The directory cannot be read, and is swapped for a link between the open that failed
+        and the `O_PATH` one: the link is recorded and what it leads to is not read."""
+        decoy = world.home / "decoy"
+        unreached = world.home / "unreached"
+        decoy.mkdir()
+        unreached.mkdir()
+        (decoy / "evil").symlink_to(unreached)
+        swapped = world.home / ".config" / "locked"
+        swapped.mkdir()
+        swapped.chmod(0o000)
+        real = os.open
+        done: list[bool] = []
+
+        def hooked(path: str, flags: int, *args: int, dir_fd: int | None = None) -> int:
+            try:
+                return real(path, flags, *args, dir_fd=dir_fd)
+            except PermissionError:
+                if dir_fd is not None and path == "locked" and not done:
+                    done.append(True)
+                    swapped.rmdir()
+                    swapped.symlink_to(decoy)
+                raise
+
+        monkeypatch.setattr(os, "open", hooked)
+
+        assert relation_of(world, decoy / "f") == ("hidden entries of the home", INSIDE)
+        assert relation_of(world, unreached / "f") is None
+        assert done
+
     @pytest.mark.skipif(not can_search_denied_directories(), reason="root ignores permission bits")
     def test_without_o_path_a_foreign_directory_that_cannot_be_read_is_still_skipped(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1715,6 +1749,195 @@ class TestADirectorySwappedForALinkIsNotScannedThrough:
         assert match is None
         assert seen
         assert all(entry == (".", True) for entry in seen)
+
+
+class TestTheLinkCache:
+    """Resolving a link costs 0.4 ms, so the form of each is kept across decisions, and served
+    only while the link and its target look as they did."""
+
+    HIDDEN = "hidden entries of the home"
+
+    @pytest.fixture
+    def resolved(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The links that were resolved (not served from the cache), in order."""
+        from tumbleweed.broker.deny import _link_form as real
+
+        seen: list[str] = []
+
+        def counting(path: str) -> DenyForm | None:
+            seen.append(path)
+            return real(path)
+
+        monkeypatch.setattr("tumbleweed.broker.deny._link_form", counting)
+        return seen
+
+    def rules(self, world: World, log: SkipLog) -> DenyRules:
+        return DenyRules.build(world.context, log=log)
+
+    def link(self, world: World, name: str = "a") -> tuple[Path, Path]:
+        target = world.home / "dotfiles" / name
+        target.mkdir(parents=True)
+        link = world.home / ".config" / name
+        link.symlink_to(target)
+        return link, target
+
+    def test_an_unchanged_link_is_resolved_once_across_decisions(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        link, target = self.link(world)
+        log = SkipLog()
+
+        for _ in range(3):
+            found = self.rules(world, log).check(resolve(target / "f"))
+            assert found is not None
+            assert found.entry == self.HIDDEN
+
+        assert resolved == [str(link)]
+
+    def test_rules_with_no_shared_log_do_not_share_the_cache(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        self.link(world)
+
+        for _ in range(2):
+            DenyRules.build(world.context).check(resolve(world.home / "Documents"))
+
+        assert len(resolved) == 2
+
+    def test_a_retargeted_link_is_never_served_stale(self, world: World) -> None:
+        link, old = self.link(world)
+        new = world.home / "dotfiles" / "new"
+        new.mkdir()
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(old / "f")) is not None
+
+        link.unlink()
+        link.symlink_to(new)
+
+        assert self.rules(world, log).check(resolve(old / "f")) is None
+        assert self.rules(world, log).check(resolve(new / "f")) is not None
+
+    def test_a_link_replaced_by_a_directory_or_removed_is_dropped(self, world: World) -> None:
+        link, target = self.link(world)
+        log = SkipLog()
+        assert self.rules(world, log).check(resolve(target / "f")) is not None
+
+        link.unlink()
+        assert self.rules(world, log).check(resolve(target / "f")) is None
+        link.mkdir()
+        assert self.rules(world, log).check(resolve(target / "f")) is None
+
+    def test_a_target_replaced_by_another_directory_is_resolved_again(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        _, target = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+        before = list(resolved)
+
+        target.rename(target.with_name("moved"))
+        target.mkdir()  # the link now leads to a different directory of the same name
+        forms = self.rules(world, log)._link_forms()[0]  # noqa: SLF001  (the forms are the subject)
+
+        assert len(resolved) == len(before) + 1
+        assert [form.target for form in forms] == [resolve(target).identity]
+
+    def test_a_link_changed_is_resolved_again(self, world: World, resolved: list[str]) -> None:
+        """The link's own change time is in the signature: a retarget that reuses the inode
+        number is still a change (here a rename and back, which changes only that time)."""
+        link, _ = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        link.rename(link.with_name("away"))
+        link.with_name("away").rename(link)
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert resolved == [str(link), str(link)]
+
+    def test_a_target_changed_is_resolved_again(self, world: World, resolved: list[str]) -> None:
+        """The target's change time is in the signature: a directory renamed or replaced with
+        the same inode number looks different."""
+        link, target = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        target.chmod(0o750)
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert resolved == [str(link), str(link)]
+
+    def test_a_target_that_goes_away_is_resolved_again_as_dangling(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        _, target = self.link(world)
+        log = SkipLog()
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        target.rmdir()
+
+        assert self.rules(world, log).check(resolve(target / "f")) is not None  # by its text
+        assert len(resolved) == 2
+
+    def test_a_dangling_link_is_never_cached(self, world: World, resolved: list[str]) -> None:
+        link = world.home / ".config" / "later"
+        link.symlink_to(world.home / "dotfiles" / "later")
+        log = SkipLog()
+
+        for _ in range(3):
+            self.rules(world, log).check(resolve(world.home / "Documents"))
+        (world.home / "dotfiles" / "later").mkdir(parents=True)  # now it exists
+        found = self.rules(world, log).check(resolve(world.home / "dotfiles" / "later" / "f"))
+
+        assert len(resolved) == 4
+        assert found is not None
+
+    def test_the_cache_is_bounded(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("tumbleweed.broker.deny._MAX_CACHED", 3)
+        for number in range(8):
+            self.link(world, f"l{number}")
+        log = SkipLog()
+
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert len(log.links._items) == 3  # noqa: SLF001  (the bound is what is tested)
+
+    def test_a_refusal_names_the_link_in_the_journal_only(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tumbleweed.broker.policy import StaticDeny, describe
+
+        link, target = self.link(world)
+        log = SkipLog()
+
+        with caplog.at_level("INFO", logger="tumbleweed.broker.deny"):
+            found = self.rules(world, log).check(resolve(target / "f"))
+            self.rules(world, log).check(resolve(target / "f"))  # served from the cache
+
+        assert found is not None
+        assert str(link) not in describe(StaticDeny(entry=found.entry, relation=found.relation))
+        lines = [r.getMessage() for r in caplog.records if "hidden link" in r.getMessage()]
+        assert lines == [f"refused as the target of the hidden link {link}"] * 2
+
+    def test_many_links_are_resolved_once_not_per_decision(
+        self, world: World, resolved: list[str]
+    ) -> None:
+        """Not a timing test (CI machines differ): the second decision resolves none of them."""
+        deep = world.home / ".config" / "pkg" / "lib"
+        deep.mkdir(parents=True)
+        (world.home / "dotfiles").mkdir()
+        for number in range(300):
+            target = world.home / "dotfiles" / f"f{number}"
+            target.touch()
+            (deep / f"l{number}").symlink_to(target)
+        log = SkipLog()
+
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+        first = len(resolved)
+        self.rules(world, log).check(resolve(world.home / "Documents"))
+
+        assert first == 300
+        assert len(resolved) == 300
 
 
 class TestLinksThatLeadToTheWholeFileSystem:

@@ -61,7 +61,7 @@ import pwd
 import stat
 import threading
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Final, NamedTuple, Self, final
@@ -465,6 +465,7 @@ class DenyForm:
     folded: tuple[str, ...]
     chain: frozenset[FsIdentity] = frozenset()
     target: FsIdentity | None = None
+    origin: str = field(default="", compare=False)  # the link it came from, for the journal
 
 
 @final
@@ -591,6 +592,67 @@ class _Dir(NamedTuple):
             os.close(self.fd)
 
 
+_MAX_CACHED: Final = 4 * _MAX_LINKS  # links whose resolved form is kept (all homes)
+
+
+@final
+class LinkCache:
+    """Where each link of the homes led, kept across decisions: resolving a link costs about
+    0.4 ms (a walk of its target), and a home-manager profile or a cursor theme has hundreds.
+    Meant to live as long as the service, like `SkipLog`; used from several threads, hence the
+    lock; at most `_MAX_CACHED` links are kept (the oldest go first).
+
+    An entry is served only while the link and what it leads to look as they did: the link's
+    device, inode and change time (`lstat`; a change of the modification time changes it too),
+    and the target's device, inode and change time (`stat`, which follows). A link retargeted,
+    replaced or removed, or a target removed, replaced or moved, makes a different signature and
+    the link is resolved again; a
+    dangling link, which is cheap to resolve and depends on text, is never cached. What it does
+    not see: a directory in the middle of the target's path swapped for a link to another
+    directory that holds the same final target (a different chain of identities, the same
+    inode)."""
+
+    __slots__ = ("_items", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, tuple[tuple[int, ...], DenyForm]] = {}
+
+    @staticmethod
+    def _signature(link: str) -> tuple[int, ...] | None:
+        try:
+            # pathlib parses the path again each time, which costs more than the call itself
+            own, target = os.lstat(link), os.stat(link)  # noqa: PTH116
+        except OSError:
+            return None
+        return (
+            own.st_dev,
+            own.st_ino,
+            own.st_ctime_ns,
+            target.st_dev,
+            target.st_ino,
+            target.st_ctime_ns,
+        )
+
+    def form(self, link: str) -> DenyForm | None:
+        signature = self._signature(link)
+        if signature is not None:
+            with self._lock:
+                hit = self._items.get(link)
+            if hit is not None and hit[0] == signature:
+                return hit[1]
+        form = _link_form(link)
+        if form is not None:
+            form = replace(form, origin=link)
+        if signature is not None and form is not None:
+            with self._lock:
+                self._items.pop(link, None)
+                while len(self._items) >= _MAX_CACHED:
+                    del self._items[next(iter(self._items))]
+                self._items[link] = (signature, form)
+        return form
+
+
 @final
 class _Forms:
     """The forms of the links found in one home, and the links left out.
@@ -600,18 +662,33 @@ class _Forms:
     would be inside it and every grant refused. It is not recorded; the link is named in
     `ignored`, for the journal."""
 
-    __slots__ = ("homes", "ignored", "items")
+    __slots__ = ("_scoped", "cache", "homes", "ignored", "items")
 
-    def __init__(self, homes: Sequence[tuple[str, ...]]) -> None:
+    def __init__(self, homes: Sequence[tuple[str, ...]], cache: LinkCache) -> None:
         self.homes = homes
+        self.cache = cache
+        self._scoped: dict[str, tuple[tuple[str, ...], ...]] = {}
         self.items: list[DenyForm] = []
         self.ignored: list[str] = []
 
+    def add_link(self, link: str) -> None:
+        """Record where the link at `link` leads (see `LinkCache`)."""
+        form = self.cache.form(link)
+        if form is not None:
+            self.add(form, link)
+
+    def _scopes(self, directory: str) -> tuple[tuple[str, ...], ...]:
+        """The places a link in `directory` may not lead to or above: its own, and the homes."""
+        if directory not in self._scoped:
+            scopes = list(self.homes)
+            with contextlib.suppress(InvalidValueError):  # a name no path may hold: the homes only
+                scopes.append(tuple(fold_name(name) for name in components_of(directory)))
+            self._scoped[directory] = tuple(scopes)
+        return self._scoped[directory]
+
     def add(self, form: DenyForm, link: str) -> None:
-        scopes = [*self.homes]
-        with contextlib.suppress(InvalidValueError):  # a name no path may hold: only the homes
-            scopes.append(tuple(fold_name(name) for name in components_of(posixpath.dirname(link))))
-        if any(scope[: len(form.folded)] == form.folded for scope in scopes):
+        wide = len(form.folded)
+        if any(scope[:wide] == form.folded for scope in self._scopes(posixpath.dirname(link))):
             self.ignored.append(
                 f"{link} leads to a place that contains it or the home: not treated as a "
                 "protected target"
@@ -651,9 +728,7 @@ def _open_anchor(
     except OSError:
         return None
     if swapped and forms is not None:
-        form = _link_form(path)
-        if form is not None:
-            forms.add(form, path)
+        forms.add_link(path)
     return None
 
 
@@ -679,9 +754,7 @@ def _list_directory(
                     if budget.links > _MAX_LINKS:
                         raise _Unchecked(directory, OSError(errno.E2BIG, "too many links"))
                     link = posixpath.join(directory, entry.name)
-                    form = _link_form(link)
-                    if form is not None:
-                        forms.add(form, link)
+                    forms.add_link(link)
                 elif entry.is_dir(follow_symlinks=False):
                     directories.append(entry.name)
     except (FileNotFoundError, NotADirectoryError):
@@ -868,12 +941,13 @@ class SkipLog:
     problem until its home is clean again. Meant to live as long as the service (a rules object
     is built per request) and used from worker threads and the event loop, hence the lock."""
 
-    __slots__ = ("_capped", "_lock", "_logged")
+    __slots__ = ("_capped", "_lock", "_logged", "links")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._logged: set[tuple[str, str]] = set()
         self._capped = False
+        self.links = LinkCache()  # the other state of the scans that lives as long as the service
 
     def record(self, home: str, messages: list[str]) -> None:
         """Log what is new in `messages` for `home`, and forget what no longer happens there, so
@@ -963,7 +1037,7 @@ class DenyRules:
         for home in self._home_paths:
             budget = _Budget()
             messages: list[str] = []
-            found = _Forms(self._homes)
+            found = _Forms(self._homes, self._log.links)
             try:
                 _scan_home(home, self._xdg_roots, found, budget, messages)
             except _Unchecked as failure:
@@ -994,6 +1068,8 @@ class DenyRules:
         for form in forms:
             relation = _relation(form, folded, chain, identity)
             if relation is not None:
+                # Journal only: which link made the target protected (a refusal names the rule).
+                _LOG.info("refused as the target of the hidden link %s", form.origin)
                 return DenyMatch(entry=HIDDEN_HOME_ENTRIES, relation=relation)
         return None
 

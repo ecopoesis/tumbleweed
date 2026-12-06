@@ -644,7 +644,8 @@ entry of your home (`~/.config`, `~/.local/bin`, ...), nor to what a hidden link
 links it looks at: those in your home and up to three levels below each hidden directory, such as
 `~/.config/nvim/lua`, or `~/.local/share/applications`; `~/.cache` is never read, the other
 folders of `~/.local` are listed one level only, and deeper links are not followed, which includes
-the files of `stow --no-folding` and links inside a linked folder), nor to a folder that contains
+the files of `stow --no-folding`, vim packs such as `~/.vim/pack/<x>/start/<plugin>`, and links
+inside a linked folder), nor to a folder that contains
 such a target: if `~/.local/bin/tool` is a
 link to `~/code/tool/bin/tool`, then `~/code` cannot be granted either (nor `~/code/tool`), because
 a grant of a folder reaches everything in it; grant `~/code/other` instead. The prompt is not even
