@@ -464,11 +464,11 @@ class TestTheAnswerIsChecked:
             async with running() as rig:
                 client = await rig.client()
                 task = await task_of(client)
-                rig.prompts.answers.append(Denied(reason="rate_limited"))
+                rig.prompts.answers.append(Denied(reason="prompt_busy"))
 
                 await client.request_read(task, RunId.new(), read_path(rig), "x")
 
-                assert rig.audit_of(GrantDecision)[0].reason == "rate_limited"
+                assert rig.audit_of(GrantDecision)[0].reason == "prompt_busy"
 
         run(scenario)
 

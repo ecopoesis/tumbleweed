@@ -27,7 +27,7 @@ import contextlib
 import logging
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Final, final
+from typing import Final, Literal, final
 
 from pydantic import ValidationError
 
@@ -176,7 +176,7 @@ class ShellPrompts:
         if connection is None or connection.is_closed or not scopes:
             return Denied(reason="no_prompt_ui")
         if self._is_cancelled(owner, prompt):
-            return Denied(reason="request_cancelled")
+            return Denied(reason="cancelled_unshown")
         mine = sum(1 for waiting in self._waiting.values() if waiting.owner == owner)
         if len(self._waiting) >= _MAX_WAITING or mine >= _MAX_WAITING_PER_OWNER:
             return Denied(reason="prompt_busy")
@@ -270,7 +270,12 @@ class ShellPrompts:
         waiting, of any run, is answered `task_ended` and taken down at the shell."""
         return self._end_waiting(owner, lambda w: w.task == task, "task_ended")
 
-    def _end_waiting(self, owner: Owner, which: Callable[[_Waiting], bool], reason: str) -> int:
+    def _end_waiting(
+        self,
+        owner: Owner,
+        which: Callable[[_Waiting], bool],
+        reason: Literal["request_cancelled", "task_ended"],
+    ) -> int:
         connection = self._connections.get(owner)
         count = 0
         for prompt, waiting in list(self._waiting.items()):

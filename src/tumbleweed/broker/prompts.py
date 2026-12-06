@@ -102,12 +102,27 @@ class Allowed(PolicyModel):
     it, D31 (6)); None from an interface with no prompt of its own."""
 
 
+type DenialReason = Literal[
+    "user_denied",  # the user pressed Deny
+    "prompt_timeout",  # nobody answered in time
+    "no_prompt_ui",  # nobody could be asked
+    "prompt_busy",  # too many questions already wait
+    "prompt_failed",  # the prompt did not work, or answered wrongly
+    "scope_not_offered",  # an Allow for a scope the prompt did not offer
+    "request_cancelled",  # the reply ended while the prompt was shown (D35)
+    "cancelled_unshown",  # the reply had ended before the prompt could be shown (D35 (5))
+    "task_ended",  # the task ended while the prompt was waiting (D35 (7))
+]
+"""Why a prompt was not allowed: the closed set the log and the model's fixed texts are keyed by.
+The values are the strings the audit has always carried (`cancelled_unshown` is the one added)."""
+
+
 @final
 class Denied(PolicyModel):
     """The user refused, or nobody could be asked. `reason` is a short fixed code for the log."""
 
     kind: Literal["denied"] = "denied"
-    reason: Annotated[str, Field(max_length=64)] = "user_denied"
+    reason: DenialReason = "user_denied"
     prompt: PromptId | None = None
     """The prompt the user answered no to, stamped by the interface that asked (D31 (6)); None for a
     denial that was not an answer (a timeout, no prompt interface, a queue that was full)."""

@@ -5,7 +5,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import final
+from typing import Final, final
 
 import pytest
 
@@ -25,7 +25,7 @@ from tumbleweed.ipc.messages import RequestBody, ResponseBody, Role
 from tumbleweed.ipc.server import IpcServer
 from tumbleweed.ipc.sockdir import SocketDirectory
 
-CANCELLED = "request_cancelled"
+CANCELLED: Final = "request_cancelled"
 MINE = Owner(1)
 OTHER = Owner(2)
 
@@ -189,7 +189,7 @@ def test_a_prompt_asked_after_the_cancel_for_the_same_run_is_denied_and_never_sh
         answer = await b.prompts.ask(net(task, work), MINE)
         later = await b.asking(net(task, RunId.new()))  # the next reply is asked as usual
 
-        assert answer == Denied(reason=CANCELLED)
+        assert answer == Denied(reason="cancelled_unshown")
         assert len(b.shell.shown) == 1  # only the later one
         assert not later.done()
 
@@ -236,7 +236,9 @@ def test_the_memory_of_cancelled_runs_is_bounded_per_owner_and_the_oldest_goes_f
         for each in runs:
             b.prompts.cancel(MINE, task, each)
 
-        assert await b.prompts.ask(net(task, runs[-1]), MINE) == Denied(reason=CANCELLED)  # kept
+        assert await b.prompts.ask(net(task, runs[-1]), MINE) == Denied(
+            reason="cancelled_unshown"
+        )  # kept
         oldest = await b.asking(net(task, runs[0]))  # forgotten: asked as usual
         assert not oldest.done()
 
