@@ -35,6 +35,8 @@ from tumbleweed.ipc.prompt_messages import (
     PromptAnswered,
     PromptClosed,
     PromptDecision,
+    PromptDisplayed,
+    PromptDisplayedAck,
     PromptShown,
     ShowPrompt,
 )
@@ -92,11 +94,19 @@ class BrokerEnd:
 
     def __init__(self) -> None:
         self.answers: asyncio.Queue[tuple[AnswerPrompt, Connection]] = asyncio.Queue()
+        self.displayed: asyncio.Queue[PromptId] = asyncio.Queue()  # "it is on screen" (#145)
 
     async def __call__(self, request: RequestBody, connection: Connection, /) -> ResponseBody:
+        if isinstance(request, PromptDisplayed):
+            self.displayed.put_nowait(request.prompt)
+            return PromptDisplayedAck(kind="prompt_displayed_ack")
         assert isinstance(request, AnswerPrompt)
         self.answers.put_nowait((request, connection))
         return PromptAnswered(kind="prompt_answered")
+
+    async def next_displayed(self) -> PromptId:
+        async with asyncio.timeout(WAIT):
+            return await self.displayed.get()
 
     async def next(self) -> tuple[AnswerPrompt, Connection]:
         async with asyncio.timeout(WAIT):
@@ -167,6 +177,36 @@ class TestAShownPrompt:
                     assert isinstance(answer, PromptShown)
                     assert [card.prompt for card in shell.view.shown] == [message.prompt]
                     assert shell.prompts.controller.current is not None
+                finally:
+                    await client.close()
+                    await server.close()
+
+        run(scenario)
+
+    def test_the_broker_hears_a_prompt_is_shown_when_it_comes_up_not_when_it_is_queued(
+        self, sock_path: SocketPath
+    ) -> None:
+        """#145: the broker starts the prompt's own time on this message, so it must follow the
+        showing, not the acknowledgement. Killed by: sending it from the offer."""
+
+        async def scenario() -> None:
+            with shell_end() as shell:
+                server, broker, to_shell, client = await pair(sock_path, shell)
+                try:
+                    first, second = show_message(), show_message()
+                    await to_shell.call(first, PromptShown)
+                    await to_shell.call(second, PromptShown)  # queued behind the first
+
+                    assert await broker.next_displayed() == first.prompt
+                    await asyncio.sleep(0.2)
+                    assert broker.displayed.empty()  # the second is not on screen
+
+                    shell.user_waits()
+                    assert shell.click(
+                        first.prompt, DenyDecision(kind="deny", reason="user_denied")
+                    )
+
+                    assert await broker.next_displayed() == second.prompt
                 finally:
                     await client.close()
                     await server.close()

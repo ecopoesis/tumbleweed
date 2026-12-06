@@ -134,6 +134,7 @@ def show_message(
     tool_name: str | None = None,
     prompt: PromptId | None = None,
     expires_in_ms: int = 60_000,
+    queue_ms: int = 60_000,
 ) -> ShowPrompt:
     return ShowPrompt(
         kind="show_prompt",
@@ -145,6 +146,7 @@ def show_message(
         scopes=scopes,
         reason=reason,
         expires_in_ms=expires_in_ms,
+        queue_ms=queue_ms,
     )
 
 
