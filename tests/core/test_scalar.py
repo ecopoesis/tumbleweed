@@ -168,6 +168,7 @@ class TestFinalAtRuntime:
             "errors",
             "ids",
             "jcs",
+            "privateparents",
             "types",
             "unicode15",
             "version",

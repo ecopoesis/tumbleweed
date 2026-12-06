@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Final
 
 from tumbleweed.broker.errors import PrivateFsError
+from tumbleweed.core.privateparents import create_private_parents
 
 _log = logging.getLogger(__name__)
 
@@ -58,13 +59,16 @@ def _make_private(directory: Path) -> None:
 
 def open_private_directory(path: Path) -> int:
     """A descriptor for the directory `path`, created 0700 (with its missing parents, which are
-    made 0700 too) if it is missing. The caller closes it. Raises `PrivateFsError`.
+    made 0700 too, one level at a time) if it is missing. The caller closes it. Raises
+    `PrivateFsError`.
 
-    `path` should be canonical: a symlink in a parent is followed by the operating system when
-    the parents are walked, and only the last component is refused.
+    An existing parent is left as it is, mode included, and the deepest existing one is entered as
+    the operating system resolves it, so `path` should be canonical. A link or a file where a
+    parent has to be made or entered below that one, and a link or a file as the last component,
+    is refused (`core.privateparents`).
     """
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        create_private_parents(path)
         _make_private(path)
         descriptor = os.open(path, _DIRECTORY_FLAGS)
     except OSError as exc:

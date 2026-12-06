@@ -12,7 +12,9 @@ descriptor, never through a second look at a path (CLAUDE.md, TOCTOU):
   0700 with `fchmod` on the descriptor and logged: the data inside was created by us, and
   refusing would lose the user's history over a stray `chmod`. (A directory that is not ours is
   never repaired.) `chat.locks/` is opened the same way relative to `shell/`'s descriptor.
-  Only the ancestors above `tumbleweed/` (the user's own data home) are followed as paths.
+  Only the ancestors above `tumbleweed/` (the user's own data home) are followed as paths; those
+  that are missing are made 0700 one level at a time (`core.privateparents`), those that exist are
+  left as they are.
 - Files are opened relative to a directory descriptor with `O_NOFOLLOW`, created with mode 0600, and
   must be a regular file, owned by this user, with one link. A mode other than 0600 on a file of
   ours is set to exactly 0600 the same way.
@@ -55,6 +57,7 @@ import os
 import stat
 from pathlib import Path
 
+from tumbleweed.core.privateparents import create_private_parents
 from tumbleweed.history.errors import HistoryIoError, HistoryRefusedError
 
 logger = logging.getLogger(__name__)
@@ -121,7 +124,7 @@ def open_private_directory(path: Path) -> int:
     The caller closes it. Raises `HistoryRefusedError` or `HistoryIoError`.
     """
     try:
-        path.parent.parent.mkdir(parents=True, exist_ok=True)
+        create_private_parents(path.parent)
         home = os.open(path.parent.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         raise HistoryIoError("The chat history directory cannot be opened.") from None
