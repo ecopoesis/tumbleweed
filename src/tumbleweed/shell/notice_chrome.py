@@ -44,8 +44,8 @@ class NoticeBanner(Gtk.Box):
             dismiss.set_valign(Gtk.Align.START)
             dismiss.connect(
                 "clicked",
-                lambda _button, tool=line.tool, reason=line.reason: self.controller.dismiss(
-                    tool, reason
+                lambda _button, line=line: self.controller.dismiss(
+                    line.task, line.tool, line.reason
                 ),
             )
             row.append(dismiss)

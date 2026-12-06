@@ -39,7 +39,7 @@ def test_dismissing_the_last_notice_hides_the_strip() -> None:
     message = show("Viewer")
     banner.controller.offer(message)
 
-    banner.controller.dismiss(message.tool, message.reason)
+    banner.controller.dismiss(message.task, message.tool, message.reason)
 
     assert not banner.get_visible()
     assert labels_in(banner) == []

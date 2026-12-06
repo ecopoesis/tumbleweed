@@ -71,8 +71,12 @@ class NoticeController:
         return tuple(self._lines)
 
     def offer(self, notice: ShowNotice) -> bool:
-        """Take a notice; False for one already shown."""
-        if any(line.tool == notice.tool and line.reason == notice.reason for line in self._lines):
+        """Take a notice; False for the same one (task, tool, reason) already shown. Another task's
+        notice of the same tool and reason is its own line: it goes when that task ends."""
+        if any(
+            (line.task, line.tool, line.reason) == (notice.task, notice.tool, notice.reason)
+            for line in self._lines
+        ):
             return False
         name = plain_reason(notice.tool_name, MAX_TITLE_SHOWN)[0] or "(no name)"
         self._lines.append(
@@ -88,9 +92,11 @@ class NoticeController:
         self._view.present(self.lines)
         return True
 
-    def dismiss(self, tool: ToolId, reason: GrantNoticeReason) -> None:
+    def dismiss(self, task: TaskId, tool: ToolId, reason: GrantNoticeReason) -> None:
         self._lines = [
-            line for line in self._lines if not (line.tool == tool and line.reason == reason)
+            line
+            for line in self._lines
+            if (line.task, line.tool, line.reason) != (task, tool, reason)
         ]
         self._view.present(self.lines)
 

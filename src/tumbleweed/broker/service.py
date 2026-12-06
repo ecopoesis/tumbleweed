@@ -385,10 +385,10 @@ values are the strings the audit has always carried."""
 MAX_TOOL_GRANTS: Final = 100
 """Stored tool grants (I9): beyond it the prompt no longer offers `tool` (D30 (8))."""
 MAX_NOTICES_PER_TASK: Final = 32
+"""Grant notices a task remembers sending: each (tool, reason) is told once (#167, I9)."""
 MAX_SESSION_NOTICES: Final = 64
 """Not-user-triggered notices a connection remembers: by D31 (4) a connection run never gets a tool
 grant, so the same notice every task would be noise (#167)."""
-"""Grant notices a task remembers sending: each (tool, reason) is told once (#167, I9)."""
 MAX_INSTANCES_PER_TASK: Final = 32
 """Stored tools a task has opened and may still name in a binding (D30 (4))."""
 MAX_SAVES_PER_TASK: Final = 20

@@ -82,8 +82,9 @@ def test_a_repeat_is_dropped_and_another_reason_or_tool_is_not() -> None:
     controller = NoticeController(view)
     tool = ToolId.new()
 
-    assert controller.offer(show("new_version", tool=tool))
-    assert not controller.offer(show("new_version", tool=tool))
+    first = show("new_version", tool=tool)
+    assert controller.offer(first)
+    assert not controller.offer(first)
     assert controller.offer(show("not_user_triggered", tool=tool))
     assert controller.offer(show("new_version"))
 
@@ -121,6 +122,20 @@ def test_the_lines_of_a_task_go_when_it_ends() -> None:
     assert [line.task for line in view.shown] == [kept.task]
 
 
+def test_two_tasks_with_the_same_tool_and_reason_each_keep_their_line() -> None:
+    view = Lines()
+    controller = NoticeController(view)
+    tool = ToolId.new()
+    first, second = show("taint_conflict", tool=tool), show("taint_conflict", tool=tool)
+
+    assert controller.offer(first)
+    assert controller.offer(second)
+    assert not controller.offer(first)  # the same task's repeat only
+    controller.task_ended(first.task)
+
+    assert [line.task for line in view.shown] == [second.task]
+
+
 def test_a_dismissed_notice_goes_and_clear_empties() -> None:
     view = Lines()
     controller = NoticeController(view)
@@ -128,7 +143,7 @@ def test_a_dismissed_notice_goes_and_clear_empties() -> None:
     controller.offer(one)
     controller.offer(two)
 
-    controller.dismiss(one.tool, one.reason)
+    controller.dismiss(one.task, one.tool, one.reason)
     assert [line.tool for line in view.shown] == [two.tool]
     controller.clear()
     assert view.shown == ()
