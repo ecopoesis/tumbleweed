@@ -157,9 +157,10 @@ class TestTheHeartbeat:
                 async def counting(*args: object, **kwargs: object) -> object:
                     nonlocal pings
                     pings += 1
+                    answer: object = await real_call(*args, **kwargs)  # type: ignore[arg-type]  # forwards its arguments
                     if pings >= 3:
-                        third.set()
-                    return await real_call(*args, **kwargs)  # type: ignore[arg-type]  # forwards its arguments
+                        third.set()  # three pings, answered
+                    return answer
 
                 client.connection.call = counting  # type: ignore[method-assign,assignment]  # a seam to count
 
@@ -186,13 +187,21 @@ class TestTheHeartbeat:
         run(scenario)
 
 
-async def environment_names(pid: int) -> set[str]:
-    """The names in the environment of process `pid`, once it has one (Linux: `/proc`)."""
+async def environment_names(pid: int, allowed: set[str]) -> set[str]:
+    """The names in the environment of process `pid` once it is only `allowed` ones (`/proc`).
+
+    Until the exec the child still has the environment of the fork (the test's own), so a single
+    read can see that one; a child that never settles to `allowed` times out and fails the test.
+    """
     environ = Path(f"/proc/{pid}/environ")
+    names: set[str] = set()
     async with asyncio.timeout(10):
-        while not (data := await asyncio.to_thread(environ.read_bytes)):  # noqa: ASYNC110
-            await asyncio.sleep(0.01)  # bounded: /proc fills in once the process has exec'd
-    return {entry.split(b"=")[0].decode() for entry in data.split(b"\0") if entry}
+        while True:
+            data = await asyncio.to_thread(environ.read_bytes)
+            names = {entry.split(b"=")[0].decode() for entry in data.split(b"\0") if entry}
+            if names and names <= allowed:
+                return names
+            await asyncio.sleep(0.01)
 
 
 class TestWhatTheBrokerIsStartedWith:
@@ -332,17 +341,18 @@ class TestTheDaemonAsAProcess:
                 process = await spawn_broker_process(
                     env, extra_args=("--data-home", str(root / "data"))
                 )
-                try:
-                    names = await environment_names(process.pid)
-                finally:
-                    await terminate(process, wait=timedelta(seconds=10))
-
                 # PYTHONNOUSERSITE: set by the interpreter's own wrapper on a Nix host, not passed.
                 # Allowed only where the interpreter is Nix's, so that nothing else may add it.
                 nix_added = (
                     {"PYTHONNOUSERSITE"} if sys.executable.startswith("/nix/store/") else set()
                 )
-                assert names <= {"HOME", "PATH", "XDG_RUNTIME_DIR"} | nix_added
+                try:
+                    names = await environment_names(
+                        process.pid, {"HOME", "PATH", "XDG_RUNTIME_DIR"} | nix_added
+                    )
+                finally:
+                    await terminate(process, wait=timedelta(seconds=10))
+
                 assert "ANTHROPIC_API_KEY" not in names
 
         run(scenario, deadline=60)

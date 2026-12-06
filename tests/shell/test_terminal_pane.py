@@ -647,14 +647,20 @@ class TestTheEmbeddedTerminal:
         assert pump_until(lambda: pane.child_pid is not None)
         pid = child_of(pane)
 
-        raw = Path(f"/proc/{pid}/environ").read_bytes()
-        environment = dict(
-            entry.decode().split("=", 1) for entry in raw.split(b"\0") if b"=" in entry
-        )
-
         settings = fake_settings(tmp_path)
         target = resolve_target(settings.account)
         expected = child_environment(settings.environment, target)
+
+        def read() -> tuple[bytes, dict[str, str]]:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+            return raw, dict(
+                entry.decode().split("=", 1) for entry in raw.split(b"\0") if b"=" in entry
+            )
+
+        # Until the exec the child still has the environment of the fork (ours, secret included):
+        # wait for the final one, then check it.
+        assert pump_until(lambda: read()[1] == expected, timeout=DEADLINE), read()[1]
+        raw, environment = read()
         assert environment == expected
         assert SECRET.encode() not in raw
         for name in SECRET_ENVIRONMENT:

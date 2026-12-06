@@ -173,10 +173,8 @@ class TestAGrant:
 
         def recording(card: PromptCard, expires_in: float) -> bool:
             taken = real_offer(card, expires_in)
-            current = controller.current
-            assert current is not None
-            assert current.prompt == card.prompt
-            offered.append(taken)
+            current = controller.current  # offer presents at once: it is what is on screen
+            offered.append(taken and current is not None and current.prompt == card.prompt)
             return taken
 
         # The prompt may come and go between two looks of the pump on a slow host; what the test
