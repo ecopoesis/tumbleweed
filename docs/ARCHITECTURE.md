@@ -1700,7 +1700,8 @@ alone and refused. A second server on a live path is refused and the first is no
 ```
 src/tumbleweed/
   core/       typed IDs, domain primitives, JSON types, errors, config, logging, RFC 8785
-              canonical JSON (`jcs`) and the normalised bytes and hash of the tool store (`canonical`)
+              canonical JSON (`jcs`) and the normalised bytes and hash of the tool store (`canonical`),
+              and one filesystem helper, `privateparents`: missing parents of a private directory, 0700
   ipc/        framing, typed messages, async client/server
   ui/spec/    UI spec schema, expression AST and value types (no GTK)
   ui/runtime/ state store, expression interpreter, bindings, handler dispatch (no GTK)

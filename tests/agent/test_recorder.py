@@ -337,6 +337,36 @@ class TestTheFile:
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
+    def test_missing_parents_of_the_log_directory_are_0700_under_umask_002(
+        self, tmp_path: Path
+    ) -> None:
+        # Kills: Path.mkdir(parents=True), which makes the middle levels 0775 here.
+        path = tmp_path / "data" / "tumbleweed" / "shell" / "invocations.jsonl"
+        before = os.umask(0o002)
+        try:
+            recorder = InvocationRecorder(JsonlInvocationLog(path), prompt_version="v1")
+            asyncio.run(consume(recorder, FakeProvider([FakeTurn()])))
+        finally:
+            os.umask(before)
+
+        for directory in (path.parent, path.parent.parent, path.parent.parent.parent):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+    def test_a_link_in_place_of_the_log_directory_is_not_followed(self, tmp_path: Path) -> None:
+        # Kills: Path.chmod on the directory, which follows the link and changes its target.
+        real = tmp_path / "real"
+        real.mkdir()
+        real.chmod(0o755)
+        (tmp_path / "shell").symlink_to(real)
+        log = JsonlInvocationLog(tmp_path / "shell" / "invocations.jsonl")
+        recorder = InvocationRecorder(log, prompt_version="v1")
+
+        with contextlib.suppress(Exception):  # the recorder may swallow or raise; not the point
+            asyncio.run(consume(recorder, FakeProvider([FakeTurn()])))
+
+        assert stat.S_IMODE(real.stat().st_mode) == 0o755
+        assert list(real.iterdir()) == []
+
     def test_a_file_that_was_too_open_is_tightened_and_so_is_its_directory(
         self, tmp_path: Path
     ) -> None:
